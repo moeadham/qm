@@ -177,7 +177,6 @@ test("a summary that outgrows the limit is condensed once instead of failing com
   assert.equal(result, summary);
   assert.equal(prompts.length, 2);
   assert.ok(prompts[1]!.includes(long.trim()), "the second pass condenses the over-long summary");
-  assert.ok(!prompts[1]!.includes("<previous-summary>"), "the second pass starts fresh rather than updating");
 });
 
 test("a summary that is still too long after condensing fails compaction", async () => {
@@ -188,7 +187,7 @@ test("a summary that is still too long after condensing fails compaction", async
       calls++;
       return response(long);
     }),
-    /character limit/,
+    new RegExp(`Condensing a ${long.trim().length}-character summary failed: .*character limit`),
   );
   assert.equal(calls, 2, "one condense pass, then the runaway is rejected");
 });

@@ -4,6 +4,7 @@ import { contextSummaryPayload } from "../sessions/session-store.ts";
 import type { SessionEntry } from "../types.ts";
 import { compactTranscript, MAX_COMPACT_SUMMARY_CHARS, validateCompactSummary } from "./context-compaction.ts";
 import { providerTurnError } from "./provider-error.ts";
+import { errMessage } from "../util/errors.ts";
 
 type StreamFn = NonNullable<Parameters<typeof generateSummary>[9]>;
 
@@ -25,8 +26,9 @@ const SUMMARY_INSTRUCTIONS = [
 
 const CONDENSE_INSTRUCTIONS = [
   "The enclosed text is an existing summary that is too long, not a conversation; its user label is only",
-  "a wrapper. Rewrite it as one summary under 8,000 characters and keep its type#seq references.",
-  SUMMARY_INSTRUCTIONS,
+  "a wrapper. Rewrite it as one summary under 8,000 characters. Condense finished work and settled details;",
+  "keep goals, constraints, decisions, open tasks, facts that cannot be re-derived, timestamps on",
+  "time-sensitive facts, author attribution and type#seq references. Do not include secrets or credentials.",
 ].join("\n");
 
 export async function summarizeHistory(
@@ -65,5 +67,9 @@ export async function summarizeHistory(
   const at = messages.at(-1)?.createdAt ?? 0;
   const text = (await summarize(compactTranscript(messages), at, SUMMARY_INSTRUCTIONS, previousSummary?.text)).trim();
   if (text.length <= MAX_COMPACT_SUMMARY_CHARS) return validateCompactSummary(text);
-  return validateCompactSummary(await summarize(text, at, CONDENSE_INSTRUCTIONS));
+  try {
+    return validateCompactSummary(await summarize(text, at, CONDENSE_INSTRUCTIONS));
+  } catch (error) {
+    throw new Error(`Condensing a ${text.length}-character summary failed: ${errMessage(error)}`, { cause: error });
+  }
 }
