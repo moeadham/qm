@@ -159,3 +159,30 @@ test("Astra compaction serializes a supported reasoning effort through the provi
   assert.equal(request.model, "gpt-6-astra");
   assert.equal(request.reasoning?.effort, "low");
 });
+
+test("a summary that outgrows the limit is condensed once instead of failing compaction", async () => {
+  const long = `## Goal\n${"carried-over detail. ".repeat(1_000)}`;
+  const prompts: string[] = [];
+  const result = await summarizeHistory(
+    [
+      entry(1, "system", createContextSummaryPayload(0, long.slice(0, 14_000))),
+      entry(2, "user", { text: "one more request" }),
+    ],
+    model,
+    (_model, context) => {
+      prompts.push(contentText(context.messages[0]!.content));
+      return response(prompts.length === 1 ? long : summary);
+    },
+  );
+  assert.equal(result, summary);
+  assert.equal(prompts.length, 2);
+  assert.ok(prompts[1]!.includes(long.trim()), "the second pass condenses the over-long summary");
+});
+
+test("a summary that is still too long after condensing fails compaction", async () => {
+  const long = `## Goal\n${"runaway. ".repeat(3_000)}`;
+  await assert.rejects(
+    summarizeHistory([entry(1, "user", { text: "request" })], model, () => response(long)),
+    /character limit/,
+  );
+});
