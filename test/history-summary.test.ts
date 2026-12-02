@@ -160,34 +160,23 @@ test("Astra compaction serializes a supported reasoning effort through the provi
   assert.equal(request.reasoning?.effort, "low");
 });
 
-test("a summary that outgrows the limit is condensed once instead of failing compaction", async () => {
-  const long = `## Goal\n${"carried-over detail. ".repeat(1_000)}`;
-  const prompts: string[] = [];
+test("a previous summary past the size target is rewritten from the transcript instead of preserved", async () => {
+  const long = `## Goal\n${"carried-over detail. ".repeat(700)}`.trim();
+  let prompt = "";
   const result = await summarizeHistory(
     [
-      entry(1, "system", createContextSummaryPayload(0, long.slice(0, 14_000))),
-      entry(2, "user", { text: "one more request" }),
+      entry(1, "user", { text: "covered request" }),
+      entry(2, "system", createContextSummaryPayload(1, long)),
+      entry(3, "user", { text: "one more request" }),
     ],
     model,
     (_model, context) => {
-      prompts.push(contentText(context.messages[0]!.content));
-      return response(prompts.length === 1 ? long : summary);
+      prompt = contentText(context.messages[0]!.content);
+      return response();
     },
   );
   assert.equal(result, summary);
-  assert.equal(prompts.length, 2);
-  assert.ok(prompts[1]!.includes(long.trim()), "the second pass condenses the over-long summary");
-});
-
-test("a summary that is still too long after condensing fails compaction", async () => {
-  const long = `## Goal\n${"runaway. ".repeat(3_000)}`;
-  let calls = 0;
-  await assert.rejects(
-    summarizeHistory([entry(1, "user", { text: "request" })], model, () => {
-      calls++;
-      return response(long);
-    }),
-    new RegExp(`Condensing a ${long.trim().length}-character summary failed: .*character limit`),
-  );
-  assert.equal(calls, 2, "one condense pass, then the runaway is rejected");
+  assert.doesNotMatch(prompt, /<previous-summary>|covered request/);
+  assert.ok(prompt.includes(`Prior summary through seq 1`) && prompt.includes(long));
+  assert.ok(prompt.indexOf(long) < prompt.indexOf("one more request"));
 });
