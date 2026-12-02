@@ -177,12 +177,18 @@ test("a summary that outgrows the limit is condensed once instead of failing com
   assert.equal(result, summary);
   assert.equal(prompts.length, 2);
   assert.ok(prompts[1]!.includes(long.trim()), "the second pass condenses the over-long summary");
+  assert.ok(!prompts[1]!.includes("<previous-summary>"), "the second pass starts fresh rather than updating");
 });
 
 test("a summary that is still too long after condensing fails compaction", async () => {
   const long = `## Goal\n${"runaway. ".repeat(3_000)}`;
+  let calls = 0;
   await assert.rejects(
-    summarizeHistory([entry(1, "user", { text: "request" })], model, () => response(long)),
+    summarizeHistory([entry(1, "user", { text: "request" })], model, () => {
+      calls++;
+      return response(long);
+    }),
     /character limit/,
   );
+  assert.equal(calls, 2, "one condense pass, then the runaway is rejected");
 });

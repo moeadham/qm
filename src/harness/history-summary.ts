@@ -24,9 +24,9 @@ const SUMMARY_INSTRUCTIONS = [
 ].join("\n");
 
 const CONDENSE_INSTRUCTIONS = [
+  "The enclosed text is an existing summary that is too long, not a conversation; its user label is only",
+  "a wrapper. Rewrite it as one summary under 8,000 characters and keep its type#seq references.",
   SUMMARY_INSTRUCTIONS,
-  "The enclosed text is an existing summary that is too long. Rewrite it as one summary under 8,000",
-  "characters. Keep its type#seq references.",
 ].join("\n");
 
 export async function summarizeHistory(
