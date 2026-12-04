@@ -144,6 +144,39 @@ test("a correctly signed PUT replaces the layer and a signed GET reads it back",
   }
 });
 
+test("a multi-megabyte layer PUTs whole, and only a body past the route's own cap is a 413", async () => {
+  const srv = start();
+  const layer = (filler: number) =>
+    JSON.stringify({
+      contract: 1,
+      tools: [],
+      skills: [
+        { path: "skills/big/SKILL.md", content: "---\nname: big\ndescription: Big.\n---\nRun big.\n" },
+        { path: "skills/big/results/log.md", content: "row\n".repeat(filler) },
+      ],
+    });
+  try {
+    const big = layer(1_000_000);
+    assert.ok(Buffer.byteLength(big) > 5_000_000);
+    const put = await fetch(`${srv.base}${PATH}`, { method: "PUT", headers: signed("PUT", big), body: big });
+    assert.equal(put.status, 200);
+    const get = await fetch(`${srv.base}${PATH}`, { headers: signed("GET", "") });
+    const read = (await get.json()) as { bundle: { skills: { path: string; content: string }[] } };
+    assert.equal(read.bundle.skills.find((f) => f.path === "skills/big/results/log.md")?.content.length, 4_000_000);
+
+    const oversized = layer(4_500_000);
+    const rejected = await fetch(`${srv.base}${PATH}`, {
+      method: "PUT",
+      headers: signed("PUT", oversized),
+      body: oversized,
+    });
+    assert.equal(rejected.status, 413);
+    assert.equal(((await rejected.json()) as { error: string }).error, "payload_too_large");
+  } finally {
+    await srv.close();
+  }
+});
+
 test("GET distinguishes a poisoned stored revision from the prior durable revision still live", async (t) => {
   const first = JSON.stringify({
     contract: 1,

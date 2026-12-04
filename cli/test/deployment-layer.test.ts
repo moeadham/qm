@@ -78,46 +78,6 @@ test("expectedDescriptors canonicalizes tool.json through the parser (key order 
   }
 });
 
-test("the deployment layer sync rejects a bundle over the core's 1 MB limit before any request", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-layer-big-"));
-  try {
-    mkdirSync(join(dir, "sandbox", "skills", "big"), { recursive: true });
-    writeFileSync(
-      join(dir, "sandbox", "skills", "big", "SKILL.md"),
-      `---\nname: big\ndescription: big\n---\n${"x".repeat(1_100_000)}\n`,
-    );
-    const config: QmConfig = {
-      contract: 1,
-      orgId: "acme",
-      publicUrl: "http://localhost:8080",
-      target: "docker",
-      services: ["core"],
-      plugins: [],
-      skills: [],
-      env: {},
-      imageOverrides: {},
-      sandbox: { app: "acme-sandboxes" },
-    };
-    process.env.CORE_SIGNING_SECRET = SECRET;
-    try {
-      await assert.rejects(
-        () =>
-          syncDeploymentLayer({
-            config,
-            transport: dockerDeploymentLayerTransport,
-            configDir: dir,
-            sandboxDir: join(dir, "sandbox"),
-          }),
-        /1 MB/,
-      );
-    } finally {
-      delete process.env.CORE_SIGNING_SECRET;
-    }
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("a missing sandbox directory skips sync instead of replacing the deployed layer with empty", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "qm-layer-missing-"));
   const lines: string[] = [];
@@ -240,6 +200,34 @@ test("the docker sync PUTs the bundle to the base port with verifiable v0 HMAC s
       .update(`v0:${request.timestamp}:PUT\n/v1/deployment-layer\n${request.body}`)
       .digest("hex");
     assert.equal(request.signature, `v0=${expected}`);
+  } finally {
+    await new Promise<void>((resolve) => server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a layer over 1 MB syncs to the core in a single PUT", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-layer-big-"));
+  const captured: CapturedRequest[] = [];
+  const { server, port } = await startCoreStub(() => ({ body: JSON.stringify({ version: 1 }) }), captured);
+  try {
+    writeLayer(dir);
+    mkdirSync(join(dir, "sandbox", "skills", "big"), { recursive: true });
+    writeFileSync(
+      join(dir, "sandbox", "skills", "big", "SKILL.md"),
+      `---\nname: big\ndescription: big\n---\n${"x\n".repeat(1_000_000)}`,
+    );
+    await withEnv({ CORE_SIGNING_SECRET: SECRET, QM_BASE_PORT: String(port) }, () =>
+      syncDeploymentLayer({
+        config: makeConfig("http://example.invalid"),
+        transport: dockerDeploymentLayerTransport,
+        configDir: dir,
+        sandboxDir: join(dir, "sandbox"),
+      }),
+    );
+    assert.equal(captured.length, 1);
+    assert.ok(Buffer.byteLength(captured[0]!.body) > 2_000_000);
+    assert.equal(captured[0]!.body, JSON.stringify(deploymentLayerBundle(join(dir, "sandbox"))));
   } finally {
     await new Promise<void>((resolve) => server.close(resolve));
     rmSync(dir, { recursive: true, force: true });

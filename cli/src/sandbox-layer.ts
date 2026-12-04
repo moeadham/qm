@@ -257,10 +257,7 @@ export function validateSandboxLayer(sandboxDir: string): SandboxValidation {
 
   if (out.exists && out.errors.length === 0) {
     try {
-      const body = JSON.stringify(deploymentLayerBundle(sandboxDir));
-      if (Buffer.byteLength(body) > 1_000_000) {
-        out.errors.push("deployment layer (skills/ + tool descriptors) exceeds the core API's 1 MB request limit");
-      }
+      deploymentLayerBundle(sandboxDir);
     } catch (e) {
       out.errors.push(errMessage(e));
     }

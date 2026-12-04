@@ -1741,8 +1741,6 @@ function recordDeploymentManifest(
 }
 
 function putDeploymentLayerArtifact(config: QmConfig, body: string): NonNullable<DeploymentManifest["layer"]> {
-  if (Buffer.byteLength(body) > 1_000_000)
-    throw new CliError("deployment layer exceeds the core API's 1 MB request limit");
   const aws = requireAws(config);
   const sha256 = createHash("sha256").update(body).digest("hex");
   const key = `deployment/layers/${sha256}.json`;
@@ -1765,7 +1763,7 @@ function getDeploymentLayerArtifact(config: QmConfig, layer: DeploymentManifest[
   try {
     awsText(aws, ["s3api", "get-object", "--bucket", awsObjectStoreBucket(config), "--key", layer.key, file]);
     const body = readFileSync(file, "utf8");
-    if (Buffer.byteLength(body) > 1_000_000 || createHash("sha256").update(body).digest("hex") !== layer.sha256) {
+    if (createHash("sha256").update(body).digest("hex") !== layer.sha256) {
       throw new CliError("AWS deployment-layer artifact is invalid or does not match its manifest");
     }
     return body;

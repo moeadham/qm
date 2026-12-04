@@ -389,17 +389,6 @@ test("check rejects files directly under skills/ (the core 400s skills/<id>/<fil
   }
 });
 
-test("check enforces the core API's 1 MB layer limit", () => {
-  const d = deployment((dir) => {
-    writeSkill(dir, "big", `name: big\ndescription: b.\n---\n${"x".repeat(1_100_000)}`);
-  });
-  try {
-    assert.throws(() => check(d), /1 MB/);
-  } finally {
-    rmSync(d.dir, { recursive: true, force: true });
-  }
-});
-
 test("egress accepts CIDR ranges, warns on /0, and still rejects URLs and paths", () => {
   const d = deployment((dir) => {
     writeTool(dir, "net-tool", {

@@ -126,10 +126,7 @@ export function deploymentLayerBody(sandboxDir: string): string {
   const bundle = existsSync(sandboxDir)
     ? deploymentLayerBundle(sandboxDir)
     : { contract: 1 as const, tools: [], skills: [] };
-  const body = normalizedLayerBody(bundle);
-  if (Buffer.byteLength(body) > 1_000_000)
-    throw new CliError("deployment layer exceeds the core API's 1 MB request limit");
-  return body;
+  return normalizedLayerBody(bundle);
 }
 
 function signingHeaders(secret: string, method: string, path: string, body: string): Record<string, string> {
@@ -285,8 +282,6 @@ export async function currentDeploymentLayerState(opts: {
   if (!bundle || typeof bundle !== "object" || Array.isArray(bundle))
     throw new CliError("deployment layer read did not return a restorable bundle");
   const body = normalizedLayerBody(bundle);
-  if (Buffer.byteLength(body) > 1_000_000)
-    throw new CliError("deployment layer exceeds the core API's 1 MB request limit");
   const contentHash = createHash("sha256").update(body).digest("hex");
   if (result.contentHash !== null && result.contentHash !== undefined && result.contentHash !== contentHash) {
     throw new CliError("deployment layer read returned a bundle that does not match its contentHash");
