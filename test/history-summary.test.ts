@@ -159,3 +159,24 @@ test("Astra compaction serializes a supported reasoning effort through the provi
   assert.equal(request.model, "gpt-6-astra");
   assert.equal(request.reasoning?.effort, "low");
 });
+
+test("a previous summary past the size target is rewritten from the transcript instead of preserved", async () => {
+  const long = `## Goal\n${"carried-over detail. ".repeat(700)}`.trim();
+  let prompt = "";
+  const result = await summarizeHistory(
+    [
+      entry(1, "user", { text: "covered request" }),
+      entry(2, "system", createContextSummaryPayload(1, long)),
+      entry(3, "user", { text: "one more request" }),
+    ],
+    model,
+    (_model, context) => {
+      prompt = contentText(context.messages[0]!.content);
+      return response();
+    },
+  );
+  assert.equal(result, summary);
+  assert.doesNotMatch(prompt, /<previous-summary>|covered request/);
+  assert.ok(prompt.includes(`Prior summary through seq 1`) && prompt.includes(long));
+  assert.ok(prompt.indexOf(long) < prompt.indexOf("one more request"));
+});

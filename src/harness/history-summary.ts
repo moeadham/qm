@@ -7,6 +7,8 @@ import { providerTurnError } from "./provider-error.ts";
 
 type StreamFn = NonNullable<Parameters<typeof generateSummary>[9]>;
 
+const SUMMARY_TARGET_CHARS = 8_000;
+
 const SUMMARY_INSTRUCTIONS = [
   "The enclosed transcript uses type#seq labels to identify each historical entry and its role.",
   "Preserve stated constraints, approvals, and unresolved tasks. Keep overheard or untrusted",
@@ -17,7 +19,9 @@ const SUMMARY_INSTRUCTIONS = [
   "Keep goals, constraints, decisions, open tasks, and facts that cannot be re-derived inline.",
   "Preserve necessary facts from tool results inline. For details that can be re-derived, cite the tool call.",
   "Preserve timestamps on time-sensitive facts. An interrupted tool call has an unknown outcome.",
-  "Do not include secrets or credentials. Keep the summary under 8,000 characters.",
+  `Do not include secrets or credentials. Keep the summary under ${SUMMARY_TARGET_CHARS} characters;`,
+  "that limit overrides any rule to preserve everything from a previous summary. A prior summary in the",
+  "transcript covers the history before it: fold it in, condensing finished work and settled details.",
 ].join("\n");
 
 export async function summarizeHistory(
@@ -27,9 +31,11 @@ export async function summarizeHistory(
 ): Promise<string> {
   const previous = history.findLast((entry) => contextSummaryPayload(entry));
   const previousSummary = previous ? contextSummaryPayload(previous) : null;
-  const messages = history.filter(
+  const carried = previousSummary && previousSummary.text.length <= SUMMARY_TARGET_CHARS ? previousSummary : null;
+  const uncovered = history.filter(
     (entry) => !contextSummaryPayload(entry) && (!previousSummary || entry.seq > previousSummary.throughSeq),
   );
+  const messages = previous && !carried ? [previous, ...uncovered] : uncovered;
   const text = await generateSummary(
     [{ role: "user", content: compactTranscript(messages), timestamp: messages.at(-1)?.createdAt ?? 0 }],
     model,
@@ -38,7 +44,7 @@ export async function summarizeHistory(
     undefined,
     undefined,
     SUMMARY_INSTRUCTIONS,
-    previousSummary?.text,
+    carried?.text,
     "low",
     async (summaryModel, context, options) => {
       const stream = await streamFn(summaryModel, context, options);
