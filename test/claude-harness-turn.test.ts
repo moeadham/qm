@@ -1032,22 +1032,20 @@ test("a revoked Claude login token fails the turn as a retryable auth error, and
   assert.equal((capturedOptions.env as NodeJS.ProcessEnv).CLAUDE_CODE_OAUTH_TOKEN, "token-after-refresh");
 });
 
-test("a Claude API error is classified by status, and auth without a QM-managed login is not retried", async () => {
-  for (const [status, code, retryable, opts] of [
-    [401, "auth", false, { env: { ANTHROPIC_API_KEY: "env-key" } }],
-    [529, "transient", true, { orgOauthToken: async () => "org-token" }],
-  ] as const) {
-    currentScript = async function* (prompts) {
-      await prompts[Symbol.asyncIterator]().next();
-      yield resultMessage(`API Error: ${status}`, { is_error: true, api_error_status: status });
-    };
-    const { turn, entries } = harnessTurn();
-    await assert.rejects(createClaudeHarness(opts).turns.runTurn(turn), (error: unknown) => {
+test("a Claude auth error without a QM-managed login is not retried", async () => {
+  currentScript = async function* (prompts) {
+    await prompts[Symbol.asyncIterator]().next();
+    yield resultMessage("API Error: 401", { is_error: true, api_error_status: 401 });
+  };
+  const { turn, entries } = harnessTurn();
+  await assert.rejects(
+    createClaudeHarness({ env: { ANTHROPIC_API_KEY: "env-key" } }).turns.runTurn(turn),
+    (error: unknown) => {
       assert.ok(error instanceof ProviderTurnError);
-      assert.equal(error.code, code);
-      assert.equal(error.retryable, retryable);
+      assert.equal(error.code, "auth");
+      assert.equal(error.retryable, false);
       return true;
-    });
-    assert.equal(entries.filter((entry) => entry.type === "assistant").length, 0);
-  }
+    },
+  );
+  assert.equal(entries.filter((entry) => entry.type === "assistant").length, 0);
 });

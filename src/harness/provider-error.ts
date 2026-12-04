@@ -53,7 +53,11 @@ function providerBodyMessage(body: unknown): string | undefined {
   return typeof nested.message === "string" && nested.message.trim() ? nested.message.trim() : undefined;
 }
 
-export function providerTurnError(failed: ProviderFailure, usage?: ContextUsage): ProviderTurnError {
+export function providerTurnError(
+  failed: ProviderFailure,
+  usage?: ContextUsage,
+  opts: { refreshableAuth?: boolean } = {},
+): ProviderTurnError {
   const raw = failed.errorMessage?.trim() ?? "";
   const code = providerErrorCode(failed, usage);
   const status = failed.providerError?.status;
@@ -64,6 +68,7 @@ export function providerTurnError(failed: ProviderFailure, usage?: ContextUsage)
     : raw || "Pi agent stopped with an error";
   // A failure with no HTTP response or stop reason (network drop, stream cut) stays "unknown" but retryable.
   const retryable =
-    RETRYABLE_CODES.has(code) && !(code === "unknown" && (status !== undefined || failed.rawStopReason));
+    (code === "auth" && opts.refreshableAuth === true) ||
+    (RETRYABLE_CODES.has(code) && !(code === "unknown" && (status !== undefined || failed.rawStopReason)));
   return new ProviderTurnError(message, { code, retryable, status, raw });
 }

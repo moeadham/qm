@@ -21,7 +21,7 @@ import { fromJSONSchema, type ZodObject } from "zod";
 import { contentText, createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { CONFIG_DEFAULTS, type Config } from "../config.ts";
 import { isDeliveryNote } from "../core/attachments.ts";
-import { NonRetryableTurnError, ProviderTurnError } from "../core/turn-error.ts";
+import { NonRetryableTurnError } from "../core/turn-error.ts";
 import {
   contextTokenBudgetForModel,
   getRequiredModel,
@@ -287,20 +287,6 @@ function effort(level: string | undefined): "low" | "medium" | "high" | "xhigh" 
   return level === "low" || level === "medium" || level === "high" || level === "xhigh" || level === "max"
     ? level
     : undefined;
-}
-
-function claudeApiError(result: { api_error_status?: number | null; result: string }, oauthLogin: boolean) {
-  const failure = providerTurnError({
-    ...(result.api_error_status ? { providerError: { status: result.api_error_status } } : {}),
-    errorMessage: result.result,
-  });
-  if (failure.code !== "auth" || !oauthLogin) return failure;
-  return new ProviderTurnError(failure.message, {
-    code: failure.code,
-    retryable: true,
-    status: failure.status,
-    raw: failure.raw,
-  });
 }
 
 export function createClaudeHarness(opts: ClaudeHarnessOptions = {}): Harness {
@@ -784,7 +770,16 @@ export function createClaudeHarness(opts: ClaudeHarnessOptions = {}): Harness {
       ) {
         throw new Error(`Claude utility response did not complete (${finalResult.stop_reason ?? "error"})`);
       }
-      if (finalResult.is_error) throw claudeApiError(finalResult, oauthToken !== undefined);
+      if (finalResult.is_error)
+        throw providerTurnError(
+          {
+            ...(finalResult.api_error_status ? { providerError: { status: finalResult.api_error_status } } : {}),
+            errorMessage:
+              finalResult.result || `Claude Agent SDK error result (${finalResult.stop_reason ?? "no stop reason"})`,
+          },
+          undefined,
+          { refreshableAuth: oauthToken !== undefined },
+        );
       const terminal = ref.runtimeHandoff || ref.silentRequested || ref.pausedOnApproval;
       const reply = terminal ? "" : finalResult.result.trim();
       const usageTotals = [...callUsage.values()].reduce(

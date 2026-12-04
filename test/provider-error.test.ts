@@ -79,6 +79,8 @@ test("providerTurnError maps documented status, type and code without reading er
     assert.equal(error.retryable, retryable);
     assert.equal(error.raw, "429 budget refusal timeout");
   }
+  assert.equal(providerTurnError(failed({ status: 401 }), undefined, { refreshableAuth: true }).retryable, true);
+  assert.equal(providerTurnError(failed({ status: 404 }), undefined, { refreshableAuth: true }).retryable, false);
 });
 
 function failedWith(providerError: AssistantMessage["providerError"]): AssistantMessage {
