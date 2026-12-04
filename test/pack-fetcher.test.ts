@@ -223,6 +223,7 @@ test("fetch and resolveRef agree on the commit for branches, nested decoys, anno
     const feature = gitOut(dir, "rev-parse", "HEAD");
     gitOut(dir, "tag", "-a", "-m", "release", "v1");
     gitOut(dir, "checkout", "-q", "-");
+    gitOut(dir, "tag", "a/feature", feature);
     const fetcher = createGitFetcher({ allowLocalRepos: true });
     for (const [ref, expected] of [
       ["", base],
@@ -230,7 +231,9 @@ test("fetch and resolveRef agree on the commit for branches, nested decoys, anno
       ["refs/heads/feature", feature],
       ["v1", feature],
       ["refs/tags/v1", feature],
-      ["a/feature", base],
+      ["tags/v1", feature],
+      ["a/feature", feature],
+      ["refs/heads/a/feature", base],
     ] as const) {
       const pack = src({ url: dir, ref });
       const repo = await fetcher.fetch(pack);
