@@ -1023,6 +1023,8 @@ test("a revoked Claude login token fails the turn as a retryable auth error, and
     assert.equal(error.code, "auth");
     assert.equal(error.retryable, true);
     assert.equal(error.status, 401);
+    assert.match(error.message, /Admin → Models/);
+    assert.equal(error.raw, revoked);
     return true;
   });
   assert.equal((capturedOptions.env as NodeJS.ProcessEnv).CLAUDE_CODE_OAUTH_TOKEN, "token-before-refresh");
@@ -1048,4 +1050,30 @@ test("a Claude auth error without a QM-managed login is not retried", async () =
     },
   );
   assert.equal(entries.filter((entry) => entry.type === "assistant").length, 0);
+});
+
+test("a rejected personal Claude login points the person to their own AI access settings", async () => {
+  currentScript = async function* (prompts) {
+    await prompts[Symbol.asyncIterator]().next();
+    yield resultMessage("Failed to authenticate. API Error: 401", { is_error: true, api_error_status: 401 });
+  };
+  await assert.rejects(
+    createClaudeHarness({}).turns.runTurn(harnessTurn({ claudeOauthToken: "personal-token" }).turn),
+    (error: unknown) => {
+      assert.ok(error instanceof ProviderTurnError);
+      assert.equal(error.retryable, true);
+      assert.match(error.message, /Settings → AI access/);
+      return true;
+    },
+  );
+});
+
+test("an error result without an HTTP status is still delivered as the reply", async () => {
+  currentScript = async function* (prompts) {
+    await prompts[Symbol.asyncIterator]().next();
+    yield resultMessage("I can't help with that request.", { is_error: true, stop_reason: "refusal" });
+  };
+  const { turn } = harnessTurn();
+  const result = await createClaudeHarness({ orgOauthToken: async () => "org-token" }).turns.runTurn(turn);
+  assert.equal(result.reply, "I can't help with that request.");
 });
