@@ -68,7 +68,7 @@ export function providerTurnError(
     : raw || "Pi agent stopped with an error";
   // A failure with no HTTP response or stop reason (network drop, stream cut) stays "unknown" but retryable.
   const retryable =
-    (code === "auth" && opts.refreshableAuth === true) ||
+    (code === "auth" && status === 401 && opts.refreshableAuth === true) ||
     (RETRYABLE_CODES.has(code) && !(code === "unknown" && (status !== undefined || failed.rawStopReason)));
   return new ProviderTurnError(message, { code, retryable, status, raw });
 }

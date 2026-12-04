@@ -295,7 +295,10 @@ const apiFailure = (result: ClaudeResult): boolean => result.is_error && typeof 
 
 function claudeApiError(result: ClaudeResult, oauthToken: string | undefined, personalLogin: boolean) {
   const error = providerTurnError(
-    { providerError: { status: result.api_error_status ?? undefined }, errorMessage: result.result },
+    {
+      providerError: { status: result.api_error_status ?? undefined },
+      errorMessage: result.result || `Claude API error ${result.api_error_status}`,
+    },
     undefined,
     { refreshableAuth: Boolean(oauthToken) },
   );
