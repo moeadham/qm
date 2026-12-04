@@ -201,7 +201,7 @@ process.exit(result.status ?? 1);
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line) as { cmd: string; keys: string[]; promisor: string });
-    for (const cmd of ["clone", "sparse-checkout", "checkout"]) {
+    for (const cmd of ["clone", "sparse-checkout", "checkout", "cat-file"]) {
       assert.ok(calls.find((c) => c.cmd === cmd)?.keys.includes("http.extraHeader"), `${cmd} carries the pack auth`);
     }
     assert.equal(calls.find((c) => c.cmd === "checkout")?.promisor, "true", "the clone is partial");
@@ -209,6 +209,23 @@ process.exit(result.status ?? 1);
     rmSync(dir, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });
     rmSync(tools, { recursive: true, force: true });
+  }
+});
+
+test("a branch ref that is not the default branch fetches that branch's tree", async () => {
+  const { dir } = makeSourceRepo();
+  try {
+    gitOut(dir, "checkout", "-q", "-b", "qm-skills");
+    writeFileSync(join(dir, "skills", "demo", "extra.md"), "extra");
+    gitOut(dir, "add", "-A");
+    gitOut(dir, "commit", "-q", "-m", "branch");
+    const head = gitOut(dir, "rev-parse", "HEAD");
+    gitOut(dir, "checkout", "-q", "-");
+    const repo = await createGitFetcher({ allowLocalRepos: true }).fetch(src({ url: dir, ref: "qm-skills" }));
+    assert.equal(repo.commit, head);
+    assert.ok(repo.files.some((f) => f.path === "skills/demo/extra.md"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
