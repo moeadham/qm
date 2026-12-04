@@ -3,7 +3,7 @@ import "./support/auto-fake-sprites.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -239,8 +239,6 @@ test("a pack registered with a path imports that directory's skills without the 
     md("name: mono-eval\ndescription: e\nscope: company"),
   );
   writeFileSync(join(dir, ".agents", "skills", "mono-eval", "results", "providers.md"), "| provider |");
-  writeFileSync(join(dir, ".agents", "skills", "mono-eval", "run.sh"), "#!/bin/sh\n");
-  chmodSync(join(dir, ".agents", "skills", "mono-eval", "run.sh"), 0o755);
   mkdirSync(join(dir, "app"), { recursive: true });
   writeFileSync(join(dir, "app", "server.mjs"), "export {};");
   g("add", "-A");
@@ -255,6 +253,20 @@ test("a pack registered with a path imports that directory's skills without the 
       }),
     );
     assert.equal(reg.pack.path, ".agents");
+    for (const path of ["../outside", "/etc"]) {
+      const bad = await fetch(`${s.base}/v1/admin/skill-packs`, {
+        method: "POST",
+        headers: ADMIN,
+        body: JSON.stringify({ url: dir, path }),
+      });
+      assert.equal(bad.status, 400);
+      const badPatch = await fetch(`${s.base}/v1/admin/skill-packs/${reg.pack.id}`, {
+        method: "PATCH",
+        headers: ADMIN,
+        body: JSON.stringify({ path }),
+      });
+      assert.equal(badPatch.status, 400);
+    }
     const imp = await json(
       await fetch(`${s.base}/v1/admin/skill-packs/${reg.pack.id}/import`, {
         method: "POST",
@@ -267,11 +279,8 @@ test("a pack registered with a path imports that directory's skills without the 
     assert.deepEqual(shared, []);
     const stored = (await s.built.skills.list()).find((skill) => skill.manifest.name === "mono-eval");
     assert.deepEqual(
-      stored?.manifest.files?.map((f) => [f.path, f.content, f.executable === true]),
-      [
-        ["results/providers.md", "| provider |", false],
-        ["run.sh", "#!/bin/sh\n", true],
-      ],
+      stored?.manifest.files?.map((f) => [f.path, f.content]),
+      [["results/providers.md", "| provider |"]],
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });

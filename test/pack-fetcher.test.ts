@@ -118,30 +118,26 @@ function makeMonorepo(): { dir: string; outside: string } {
   mkdirSync(join(dir, ".agents", "skills", "demo", "results"), { recursive: true });
   writeFileSync(join(dir, ".agents", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: d\n---\n# Body");
   writeFileSync(join(dir, ".agents", "skills", "demo", "results", "log.md"), "row\n");
-  writeFileSync(join(dir, ".agents", "skills", "demo", "run.sh"), "#!/bin/sh\necho hi\n");
-  chmodSync(join(dir, ".agents", "skills", "demo", "run.sh"), 0o755);
   mkdirSync(join(dir, "app"), { recursive: true });
   for (let i = 0; i < 5; i++) writeFileSync(join(dir, "app", `f${i}.ts`), "export {};");
   writeFileSync(join(dir, "README.md"), "# monorepo");
   symlinkSync(outside, join(dir, "linked"));
   g("add", "-A");
+  g("update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},sub`);
   g("commit", "-q", "-m", "init");
+  g("config", "uploadpack.allowFilter", "true");
   return { dir, outside };
 }
 
 test("a pack path reads only that directory, as the pack root, past the rest of the repo", async () => {
   const { dir, outside } = makeMonorepo();
   try {
-    const repo = await createGitFetcher({ maxFiles: 3, allowLocalRepos: true }).fetch(
+    const repo = await createGitFetcher({ maxFiles: 2, allowLocalRepos: true }).fetch(
       src({ url: dir, path: "./.agents/" }),
     );
     assert.deepEqual(
-      repo.files.map((f) => [f.path, f.executable === true]),
-      [
-        ["skills/demo/SKILL.md", false],
-        ["skills/demo/results/log.md", false],
-        ["skills/demo/run.sh", true],
-      ],
+      repo.files.map((f) => f.path),
+      ["skills/demo/SKILL.md", "skills/demo/results/log.md"],
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -156,11 +152,63 @@ test("a pack path must be a real directory inside the checkout", async () => {
     await assert.rejects(() => fetcher.fetch(src({ url: dir, path: "missing" })), /is not a directory/);
     await assert.rejects(() => fetcher.fetch(src({ url: dir, path: "README.md" })), /is not a directory/);
     await assert.rejects(() => fetcher.fetch(src({ url: dir, path: "linked" })), /is not a directory/);
+    await assert.rejects(() => fetcher.fetch(src({ url: dir, path: ".git" })), /is not a directory/);
+    await assert.rejects(() => fetcher.fetch(src({ url: dir, path: "sub" })), /is not a directory/);
     await assert.rejects(() => fetcher.fetch(src({ url: dir, path: "../x" })), /invalid skill pack path/);
     await assert.rejects(() => fetcher.fetch(src({ url: dir, path: "/etc" })), /invalid skill pack path/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("a partial clone fetches the pack path's files with the pack's auth on every network step", async () => {
+  const { dir, outside } = makeMonorepo();
+  const tools = mkdtempSync(join(tmpdir(), "qm-git-wrapper-"));
+  const log = join(tools, "calls.log");
+  const wrapper = join(tools, "git");
+  writeFileSync(
+    wrapper,
+    `#!${process.execPath}
+const { appendFileSync } = require("node:fs");
+const { spawnSync } = require("node:child_process");
+const args = process.argv.slice(2);
+const keys = Array.from({ length: Number(process.env.GIT_CONFIG_COUNT ?? 0) }, (_, i) => process.env["GIT_CONFIG_KEY_" + i]);
+const run = (a) => spawnSync("git", a, { stdio: ["ignore", "pipe", "inherit"] });
+const result = run(args[0] === "clone" ? args.map((a) => (a.startsWith("/") ? "file://" + a : a)) : args);
+process.stdout.write(result.stdout);
+const promisor = args[0] === "checkout" ? run(["config", "remote.origin.promisor"]).stdout.toString().trim() : "";
+appendFileSync(${JSON.stringify(log)}, JSON.stringify({ cmd: args[0], keys, promisor }) + "\\n");
+process.exit(result.status ?? 1);
+`,
+  );
+  chmodSync(wrapper, 0o755);
+  try {
+    const fetcher = createGitFetcher({
+      gitBin: wrapper,
+      allowLocalRepos: true,
+      resolveAuth: async () => ({ header: "Authorization", value: "Bearer t0k", secret: "t0k" }),
+    });
+    const repo = await fetcher.fetch(src({ url: dir, path: ".agents" }));
+    assert.deepEqual(
+      repo.files.map((f) => [f.path, f.text]),
+      [
+        ["skills/demo/SKILL.md", "---\nname: demo\ndescription: d\n---\n# Body"],
+        ["skills/demo/results/log.md", "row\n"],
+      ],
+    );
+    const calls = readFileSync(log, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { cmd: string; keys: string[]; promisor: string });
+    for (const cmd of ["clone", "sparse-checkout", "checkout"]) {
+      assert.ok(calls.find((c) => c.cmd === cmd)?.keys.includes("http.extraHeader"), `${cmd} carries the pack auth`);
+    }
+    assert.equal(calls.find((c) => c.cmd === "checkout")?.promisor, "true", "the clone is partial");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+    rmSync(tools, { recursive: true, force: true });
   }
 });
 

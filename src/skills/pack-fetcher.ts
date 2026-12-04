@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { lookup as dnsLookup } from "node:dns/promises";
@@ -244,7 +244,6 @@ export function createGitFetcher(opts: GitFetcherOptions = {}): SkillPackFetcher
           path: relative(root, abs).split(sep).join("/"),
           text: binary ? "" : buf.toString("utf8"),
           binary,
-          ...(((await stat(abs)).mode & 0o111) !== 0 ? { executable: true } : {}),
         });
       }
     };
@@ -278,12 +277,11 @@ export function createGitFetcher(opts: GitFetcherOptions = {}): SkillPackFetcher
         }
         await git(["checkout", "--detach", "--quiet", ref || "HEAD"], repoDir, auth, repo.gitConfig);
         const commit = (await git(["rev-parse", "HEAD"], repoDir, undefined)).trim();
-        const root = join(repoDir, subdir);
-        const resolved = await realpath(root).catch(() => null);
-        if (resolved !== join(await realpath(repoDir), subdir) || !(await stat(root)).isDirectory()) {
-          throw new Error(`skill pack path "${subdir}" is not a directory at ${commit}`);
+        if (subdir) {
+          const type = await git(["cat-file", "-t", `HEAD:${subdir}`], repoDir, undefined).catch(() => "");
+          if (type.trim() !== "tree") throw new Error(`skill pack path "${subdir}" is not a directory at ${commit}`);
         }
-        const files = await readTree(root);
+        const files = await readTree(join(repoDir, subdir));
         return { commit, files };
       } finally {
         await rm(work, { recursive: true, force: true }).catch(() => {});
