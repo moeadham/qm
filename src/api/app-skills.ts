@@ -113,6 +113,7 @@ function skillPackSourceIdentity(pack: SkillPack): string {
   return JSON.stringify([
     pack.url,
     pack.ref,
+    pack.path || null,
     pack.syncMode,
     pack.trustTier,
     pack.config ?? null,
