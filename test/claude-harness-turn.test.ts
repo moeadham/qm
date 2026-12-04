@@ -54,6 +54,7 @@ mock.module("@anthropic-ai/claude-agent-sdk", {
 });
 
 const { createClaudeHarness } = await import("../src/harness/claude-harness.ts");
+const { ProviderTurnError } = await import("../src/core/turn-error.ts");
 
 function assistantMessage(id: string, text: string, usage: Record<string, number>): FakeSdkMessage {
   return {
@@ -1004,4 +1005,49 @@ test("a Claude turn stops when the organization's login cannot produce a token",
   await assert.rejects(harness.turns.runTurn(harnessTurn().turn), /reconnect the organization's Claude login/);
   assert.deepEqual(capturedOptions, {});
   assert.equal(readdirSync(tmpdir()).filter((name) => name.startsWith("qm-claude-")).length, before);
+});
+
+test("a revoked Claude login token fails the turn as a retryable auth error, and the retry uses the refreshed token", async () => {
+  const revoked = "Failed to authenticate. API Error: 401 OAuth access token has been revoked.";
+  let calls = 0;
+  currentScript = async function* (prompts) {
+    await prompts[Symbol.asyncIterator]().next();
+    calls++;
+    yield calls === 1 ? resultMessage(revoked, { is_error: true, api_error_status: 401 }) : resultMessage("done");
+  };
+  const tokens = ["token-before-refresh", "token-after-refresh"];
+  const harness = createClaudeHarness({ orgOauthToken: async () => tokens.shift() });
+  const first = harnessTurn();
+  await assert.rejects(harness.turns.runTurn(first.turn), (error: unknown) => {
+    assert.ok(error instanceof ProviderTurnError);
+    assert.equal(error.code, "auth");
+    assert.equal(error.retryable, true);
+    assert.equal(error.status, 401);
+    return true;
+  });
+  assert.equal((capturedOptions.env as NodeJS.ProcessEnv).CLAUDE_CODE_OAUTH_TOKEN, "token-before-refresh");
+  assert.equal(first.entries.filter((entry) => entry.type === "assistant").length, 0);
+  const retry = await harness.turns.runTurn(harnessTurn().turn);
+  assert.equal(retry.reply, "done");
+  assert.equal((capturedOptions.env as NodeJS.ProcessEnv).CLAUDE_CODE_OAUTH_TOKEN, "token-after-refresh");
+});
+
+test("a Claude API error is classified by status, and auth without a QM-managed login is not retried", async () => {
+  for (const [status, code, retryable, opts] of [
+    [401, "auth", false, { env: { ANTHROPIC_API_KEY: "env-key" } }],
+    [529, "transient", true, { orgOauthToken: async () => "org-token" }],
+  ] as const) {
+    currentScript = async function* (prompts) {
+      await prompts[Symbol.asyncIterator]().next();
+      yield resultMessage(`API Error: ${status}`, { is_error: true, api_error_status: status });
+    };
+    const { turn, entries } = harnessTurn();
+    await assert.rejects(createClaudeHarness(opts).turns.runTurn(turn), (error: unknown) => {
+      assert.ok(error instanceof ProviderTurnError);
+      assert.equal(error.code, code);
+      assert.equal(error.retryable, retryable);
+      return true;
+    });
+    assert.equal(entries.filter((entry) => entry.type === "assistant").length, 0);
+  }
 });
