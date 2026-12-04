@@ -158,3 +158,34 @@ test("a goal never falls back to a model that already refused in the same turn",
     globalThis.fetch = realFetch;
   }
 });
+
+test("a 401 on a ChatGPT subscription login retries, while the same 401 on an API key does not", async () => {
+  const segment = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const subscriptionToken = `${segment({ alg: "none" })}.${segment({ "https://api.openai.com/auth": { chatgpt_account_id: "acct" } })}.sig`;
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async () =>
+    new Response(JSON.stringify({ error: { type: "invalid_request_error", message: "token revoked" } }), {
+      status: 401,
+      headers: { "content-type": "application/json" },
+    })) as typeof globalThis.fetch;
+  try {
+    for (const [opts, retryable] of [
+      [
+        { modelId: "codex/gpt-5.6-sol", resolveProviderKeys: async () => ({ "openai-codex": subscriptionToken }) },
+        true,
+      ],
+      [{ modelId: "claude-sonnet-5", apiKey: "sk-test" }, false],
+    ] as const) {
+      const outcome = await createPiHarness(opts)
+        .turns.runTurn(goalTurn(`auth-${retryable}`, new AbortController().signal, []))
+        .then(
+          () => null,
+          (error: unknown) => error,
+        );
+      assert.ok(outcome instanceof ProviderTurnError, `expected a provider error, got ${String(outcome)}`);
+      assert.equal(outcome.retryable, retryable);
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
