@@ -222,6 +222,21 @@ export function createGitFetcher(opts: GitFetcherOptions = {}): SkillPackFetcher
     }
   }
 
+  async function remoteCommit(
+    repo: ValidatedRepo,
+    target: string,
+    cwd: string,
+    auth: GitAuth | undefined,
+  ): Promise<string> {
+    const out = await git(["ls-remote", repo.url, target, `${target}^{}`], cwd, auth, repo.gitConfig);
+    const shas = new Map(out.split("\n").map((line) => line.trim().split(/\s+/).reverse() as [string, string]));
+    const sha = [`${target}^{}`, target, `refs/heads/${target}`, `refs/tags/${target}^{}`, `refs/tags/${target}`]
+      .map((name) => shas.get(name))
+      .find((value) => value !== undefined);
+    if (!sha || !SHA_RE.test(sha)) throw new Error(`could not resolve ref "${target}" for skill pack`);
+    return sha;
+  }
+
   async function readTree(root: string): Promise<RepoFile[]> {
     const files: RepoFile[] = [];
     let totalBytes = 0;
@@ -266,10 +281,9 @@ export function createGitFetcher(opts: GitFetcherOptions = {}): SkillPackFetcher
       const work = await mkdtemp(join(tmpdir(), "qm-skill-src-"));
       const repoDir = join(work, "repo");
       try {
-        const sha = SHA_RE.test(ref) ? ref : "";
-        const branch = ref && !sha ? ["--branch", ref] : [];
+        const sha = SHA_RE.test(ref) ? ref : await remoteCommit(repo, ref || "HEAD", work, auth);
         await git(
-          ["clone", "--no-checkout", "--filter=blob:none", "--quiet", ...branch, repo.url, "repo"],
+          ["clone", "--no-checkout", "--filter=blob:none", "--quiet", repo.url, "repo"],
           work,
           auth,
           repo.gitConfig,
@@ -277,7 +291,7 @@ export function createGitFetcher(opts: GitFetcherOptions = {}): SkillPackFetcher
         if (subdir) {
           await git(["sparse-checkout", "set", "--cone", "--end-of-options", subdir], repoDir, auth, repo.gitConfig);
         }
-        await git(["checkout", "--detach", "--quiet", sha || "HEAD"], repoDir, auth, repo.gitConfig);
+        await git(["checkout", "--detach", "--quiet", sha], repoDir, auth, repo.gitConfig);
         const commit = (await git(["rev-parse", "HEAD"], repoDir, undefined)).trim();
         if (subdir) {
           const type = await git(["cat-file", "-t", `HEAD:${subdir}`], repoDir, auth, repo.gitConfig).catch(() => "");
@@ -295,18 +309,10 @@ export function createGitFetcher(opts: GitFetcherOptions = {}): SkillPackFetcher
       if (ref && !SHA_RE.test(ref) && !BRANCH_RE.test(ref)) throw new Error(`invalid skill pack ref: ${ref}`);
       const repo = await validateRepoUrl(pack.url, allowLocalRepos, lookup);
       const auth = opts.resolveAuth ? await opts.resolveAuth(pack) : undefined;
-      const target = ref && BRANCH_RE.test(ref) && !SHA_RE.test(ref) ? ref : "HEAD";
+      const target = ref && !SHA_RE.test(ref) ? ref : "HEAD";
       const work = await mkdtemp(join(tmpdir(), "qm-skill-ref-"));
       try {
-        const out = await git(["ls-remote", repo.url, target], work, auth, repo.gitConfig);
-        const sha =
-          out
-            .split("\n")
-            .map((l) => l.trim())
-            .filter(Boolean)[0]
-            ?.split(/\s+/)[0] ?? "";
-        if (!SHA_RE.test(sha)) throw new Error(`could not resolve ref "${target}" for skill pack`);
-        return sha;
+        return await remoteCommit(repo, target, work, auth);
       } finally {
         await rm(work, { recursive: true, force: true }).catch(() => {});
       }
