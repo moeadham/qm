@@ -266,8 +266,10 @@ export function createGitFetcher(opts: GitFetcherOptions = {}): SkillPackFetcher
       const work = await mkdtemp(join(tmpdir(), "qm-skill-src-"));
       const repoDir = join(work, "repo");
       try {
+        const sha = SHA_RE.test(ref) ? ref : "";
+        const branch = ref && !sha ? ["--branch", ref] : [];
         await git(
-          ["clone", "--no-checkout", "--filter=blob:none", "--quiet", repo.url, "repo"],
+          ["clone", "--no-checkout", "--filter=blob:none", "--quiet", ...branch, repo.url, "repo"],
           work,
           auth,
           repo.gitConfig,
@@ -275,10 +277,10 @@ export function createGitFetcher(opts: GitFetcherOptions = {}): SkillPackFetcher
         if (subdir) {
           await git(["sparse-checkout", "set", "--cone", "--end-of-options", subdir], repoDir, auth, repo.gitConfig);
         }
-        await git(["checkout", "--detach", "--quiet", ref || "HEAD"], repoDir, auth, repo.gitConfig);
+        await git(["checkout", "--detach", "--quiet", sha || "HEAD"], repoDir, auth, repo.gitConfig);
         const commit = (await git(["rev-parse", "HEAD"], repoDir, undefined)).trim();
         if (subdir) {
-          const type = await git(["cat-file", "-t", `HEAD:${subdir}`], repoDir, undefined).catch(() => "");
+          const type = await git(["cat-file", "-t", `HEAD:${subdir}`], repoDir, auth, repo.gitConfig).catch(() => "");
           if (type.trim() !== "tree") throw new Error(`skill pack path "${subdir}" is not a directory at ${commit}`);
         }
         const files = await readTree(join(repoDir, subdir));
