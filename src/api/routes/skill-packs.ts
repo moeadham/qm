@@ -4,6 +4,7 @@ import { audit, authorizeAdmin, orgScope } from "./shared.ts";
 import type { NewSkillPack, SkillPack } from "../../skills/skill-pack-store.ts";
 import type { PackConfig } from "../../skills/normalize.ts";
 import { parseScopeId, type ScopeId } from "../../types.ts";
+import { safeSkillFilePath } from "../../skills/skill-store.ts";
 
 function asSubset(v: unknown): "all" | string[] | undefined {
   if (v === "all" || v === undefined) return "all";
@@ -22,6 +23,16 @@ function asScopeIds(v: unknown): ScopeId[] | undefined {
     out.push(x);
   }
   return [...new Set(out)];
+}
+
+function asPath(v: unknown): string | null | undefined {
+  if (typeof v !== "string") return undefined;
+  if (!v.trim()) return "";
+  try {
+    return safeSkillFilePath(v.trim());
+  } catch {
+    return null;
+  }
 }
 
 function asConfig(v: unknown): PackConfig | undefined {
@@ -68,11 +79,14 @@ async function registerPack(ctx: ApiCtx): Promise<void> {
   const subset = asSubset(b.subset);
   if (subset === undefined)
     return sendJson(ctx.res, 400, { error: "bad_request", message: "subset must be 'all' or string[]" });
+  const path = asPath(b.path);
+  if (path === null)
+    return sendJson(ctx.res, 400, { error: "bad_request", message: "path must be a repo-relative directory" });
   const input: NewSkillPack = {
     kind: "git",
     url: b.url.trim(),
     ref: typeof b.ref === "string" ? b.ref.trim() : "",
-    ...(typeof b.path === "string" && b.path.trim() ? { path: b.path.trim() } : {}),
+    ...(path ? { path } : {}),
 
     syncMode: "pinned",
     trustTier: b.trustTier === "internal" ? "internal" : "third-party",
@@ -150,7 +164,10 @@ async function patchPack(ctx: ApiCtx): Promise<void> {
   const patch: Partial<Omit<SkillPack, "id" | "createdAt">> = {};
   if (typeof b.ref === "string" && b.ref.trim()) patch.ref = b.ref.trim();
   if (typeof b.url === "string" && b.url.trim()) patch.url = b.url.trim();
-  if (typeof b.path === "string") patch.path = b.path.trim();
+  const path = asPath(b.path);
+  if (path === null)
+    return sendJson(ctx.res, 400, { error: "bad_request", message: "path must be a repo-relative directory" });
+  if (path !== undefined) patch.path = path;
   if (b.trustTier === "internal" || b.trustTier === "third-party") patch.trustTier = b.trustTier;
   if (b.syncMode === "pinned" || b.syncMode === "tracked") patch.syncMode = b.syncMode;
   if (b.subset !== undefined) {

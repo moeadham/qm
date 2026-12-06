@@ -9,7 +9,6 @@ export interface RepoFile {
   path: string;
   text: string;
   binary: boolean;
-  executable?: boolean;
 }
 export interface FetchedRepo {
   commit: string;
@@ -71,7 +70,7 @@ function collectAssets(repo: FetchedRepo, skillDir: string): SkillFile[] | null 
     } catch {
       return null;
     }
-    out.push({ path: safe, content: f.text, ...(f.executable ? { executable: true } : {}) });
+    out.push({ path: safe, content: f.text });
   }
   return out.sort((a, b) => {
     if (a.path < b.path) return -1;
@@ -151,7 +150,7 @@ export function collectSharedBundle(repo: FetchedRepo, config?: PackConfig): Ski
     } catch {
       continue;
     }
-    out.push({ path: safe, content: f.text, ...(f.executable ? { executable: true } : {}) });
+    out.push({ path: safe, content: f.text });
   }
   return out.sort((a, b) => {
     if (a.path < b.path) return -1;
