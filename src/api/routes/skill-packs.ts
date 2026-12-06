@@ -72,6 +72,7 @@ async function registerPack(ctx: ApiCtx): Promise<void> {
     kind: "git",
     url: b.url.trim(),
     ref: typeof b.ref === "string" ? b.ref.trim() : "",
+    ...(typeof b.path === "string" && b.path.trim() ? { path: b.path.trim() } : {}),
 
     syncMode: "pinned",
     trustTier: b.trustTier === "internal" ? "internal" : "third-party",
@@ -149,6 +150,7 @@ async function patchPack(ctx: ApiCtx): Promise<void> {
   const patch: Partial<Omit<SkillPack, "id" | "createdAt">> = {};
   if (typeof b.ref === "string" && b.ref.trim()) patch.ref = b.ref.trim();
   if (typeof b.url === "string" && b.url.trim()) patch.url = b.url.trim();
+  if (typeof b.path === "string") patch.path = b.path.trim();
   if (b.trustTier === "internal" || b.trustTier === "third-party") patch.trustTier = b.trustTier;
   if (b.syncMode === "pinned" || b.syncMode === "tracked") patch.syncMode = b.syncMode;
   if (b.subset !== undefined) {

@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative, sep } from "node:path";
 import { lookup as dnsLookup } from "node:dns/promises";
@@ -9,6 +9,7 @@ import { errMessage } from "../util/errors.ts";
 import { isPrivateNetworkIp } from "../util/network.ts";
 import { isProbablyBinary } from "./seed.ts";
 import type { FetchedRepo, RepoFile } from "./ingest.ts";
+import { safeSkillFilePath } from "./skill-store.ts";
 import type { SkillPack } from "./skill-pack-store.ts";
 
 export interface SkillPackFetcher {
@@ -150,6 +151,15 @@ function scrub(s: string, auth: GitAuth | undefined): string {
   return auth ? s.split(auth.secret).join("***").split(auth.value).join("***") : s;
 }
 
+function packPath(pack: SkillPack): string {
+  if (!pack.path) return "";
+  try {
+    return safeSkillFilePath(pack.path);
+  } catch {
+    throw new Error(`invalid skill pack path: ${pack.path}`);
+  }
+}
+
 export function createGitFetcher(opts: GitFetcherOptions = {}): SkillPackFetcher {
   const gitBin = opts.gitBin ?? "git";
   const timeoutMs = opts.timeoutMs ?? 60_000;
@@ -234,6 +244,7 @@ export function createGitFetcher(opts: GitFetcherOptions = {}): SkillPackFetcher
           path: relative(root, abs).split(sep).join("/"),
           text: binary ? "" : buf.toString("utf8"),
           binary,
+          ...(((await stat(abs)).mode & 0o111) !== 0 ? { executable: true } : {}),
         });
       }
     };
@@ -249,16 +260,30 @@ export function createGitFetcher(opts: GitFetcherOptions = {}): SkillPackFetcher
     async fetch(pack) {
       const ref = (pack.ref ?? "").trim();
       if (ref && !SHA_RE.test(ref) && !BRANCH_RE.test(ref)) throw new Error(`invalid skill pack ref: ${ref}`);
+      const subdir = packPath(pack);
       const repo = await validateRepoUrl(pack.url, allowLocalRepos, lookup);
       const auth = opts.resolveAuth ? await opts.resolveAuth(pack) : undefined;
 
       const work = await mkdtemp(join(tmpdir(), "qm-skill-src-"));
       const repoDir = join(work, "repo");
       try {
-        await git(["clone", "--no-checkout", "--quiet", repo.url, "repo"], work, auth, repo.gitConfig);
-        await git(["checkout", "--detach", "--quiet", ref || "HEAD"], repoDir, undefined);
+        await git(
+          ["clone", "--no-checkout", "--filter=blob:none", "--quiet", repo.url, "repo"],
+          work,
+          auth,
+          repo.gitConfig,
+        );
+        if (subdir) {
+          await git(["sparse-checkout", "set", "--cone", "--end-of-options", subdir], repoDir, auth, repo.gitConfig);
+        }
+        await git(["checkout", "--detach", "--quiet", ref || "HEAD"], repoDir, auth, repo.gitConfig);
         const commit = (await git(["rev-parse", "HEAD"], repoDir, undefined)).trim();
-        const files = await readTree(repoDir);
+        const root = join(repoDir, subdir);
+        const resolved = await realpath(root).catch(() => null);
+        if (resolved !== join(await realpath(repoDir), subdir) || !(await stat(root)).isDirectory()) {
+          throw new Error(`skill pack path "${subdir}" is not a directory at ${commit}`);
+        }
+        const files = await readTree(root);
         return { commit, files };
       } finally {
         await rm(work, { recursive: true, force: true }).catch(() => {});

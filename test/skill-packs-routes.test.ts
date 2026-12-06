@@ -3,7 +3,7 @@ import "./support/auto-fake-sprites.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
@@ -213,6 +213,68 @@ test("register works with only a url (defaults to the repo's default branch)", a
     assert.deepEqual(imp.imported.sort(), ["reg-alpha", "reg-beta"]);
   } finally {
     rmSync(repo.dir, { recursive: true, force: true });
+    await s.close();
+  }
+});
+
+test("a pack registered with a path imports that directory's skills without the rest of the repo", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-mono-routes-"));
+  const g = (...a: string[]): void => {
+    execFileSync("git", a, {
+      cwd: dir,
+      stdio: "ignore",
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "t",
+        GIT_AUTHOR_EMAIL: "t@t",
+        GIT_COMMITTER_NAME: "t",
+        GIT_COMMITTER_EMAIL: "t@t",
+      },
+    });
+  };
+  g("init", "-q");
+  mkdirSync(join(dir, ".agents", "skills", "mono-eval", "results"), { recursive: true });
+  writeFileSync(
+    join(dir, ".agents", "skills", "mono-eval", "SKILL.md"),
+    md("name: mono-eval\ndescription: e\nscope: company"),
+  );
+  writeFileSync(join(dir, ".agents", "skills", "mono-eval", "results", "providers.md"), "| provider |");
+  writeFileSync(join(dir, ".agents", "skills", "mono-eval", "run.sh"), "#!/bin/sh\n");
+  chmodSync(join(dir, ".agents", "skills", "mono-eval", "run.sh"), 0o755);
+  mkdirSync(join(dir, "app"), { recursive: true });
+  writeFileSync(join(dir, "app", "server.mjs"), "export {};");
+  g("add", "-A");
+  g("commit", "-q", "-m", "init");
+  const s = start();
+  try {
+    const reg = await json(
+      await fetch(`${s.base}/v1/admin/skill-packs`, {
+        method: "POST",
+        headers: ADMIN,
+        body: JSON.stringify({ url: dir, path: ".agents" }),
+      }),
+    );
+    assert.equal(reg.pack.path, ".agents");
+    const imp = await json(
+      await fetch(`${s.base}/v1/admin/skill-packs/${reg.pack.id}/import`, {
+        method: "POST",
+        headers: ADMIN,
+        body: JSON.stringify({ selected: "all" }),
+      }),
+    );
+    assert.deepEqual(imp.imported, ["mono-eval"]);
+    const shared = (await s.built.skillBundles.get(reg.pack.id))?.files.map((f) => f.path) ?? [];
+    assert.deepEqual(shared, []);
+    const stored = (await s.built.skills.list()).find((skill) => skill.manifest.name === "mono-eval");
+    assert.deepEqual(
+      stored?.manifest.files?.map((f) => [f.path, f.content, f.executable === true]),
+      [
+        ["results/providers.md", "| provider |", false],
+        ["run.sh", "#!/bin/sh\n", true],
+      ],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
     await s.close();
   }
 });

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
+import { chmodSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGitFetcher, resolvePackAuth } from "../src/skills/pack-fetcher.ts";
@@ -106,6 +106,63 @@ const gitEnv = {
 };
 const gitOut = (dir: string, ...a: string[]): string =>
   execFileSync("git", a, { cwd: dir, env: gitEnv }).toString().trim();
+
+function makeMonorepo(): { dir: string; outside: string } {
+  const dir = mkdtempSync(join(tmpdir(), "qm-mono-fixture-"));
+  const outside = mkdtempSync(join(tmpdir(), "qm-mono-outside-"));
+  writeFileSync(join(outside, "secret.txt"), "not part of the repo");
+  const g = (...args: string[]): void => {
+    execFileSync("git", args, { cwd: dir, env: gitEnv, stdio: "ignore" });
+  };
+  g("init", "-q");
+  mkdirSync(join(dir, ".agents", "skills", "demo", "results"), { recursive: true });
+  writeFileSync(join(dir, ".agents", "skills", "demo", "SKILL.md"), "---\nname: demo\ndescription: d\n---\n# Body");
+  writeFileSync(join(dir, ".agents", "skills", "demo", "results", "log.md"), "row\n");
+  writeFileSync(join(dir, ".agents", "skills", "demo", "run.sh"), "#!/bin/sh\necho hi\n");
+  chmodSync(join(dir, ".agents", "skills", "demo", "run.sh"), 0o755);
+  mkdirSync(join(dir, "app"), { recursive: true });
+  for (let i = 0; i < 5; i++) writeFileSync(join(dir, "app", `f${i}.ts`), "export {};");
+  writeFileSync(join(dir, "README.md"), "# monorepo");
+  symlinkSync(outside, join(dir, "linked"));
+  g("add", "-A");
+  g("commit", "-q", "-m", "init");
+  return { dir, outside };
+}
+
+test("a pack path reads only that directory, as the pack root, past the rest of the repo", async () => {
+  const { dir, outside } = makeMonorepo();
+  try {
+    const repo = await createGitFetcher({ maxFiles: 3, allowLocalRepos: true }).fetch(
+      src({ url: dir, path: "./.agents/" }),
+    );
+    assert.deepEqual(
+      repo.files.map((f) => [f.path, f.executable === true]),
+      [
+        ["skills/demo/SKILL.md", false],
+        ["skills/demo/results/log.md", false],
+        ["skills/demo/run.sh", true],
+      ],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test("a pack path must be a real directory inside the checkout", async () => {
+  const { dir, outside } = makeMonorepo();
+  const fetcher = createGitFetcher({ allowLocalRepos: true });
+  try {
+    await assert.rejects(() => fetcher.fetch(src({ url: dir, path: "missing" })), /is not a directory/);
+    await assert.rejects(() => fetcher.fetch(src({ url: dir, path: "README.md" })), /is not a directory/);
+    await assert.rejects(() => fetcher.fetch(src({ url: dir, path: "linked" })), /is not a directory/);
+    await assert.rejects(() => fetcher.fetch(src({ url: dir, path: "../x" })), /invalid skill pack path/);
+    await assert.rejects(() => fetcher.fetch(src({ url: dir, path: "/etc" })), /invalid skill pack path/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
 
 test("resolveRef returns the default-branch HEAD and sees a pinned pack's line advance", async () => {
   const { dir, sha } = makeSourceRepo();

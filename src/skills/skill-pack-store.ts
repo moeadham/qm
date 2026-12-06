@@ -20,6 +20,7 @@ export interface SkillPack {
   kind: PackKind;
   url: string;
   ref: string;
+  path?: string;
   syncMode: SyncMode;
   trustTier: TrustTier;
   config?: PackConfig;
