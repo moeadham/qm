@@ -217,6 +217,77 @@ test("register works with only a url (defaults to the repo's default branch)", a
   }
 });
 
+test("a pack registered with a path imports that directory's skills without the rest of the repo", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "qm-mono-routes-"));
+  const g = (...a: string[]): void => {
+    execFileSync("git", a, {
+      cwd: dir,
+      stdio: "ignore",
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "t",
+        GIT_AUTHOR_EMAIL: "t@t",
+        GIT_COMMITTER_NAME: "t",
+        GIT_COMMITTER_EMAIL: "t@t",
+      },
+    });
+  };
+  g("init", "-q");
+  mkdirSync(join(dir, ".agents", "skills", "mono-eval", "results"), { recursive: true });
+  writeFileSync(
+    join(dir, ".agents", "skills", "mono-eval", "SKILL.md"),
+    md("name: mono-eval\ndescription: e\nscope: company"),
+  );
+  writeFileSync(join(dir, ".agents", "skills", "mono-eval", "results", "providers.md"), "| provider |");
+  mkdirSync(join(dir, "app"), { recursive: true });
+  writeFileSync(join(dir, "app", "server.mjs"), "export {};");
+  g("add", "-A");
+  g("commit", "-q", "-m", "init");
+  const s = start();
+  try {
+    const reg = await json(
+      await fetch(`${s.base}/v1/admin/skill-packs`, {
+        method: "POST",
+        headers: ADMIN,
+        body: JSON.stringify({ url: dir, path: ".agents" }),
+      }),
+    );
+    assert.equal(reg.pack.path, ".agents");
+    for (const path of ["../outside", "/etc"]) {
+      const bad = await fetch(`${s.base}/v1/admin/skill-packs`, {
+        method: "POST",
+        headers: ADMIN,
+        body: JSON.stringify({ url: dir, path }),
+      });
+      assert.equal(bad.status, 400);
+      const badPatch = await fetch(`${s.base}/v1/admin/skill-packs/${reg.pack.id}`, {
+        method: "PATCH",
+        headers: ADMIN,
+        body: JSON.stringify({ path }),
+      });
+      assert.equal(badPatch.status, 400);
+    }
+    const imp = await json(
+      await fetch(`${s.base}/v1/admin/skill-packs/${reg.pack.id}/import`, {
+        method: "POST",
+        headers: ADMIN,
+        body: JSON.stringify({ selected: "all" }),
+      }),
+    );
+    assert.deepEqual(imp.imported, ["mono-eval"]);
+    const shared = (await s.built.skillBundles.get(reg.pack.id))?.files.map((f) => f.path) ?? [];
+    assert.deepEqual(shared, []);
+    const stored = (await s.built.skills.list()).find((skill) => skill.manifest.name === "mono-eval");
+    assert.deepEqual(
+      stored?.manifest.files?.map((f) => [f.path, f.content]),
+      [["results/providers.md", "| provider |"]],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    await s.close();
+  }
+});
+
 test("a legacy published skill with an unsafe name does not block unrelated pack reconciliation", async () => {
   const repo = makeFixtureRepo();
   const s = start();

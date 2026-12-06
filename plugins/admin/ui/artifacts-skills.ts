@@ -134,7 +134,7 @@ export async function mountPacks(root: HTMLElement, c: Context) {
 export function packs(root: HTMLElement, rows: Data[], c: Context) {
   const paint = renderer(root);
   const detail = document.createElement("div");
-  const draft = { url: "", ref: "", exclude: "", slug: "", tier: "third-party" };
+  const draft = { url: "", ref: "", path: "", exclude: "", slug: "", tier: "third-party" };
   let advanced = false,
     registering = false,
     message = "",
@@ -186,6 +186,7 @@ export function packs(root: HTMLElement, rows: Data[], c: Context) {
       const response = await c.api("POST", "/api/skill-packs", {
         url: draft.url.trim(),
         ...(draft.ref.trim() ? { ref: draft.ref.trim() } : {}),
+        ...(draft.path.trim() ? { path: draft.path.trim() } : {}),
         ...(excluded.length ? { config: { exclude: excluded } } : {}),
         ...(draft.slug.trim() ? { authCredentialSlug: draft.slug.trim() } : {}),
         ...(draft.tier !== "third-party" ? { trustTier: draft.tier } : {}),
@@ -297,12 +298,12 @@ export function packs(root: HTMLElement, rows: Data[], c: Context) {
                 draw();
               }}
             >
-              ${"Advanced" + (!advanced && (draft.ref.trim() || draft.exclude.trim() || draft.slug.trim() || draft.tier !== "third-party") ? " •" : "")}</button
+              ${"Advanced" + (!advanced && (draft.ref.trim() || draft.path.trim() || draft.exclude.trim() || draft.slug.trim() || draft.tier !== "third-party") ? " •" : "")}</button
             ><button type="button" class="primary" ?disabled=${registering} @click=${register}>Register</button
             ><span class=${"status" + (tone ? " " + tone : "")}>${message}</span>
           </div>
           <div class=${"pack-adv" + (advanced ? "" : " hidden")}>
-            ${input("ref", "ref (branch or SHA)", "Pin to a branch or full 40-hex commit SHA. Blank = the repo's default branch.")}${input("exclude", "exclude globs, comma-separated", "e.g. trusted/*")}${input("slug", "deploy-token slug", "Private-repo deploy-token credential slug. Blank = your connected GitHub account.")}<select
+            ${input("ref", "ref (branch or SHA)", "Pin to a branch or full 40-hex commit SHA. Blank = the repo's default branch.")}${input("path", "path (e.g. .agents)", "Import only this directory of the repo, as if it were the repo root. Blank = the whole repo.")}${input("exclude", "exclude globs, comma-separated", "e.g. trusted/*")}${input("slug", "deploy-token slug", "Private-repo deploy-token credential slug. Blank = your connected GitHub account.")}<select
               title="Trust tier"
               .value=${draft.tier}
               @change=${change("tier")}

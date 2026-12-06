@@ -216,7 +216,7 @@ test("pack registration draft is collected from state with advanced fields", asy
   };
   skills.packs(root, [], c);
   const fields = root.querySelectorAll<HTMLInputElement>("input");
-  for (const [i, value] of ["https://example.com/skills", "main", "private/*, drafts/*", "deploy-token"].entries()) {
+  for (const [i, value] of ["https://example.com/skills", "main", ".agents", "private/*, drafts/*", "deploy-token"].entries()) {
     fields[i].value = value;
     fields[i].dispatchEvent(new dom.window.Event("input"));
   }
@@ -224,6 +224,7 @@ test("pack registration draft is collected from state with advanced fields", asy
   [...root.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Register")!.click();
   await tick();
   assert.equal(calls[0][2].ref, "main");
+  assert.equal(calls[0][2].path, ".agents");
   assert.equal(JSON.stringify(calls[0][2].config.exclude), '["private/*","drafts/*"]');
   dom.window.close();
 });

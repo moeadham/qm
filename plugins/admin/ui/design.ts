@@ -378,6 +378,10 @@ export function show(context: Context) {
                   <label for="design-pack-path">Path</label
                   ><input id="design-pack-path" type="text" placeholder="skills/" />
                 </div>
+                <div>
+                  <label for="design-pack-exclude">Exclude</label
+                  ><input id="design-pack-exclude" type="text" placeholder="drafts/*" />
+                </div>
               </div>
               <p class="hint" id="design-pack-status" role="status">${state.packStatus}</p>`,
             true,
