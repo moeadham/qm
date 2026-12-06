@@ -172,3 +172,47 @@ test("a burst of sync requests during one running sync causes exactly one more r
   assert.deepEqual(reconciled, ["c2", "c3"]);
   assert.equal(runs.count, 2, "three requests during the first run add one run, not three");
 });
+
+test("a sync requested while the running sync is releasing its lease is still synced", async () => {
+  const packs = createSkillPackStore();
+  const s = await packs.create(base);
+  await packs.recordImport(s.id, { at: 0, commit: "c1", status: "ok" });
+  const heads: Record<string, string> = { [s.id]: "c2" };
+  const reconciled: string[] = [];
+  const busy = new Set<string>();
+  let releasing!: () => void;
+  const inRelease = new Promise<void>((r) => (releasing = r));
+  let finishRelease!: () => void;
+  const released = new Promise<void>((r) => (finishRelease = r));
+  let pauses = 1;
+  const engine = createSkillSyncEngine({
+    packs,
+    fetcher: fakeFetcher(heads),
+    reconcile: async (id) => {
+      reconciled.push(heads[id]!);
+      await packs.recordImport(id, { at: 0, commit: heads[id]!, status: "ok" });
+    },
+    leaderLease: {
+      async hold(key, fn) {
+        if (busy.has(key)) return null;
+        busy.add(key);
+        try {
+          return await fn(new Promise<void>(() => {}));
+        } finally {
+          if (pauses-- > 0) {
+            releasing();
+            await released;
+          }
+          busy.delete(key);
+        }
+      },
+    },
+  });
+  const first = engine.requestSync(s.id);
+  await inRelease;
+  heads[s.id] = "c3";
+  await engine.requestSync(s.id);
+  finishRelease();
+  await first;
+  assert.deepEqual(reconciled, ["c2", "c3"]);
+});

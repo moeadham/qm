@@ -10,7 +10,7 @@ import { safeSkillFilePath } from "../../skills/skill-store.ts";
 import { checkDelivery } from "../../webhooks/verifiers.ts";
 import { reportFailureAs } from "../../util/errors.ts";
 
-function publicPack({ webhookNonce, ...pack }: SkillPack) {
+function publicPack({ webhookNonce, syncRequestId: _syncRequestId, ...pack }: SkillPack) {
   return { ...pack, webhook: Boolean(webhookNonce) };
 }
 

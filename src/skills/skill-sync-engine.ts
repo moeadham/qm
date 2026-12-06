@@ -43,14 +43,12 @@ export function createSkillSyncEngine(deps: SkillSyncDeps): SkillSyncEngine {
   }
 
   const syncPack = async (packId: string): Promise<boolean> => {
-    const ran = await leaderLease.hold(`skills:sync:pack:${packId}`, async () => {
-      for (;;) {
-        const requested = (await deps.packs.get(packId))?.syncRequestId;
-        await syncOne(packId);
-        if ((await deps.packs.get(packId))?.syncRequestId === requested) return true;
-      }
-    });
-    return ran === true;
+    for (;;) {
+      const requested = (await deps.packs.get(packId))?.syncRequestId;
+      const ran = await leaderLease.hold(`skills:sync:pack:${packId}`, () => syncOne(packId).then(() => true));
+      if (ran !== true) return false;
+      if ((await deps.packs.get(packId))?.syncRequestId === requested) return true;
+    }
   };
 
   const requestSync = async (packId: string): Promise<void> => {
