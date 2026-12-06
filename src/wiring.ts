@@ -3227,6 +3227,7 @@ export function serverDeps(
     ...(built.appPageViews ? { appPageViews: built.appPageViews } : {}),
     scheduler: built.scheduler,
     webhookReceiver: built.webhookReceiver,
+    skillSync: built.skillSyncEngine,
     loopIngress: built.loopIngress,
     identity: built.identity,
     principalLinks: built.principalLinks,

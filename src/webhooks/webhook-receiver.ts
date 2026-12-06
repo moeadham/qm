@@ -1,6 +1,6 @@
 import type { Destination, Webhook } from "../types.ts";
 import type { WebhookStore } from "./webhook-store.ts";
-import { getVerifier, type VerifierInput } from "./verifiers.ts";
+import { checkDelivery, getVerifier, type VerifierInput } from "./verifiers.ts";
 import { runTrigger, type TriggerDeps } from "../triggers/run-trigger.ts";
 import { buildWebhookWakeEnvelope, capForEscaping } from "../core/wake-envelope.ts";
 import { errMessage, reportFailure, reportFailureAs } from "../util/errors.ts";
@@ -83,20 +83,15 @@ export function createWebhookReceiver(deps: WebhookReceiverDeps): WebhookReceive
       const wh = await deps.webhooks.get(id);
       if (!wh || !wh.enabled) return { status: 404 };
 
-      const verifier = getVerifier(wh.verification.scheme);
-      if (!verifier) return { status: 404 };
-
       const input: VerifierInput = {
         ...(wh.verification.secret ? { secret: wh.verification.secret } : {}),
         headers: req.headers,
         rawBody: req.rawBody,
       };
-      if (!verifier.verify(input)) return { status: 401 };
-
       const parsed = parseBody(req.headers, req.rawBody);
-
-      const hs = verifier.handshake?.(input, parsed);
-      if (hs != null) return { status: 200, body: hs };
+      const checked = checkDelivery(wh.verification.scheme, input, parsed);
+      if (checked) return checked;
+      const verifier = getVerifier(wh.verification.scheme)!;
 
       if (!passesFilters(wh.filters, parsed)) return { status: 200, body: "skipped" };
 

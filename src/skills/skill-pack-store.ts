@@ -27,6 +27,8 @@ export interface SkillPack {
   targetScopeId: ScopeId;
   subset: "all" | string[];
   authCredentialSlug?: string;
+  webhookNonce?: string;
+  syncRequestId?: string;
   createdBy: string;
   createdAt: number;
   lastImport?: ImportRecord;

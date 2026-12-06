@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { SkillPackStore } from "./skill-pack-store.ts";
 import type { SkillPackFetcher } from "./pack-fetcher.ts";
 import { createNoopLeaderLease, type LeaderLease } from "../persistence/leader-lease.ts";
@@ -9,6 +10,8 @@ const DEFAULT_INTERVAL_MS = 300_000;
 
 export interface SkillSyncEngine {
   tick(now?: number): Promise<void>;
+  syncPack(packId: string): Promise<boolean>;
+  requestSync(packId: string): Promise<void>;
   start(intervalMs: number): void;
   stop(): Promise<void>;
 }
@@ -39,10 +42,25 @@ export function createSkillSyncEngine(deps: SkillSyncDeps): SkillSyncEngine {
     }
   }
 
+  const syncPack = async (packId: string): Promise<boolean> => {
+    for (;;) {
+      const requested = (await deps.packs.get(packId))?.syncRequestId;
+      const ran = await leaderLease.hold(`skills:sync:pack:${packId}`, () => syncOne(packId).then(() => true));
+      if (ran !== true) return false;
+      if ((await deps.packs.get(packId))?.syncRequestId === requested) return true;
+    }
+  };
+
+  const requestSync = async (packId: string): Promise<void> => {
+    await deps.packs.update(packId, { syncRequestId: randomUUID() });
+    await syncPack(packId);
+  };
+
   async function syncAll(): Promise<void> {
     for (const pack of await deps.packs.list()) {
       try {
-        await syncOne(pack.id);
+        if (!(await syncPack(pack.id)))
+          console.log("%s", `[skill-sync] pack ${pack.id} skipped: another sync of it is running`);
       } catch (e) {
         console.error("%s", `[skill-sync] pack ${pack.id} failed:`, errMessage(e));
       }
@@ -58,5 +76,5 @@ export function createSkillSyncEngine(deps: SkillSyncDeps): SkillSyncEngine {
     DEFAULT_INTERVAL_MS,
     { label: "skill-sync" },
   );
-  return { tick, start: sweeper.start, stop: sweeper.stop };
+  return { tick, syncPack, requestSync, start: sweeper.start, stop: sweeper.stop };
 }

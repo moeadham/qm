@@ -7,7 +7,9 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import { createInsecureTestServer } from "../src/api/server.ts";
+import { createHmac } from "node:crypto";
+import { createInsecureTestServer, createServer } from "../src/api/server.ts";
+import { signRequest } from "../src/auth/source-auth.ts";
 import { buildApp } from "../src/wiring.ts";
 import { testConfig } from "./support/test-config.ts";
 
@@ -1142,5 +1144,115 @@ test("a pack skill whose name collides with a native skill in ANOTHER scope stil
   } finally {
     rmSync(dir, { recursive: true, force: true });
     await s.close();
+  }
+});
+
+test("a signed GitHub push webhook syncs a tracked pack; bad, rotated and disabled secrets are refused", async () => {
+  const SECRET = "skill-pack-webhook-signing-secret".repeat(2);
+  const repo = makeFixtureRepo();
+  const dataDir = mkdtempSync(join(tmpdir(), "pack-webhook-"));
+  const built = buildApp(testConfig({ dataDir, signingSecret: SECRET }));
+  const server = createServer(built.app, {
+    admin: built.admin,
+    auditLog: built.auditLog,
+    sessions: built.sessions,
+    errors: built.errors,
+    signingSecret: SECRET,
+    skillSync: built.skillSyncEngine,
+  });
+  server.listen(0);
+  const base = `http://localhost:${(server.address() as AddressInfo).port}`;
+  const admin = (method: string, path: string, body?: unknown) => {
+    const raw = body === undefined ? "" : JSON.stringify(body);
+    const ts = Math.floor(Date.now() / 1000);
+    return fetch(`${base}${path}`, {
+      method,
+      headers: {
+        ...ADMIN,
+        "x-timestamp": String(ts),
+        "x-signature": signRequest(SECRET, ts, `${method}\n${path}\n${raw}`),
+      },
+      ...(raw ? { body: raw } : {}),
+    });
+  };
+  const deliver = (path: string, secret: string, event: string, payload: unknown) => {
+    const raw = JSON.stringify(payload);
+    return fetch(`${base}${path}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-github-event": event,
+        "x-github-delivery": crypto.randomUUID(),
+        "x-hub-signature-256": `sha256=${createHmac("sha256", secret).update(raw).digest("hex")}`,
+      },
+      body: raw,
+    });
+  };
+  const alphaDescription = async () =>
+    (await built.app.listSkills()).find((s) => s.manifest.name === "reg-alpha" && s.status === "published")?.manifest
+      .description;
+  try {
+    const { pack } = await json(await admin("POST", "/v1/admin/skill-packs", { url: repo.dir, ref: "" }));
+    assert.equal(
+      (await admin("POST", `/v1/admin/skill-packs/${pack.id}/import`, { selected: ["reg-alpha"] })).status,
+      200,
+    );
+    assert.equal((await admin("PATCH", `/v1/admin/skill-packs/${pack.id}`, { syncMode: "tracked" })).status, 200);
+    const hookPath = `/v1/skill-packs/${pack.id}/webhook`;
+
+    assert.equal((await deliver(hookPath, "guess", "push", {})).status, 404, "no webhook until an admin enables one");
+    assert.equal((await admin("POST", "/v1/admin/skill-packs/no-such-pack/webhook")).status, 404);
+
+    const enabled = await json(await admin("POST", `/v1/admin/skill-packs/${pack.id}/webhook`));
+    assert.equal(enabled.path, hookPath);
+    assert.ok(typeof enabled.secret === "string" && enabled.secret.length >= 32);
+    const listed = (await json(await admin("GET", "/v1/admin/skill-packs"))).packs.find((p: any) => p.id === pack.id);
+    assert.equal(listed.webhook, true);
+    assert.ok(!JSON.stringify(listed).includes(enabled.secret), "the pack list never exposes the secret");
+    assert.equal(listed.webhookNonce, undefined);
+
+    const ping = await deliver(hookPath, enabled.secret, "ping", { zen: "hi" });
+    assert.equal(ping.status, 200);
+    assert.equal(await ping.text(), "pong");
+
+    const g = (...a: string[]) =>
+      execFileSync("git", a, {
+        cwd: repo.dir,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_NAME: "t",
+          GIT_AUTHOR_EMAIL: "t@t",
+          GIT_COMMITTER_NAME: "t",
+          GIT_COMMITTER_EMAIL: "t@t",
+        },
+        stdio: "ignore",
+      });
+    writeFileSync(
+      join(repo.dir, "skills", "reg-alpha", "SKILL.md"),
+      md("name: reg-alpha\ndescription: pushed\nscope: company"),
+    );
+    g("commit", "-qam", "update alpha");
+
+    assert.equal((await deliver(hookPath, "wrong-secret", "push", { ref: "refs/heads/main" })).status, 401);
+    assert.equal(await alphaDescription(), "a", "a forged delivery syncs nothing");
+
+    assert.equal((await deliver(hookPath, enabled.secret, "push", { ref: "refs/heads/main" })).status, 202);
+    for (let i = 0; i < 100 && (await alphaDescription()) !== "pushed"; i++)
+      await new Promise((r) => setTimeout(r, 50));
+    assert.equal(await alphaDescription(), "pushed", "a signed push syncs the tracked pack");
+
+    await new Promise((r) => setTimeout(r, 1100));
+    const rotate = await admin("POST", `/v1/admin/skill-packs/${pack.id}/webhook`);
+    assert.equal(rotate.status, 200);
+    const rotated = await json(rotate);
+    assert.notEqual(rotated.secret, enabled.secret);
+    assert.equal((await deliver(hookPath, enabled.secret, "push", {})).status, 401, "rotation retires the old secret");
+
+    assert.equal((await admin("DELETE", `/v1/admin/skill-packs/${pack.id}/webhook`)).status, 200);
+    assert.equal((await deliver(hookPath, rotated.secret, "push", {})).status, 404, "a disabled webhook is gone");
+  } finally {
+    await new Promise<void>((r) => server.close(() => r()));
+    rmSync(repo.dir, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });

@@ -1,10 +1,25 @@
+import { createHmac, randomBytes } from "node:crypto";
 import { sendJson } from "../http.ts";
-import type { ApiCtx, Route } from "./route.ts";
+import { readWebhookBody, sendDelivery } from "./webhooks.ts";
+import type { ApiCtx, BaseCtx, Route } from "./route.ts";
 import { audit, authorizeAdmin, orgScope } from "./shared.ts";
 import type { NewSkillPack, SkillPack } from "../../skills/skill-pack-store.ts";
 import type { PackConfig } from "../../skills/normalize.ts";
 import { parseScopeId, type ScopeId } from "../../types.ts";
 import { safeSkillFilePath } from "../../skills/skill-store.ts";
+import { checkDelivery } from "../../webhooks/verifiers.ts";
+import { reportFailureAs } from "../../util/errors.ts";
+
+function publicPack({ webhookNonce, syncRequestId: _syncRequestId, ...pack }: SkillPack) {
+  return { ...pack, webhook: Boolean(webhookNonce) };
+}
+
+function packWebhookSecret(signingSecret: string, pack: SkillPack): string | null {
+  if (!pack.webhookNonce) return null;
+  return createHmac("sha256", signingSecret)
+    .update(`skill-pack-webhook:${pack.id}:${pack.webhookNonce}`)
+    .digest("base64url");
+}
 
 function asSubset(v: unknown): "all" | string[] | undefined {
   if (v === "all" || v === undefined) return "all";
@@ -59,7 +74,7 @@ async function listPacks(ctx: ApiCtx): Promise<void> {
       importedByPack.set(sk.pack.packId, set);
     }
   }
-  const decorated = packs.map((p) => ({ ...p, importedCount: importedByPack.get(p.id)?.size ?? 0 }));
+  const decorated = packs.map((p) => ({ ...publicPack(p), importedCount: importedByPack.get(p.id)?.size ?? 0 }));
   audit(ctx.deps, {
     principalId: actor.id,
     action: "skill_packs.read",
@@ -105,7 +120,7 @@ async function registerPack(ctx: ApiCtx): Promise<void> {
     resource: pack.id,
     scopeLabel: pack.targetScopeId,
   });
-  sendJson(ctx.res, 200, { pack });
+  sendJson(ctx.res, 200, { pack: publicPack(pack) });
 }
 
 async function packCatalog(ctx: ApiCtx): Promise<void> {
@@ -184,7 +199,7 @@ async function patchPack(ctx: ApiCtx): Promise<void> {
     resource: pack.id,
     scopeLabel: pack.targetScopeId,
   });
-  sendJson(ctx.res, 200, { pack });
+  sendJson(ctx.res, 200, { pack: publicPack(pack) });
 }
 
 async function removePack(ctx: ApiCtx): Promise<void> {
@@ -200,6 +215,55 @@ async function removePack(ctx: ApiCtx): Promise<void> {
   sendJson(ctx.res, 200, result);
 }
 
+async function enablePackWebhook(ctx: ApiCtx): Promise<void> {
+  const actor = await authorizeAdmin(ctx, orgScope(ctx.deps));
+  if (!actor) return;
+  if (!ctx.deps.signingSecret || !ctx.deps.skillSync || !(await ctx.app.getSkillPack(ctx.params.id!)))
+    return sendJson(ctx.res, 404, { error: "not_found" });
+  const pack = await ctx.app.updateSkillPack(ctx.params.id!, { webhookNonce: randomBytes(16).toString("hex") });
+  audit(ctx.deps, {
+    principalId: actor.id,
+    action: "skill_pack.webhook.rotate",
+    resource: pack.id,
+    scopeLabel: pack.targetScopeId,
+  });
+  sendJson(ctx.res, 200, {
+    path: `/v1/skill-packs/${pack.id}/webhook`,
+    secret: packWebhookSecret(ctx.deps.signingSecret, pack),
+  });
+}
+
+async function disablePackWebhook(ctx: ApiCtx): Promise<void> {
+  const actor = await authorizeAdmin(ctx, orgScope(ctx.deps));
+  if (!actor) return;
+  if (!(await ctx.app.getSkillPack(ctx.params.id!))) return sendJson(ctx.res, 404, { error: "not_found" });
+  const pack = await ctx.app.updateSkillPack(ctx.params.id!, { webhookNonce: undefined });
+  audit(ctx.deps, {
+    principalId: actor.id,
+    action: "skill_pack.webhook.disable",
+    resource: pack.id,
+    scopeLabel: pack.targetScopeId,
+  });
+  sendJson(ctx.res, 200, { pack: publicPack(pack) });
+}
+
+async function packWebhook(ctx: BaseCtx): Promise<void> {
+  const { req, res, deps, app, params } = ctx;
+  const rawBody = await readWebhookBody(ctx);
+  if (rawBody === null) return;
+  const pack = deps.signingSecret && deps.skillSync ? await app.getSkillPack(params.id!) : null;
+  const secret = pack && deps.signingSecret ? packWebhookSecret(deps.signingSecret, pack) : null;
+  if (!pack || !secret || !deps.skillSync) return sendDelivery(res, { status: 404 });
+  const checked = checkDelivery("github", { secret, headers: req.headers, rawBody }, null);
+  if (checked) return sendDelivery(res, checked);
+  void deps.skillSync.requestSync(pack.id).catch(reportFailureAs(`skill pack webhook sync ${pack.id}`, undefined));
+  sendDelivery(res, { status: 202 });
+}
+
+export const skillPackWebhookRoutes: ReadonlyArray<Route<BaseCtx>> = [
+  { method: "POST", path: "/v1/skill-packs/:id/webhook", auth: "public", handle: packWebhook },
+];
+
 export const skillPackRoutes: ReadonlyArray<Route<ApiCtx>> = [
   { method: "POST", path: "/v1/admin/skill-packs", auth: "either", handle: registerPack },
   { method: "GET", path: "/v1/admin/skill-packs", auth: "either", handle: listPacks },
@@ -208,4 +272,6 @@ export const skillPackRoutes: ReadonlyArray<Route<ApiCtx>> = [
   { method: "POST", path: "/v1/admin/skill-packs/:id/sync", auth: "either", handle: syncPack },
   { method: "PATCH", path: "/v1/admin/skill-packs/:id", auth: "either", handle: patchPack },
   { method: "DELETE", path: "/v1/admin/skill-packs/:id", auth: "either", handle: removePack },
+  { method: "POST", path: "/v1/admin/skill-packs/:id/webhook", auth: "either", handle: enablePackWebhook },
+  { method: "DELETE", path: "/v1/admin/skill-packs/:id/webhook", auth: "either", handle: disablePackWebhook },
 ];

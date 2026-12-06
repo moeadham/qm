@@ -96,3 +96,123 @@ test("one failing pack never aborts the tick", async () => {
   await engine.tick();
   assert.deepEqual(calls, [good.id], "the healthy pack is still reconciled despite the failing one");
 });
+
+function blockingEngine(packs: ReturnType<typeof createSkillPackStore>, heads: Record<string, string>) {
+  const reconciled: string[] = [];
+  let release!: () => void;
+  const released = new Promise<void>((r) => (release = r));
+  let started!: () => void;
+  const running = new Promise<void>((r) => (started = r));
+  const busy = new Set<string>();
+  const fetcher = fakeFetcher(heads);
+  const runs = { count: 0 };
+  const engine = createSkillSyncEngine({
+    packs,
+    fetcher: {
+      ...fetcher,
+      resolveRef: (pack) => {
+        runs.count += 1;
+        return fetcher.resolveRef(pack);
+      },
+    },
+    reconcile: async (id) => {
+      const commit = heads[id]!;
+      reconciled.push(commit);
+      if (reconciled.length === 1) {
+        started();
+        await released;
+      }
+      await packs.recordImport(id, { at: 0, commit, status: "ok" });
+    },
+    leaderLease: {
+      async hold(key, fn) {
+        if (busy.has(key)) return null;
+        busy.add(key);
+        try {
+          return await fn(new Promise<void>(() => {}));
+        } finally {
+          busy.delete(key);
+        }
+      },
+    },
+  });
+  return { engine, reconciled, running, release, runs };
+}
+
+test("a sync requested while that pack is already syncing returns at once and the running sync picks up the newer commit", async () => {
+  const packs = createSkillPackStore();
+  const s = await packs.create(base);
+  await packs.recordImport(s.id, { at: 0, commit: "c1", status: "ok" });
+  const heads: Record<string, string> = { [s.id]: "c2" };
+  const { engine, reconciled, running, release } = blockingEngine(packs, heads);
+  const first = engine.requestSync(s.id);
+  await running;
+  heads[s.id] = "c3";
+  await engine.requestSync(s.id);
+  assert.deepEqual(reconciled, ["c2"], "the second request does not wait for or duplicate the running sync");
+  release();
+  await first;
+  assert.deepEqual(reconciled, ["c2", "c3"], "the running sync sees the request and syncs the newer commit");
+  assert.equal(await engine.syncPack(s.id), true);
+  assert.deepEqual(reconciled, ["c2", "c3"]);
+});
+
+test("a burst of sync requests during one running sync causes exactly one more run", async () => {
+  const packs = createSkillPackStore();
+  const s = await packs.create(base);
+  await packs.recordImport(s.id, { at: 0, commit: "c1", status: "ok" });
+  const heads: Record<string, string> = { [s.id]: "c2" };
+  const { engine, reconciled, running, release, runs } = blockingEngine(packs, heads);
+  const first = engine.requestSync(s.id);
+  await running;
+  heads[s.id] = "c3";
+  await Promise.all([1, 2, 3].map(() => engine.requestSync(s.id)));
+  release();
+  await first;
+  assert.deepEqual(reconciled, ["c2", "c3"]);
+  assert.equal(runs.count, 2, "three requests during the first run add one run, not three");
+});
+
+test("a sync requested while the running sync is releasing its lease is still synced", async () => {
+  const packs = createSkillPackStore();
+  const s = await packs.create(base);
+  await packs.recordImport(s.id, { at: 0, commit: "c1", status: "ok" });
+  const heads: Record<string, string> = { [s.id]: "c2" };
+  const reconciled: string[] = [];
+  const busy = new Set<string>();
+  let releasing!: () => void;
+  const inRelease = new Promise<void>((r) => (releasing = r));
+  let finishRelease!: () => void;
+  const released = new Promise<void>((r) => (finishRelease = r));
+  let pauses = 1;
+  const engine = createSkillSyncEngine({
+    packs,
+    fetcher: fakeFetcher(heads),
+    reconcile: async (id) => {
+      reconciled.push(heads[id]!);
+      await packs.recordImport(id, { at: 0, commit: heads[id]!, status: "ok" });
+    },
+    leaderLease: {
+      async hold(key, fn) {
+        if (busy.has(key)) return null;
+        busy.add(key);
+        try {
+          return await fn(new Promise<void>(() => {}));
+        } finally {
+          if (pauses-- > 0) {
+            releasing();
+            await released;
+          }
+          busy.delete(key);
+        }
+      },
+    },
+  });
+  const first = engine.requestSync(s.id);
+  await inRelease;
+  heads[s.id] = "c3";
+  await engine.requestSync(s.id);
+  finishRelease();
+  await first;
+  assert.deepEqual(reconciled, ["c2", "c3"]);
+});

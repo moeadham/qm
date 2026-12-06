@@ -1207,7 +1207,9 @@ async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> 
 
   if (
     method === "POST" &&
-    (/^\/v1\/webhooks\/incoming\/[^/]+$/.test(pathname) || /^\/v1\/loop-ingress\/[^/]+$/.test(pathname))
+    (/^\/v1\/webhooks\/incoming\/[^/]+$/.test(pathname) ||
+      /^\/v1\/skill-packs\/[^/]+\/webhook$/.test(pathname) ||
+      /^\/v1\/loop-ingress\/[^/]+$/.test(pathname))
   ) {
     return proxyToUpstream(
       req,
