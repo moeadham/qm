@@ -155,8 +155,8 @@ function packPath(pack: SkillPack): string {
   if (!pack.path) return "";
   try {
     return safeSkillFilePath(pack.path);
-  } catch {
-    throw new Error(`invalid skill pack path: ${pack.path}`);
+  } catch (error) {
+    throw new Error(`invalid skill pack path: ${pack.path}`, { cause: error });
   }
 }
 
@@ -302,8 +302,13 @@ export function createGitFetcher(opts: GitFetcherOptions = {}): SkillPackFetcher
         await git(["checkout", "--detach", "--quiet", sha], repoDir, auth, repo.gitConfig);
         const commit = (await git(["rev-parse", "HEAD"], repoDir, undefined)).trim();
         if (subdir) {
-          const type = await git(["cat-file", "-t", `HEAD:${subdir}`], repoDir, auth, repo.gitConfig).catch(() => "");
-          if (type.trim() !== "tree") throw new Error(`skill pack path "${subdir}" is not a directory at ${commit}`);
+          const notDirectory = `skill pack path "${subdir}" is not a directory at ${commit}`;
+          const type = await git(["cat-file", "-t", `HEAD:${subdir}`], repoDir, auth, repo.gitConfig).catch(
+            (error: unknown) => {
+              throw new Error(`${notDirectory}: ${errMessage(error)}`, { cause: error });
+            },
+          );
+          if (type.trim() !== "tree") throw new Error(`${notDirectory}: it is a ${type.trim()}`);
         }
         const files = await readTree(join(repoDir, subdir));
         return { commit, files };
