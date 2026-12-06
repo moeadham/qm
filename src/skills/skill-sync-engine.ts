@@ -42,16 +42,32 @@ export function createSkillSyncEngine(deps: SkillSyncDeps): SkillSyncEngine {
     }
   }
 
-  const syncPack = async (packId: string, opts: { waitMs?: number } = {}): Promise<void> => {
-    const deadline = Date.now() + (opts.waitMs ?? 0);
+  const waiting = new Map<string, Promise<void>>();
+
+  const attempt = (packId: string): Promise<boolean | null> =>
+    leaderLease.hold(`skills:sync:pack:${packId}`, async () => (await syncOne(packId), true));
+
+  const waitForPack = async (packId: string, deadline: number): Promise<void> => {
     for (;;) {
-      if (await leaderLease.hold(`skills:sync:pack:${packId}`, async () => (await syncOne(packId), true))) return;
+      if (await attempt(packId)) return;
       if (Date.now() >= deadline) {
         console.log("%s", `[skill-sync] pack ${packId} sync skipped: another sync of it is running`);
         return;
       }
       await sleep(PACK_LEASE_RETRY_MS);
     }
+  };
+
+  const syncPack = async (packId: string, opts: { waitMs?: number } = {}): Promise<void> => {
+    if (!opts.waitMs) {
+      await attempt(packId);
+      return;
+    }
+    const queued = waiting.get(packId);
+    if (queued) return queued;
+    const run = waitForPack(packId, Date.now() + opts.waitMs).finally(() => waiting.delete(packId));
+    waiting.set(packId, run);
+    return run;
   };
 
   async function syncAll(): Promise<void> {

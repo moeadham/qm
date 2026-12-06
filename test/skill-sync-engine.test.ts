@@ -125,10 +125,10 @@ test("a pack sync requested while that pack is already syncing waits and then pi
   });
   busy.add(`skills:sync:pack:${s.id}`);
   heads[s.id] = "c2";
-  const waiting = engine.syncPack(s.id, { waitMs: 10_000 });
+  const waiting = [1, 2, 3].map(() => engine.syncPack(s.id, { waitMs: 10_000 }));
   setTimeout(() => busy.delete(`skills:sync:pack:${s.id}`), 100);
-  await waiting;
-  assert.deepEqual(reconciled, ["c2"], "the queued request syncs once the running sync releases the pack");
+  await Promise.all(waiting);
+  assert.deepEqual(reconciled, ["c2"], "queued requests for one pack share a single sync once the pack is free");
   busy.add(`skills:sync:pack:${s.id}`);
   heads[s.id] = "c3";
   await engine.syncPack(s.id);
