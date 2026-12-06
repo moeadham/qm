@@ -305,6 +305,22 @@ test("inbound webhooks pass through to the core with NO session, signature heade
   assert.equal(body.headers["x-github-delivery"], "d-1");
 });
 
+test("a skill pack webhook passes through to the core with its GitHub signature headers", async () => {
+  const r = await fetch(`${base}/v1/skill-packs/pack-1/webhook`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-hub-signature-256": "sha256=beef", "x-github-event": "push" },
+    body: "{}",
+  });
+  assert.equal(r.status, 200);
+  const body = (await r.json()) as { url: string; cookie: string | null; headers: Record<string, string> };
+  assert.equal(body.url, "/v1/skill-packs/pack-1/webhook");
+  assert.equal(body.cookie, null);
+  assert.equal(body.headers["x-hub-signature-256"], "sha256=beef");
+  assert.equal(body.headers["x-github-event"], "push");
+  assert.equal((await fetch(`${base}/v1/skill-packs/pack-1/webhook`)).status, 404);
+  assert.equal((await fetch(`${base}/v1/skill-packs/pack-1/sync`, { method: "POST" })).status, 404);
+});
+
 test("the webhook passthrough is exact-shape + POST-only (no widening of /v1)", async () => {
   assert.equal((await fetch(`${base}/v1/webhooks/incoming/abc`)).status, 404);
   assert.equal((await fetch(`${base}/v1/webhooks/incoming/a/b`, { method: "POST" })).status, 404);
