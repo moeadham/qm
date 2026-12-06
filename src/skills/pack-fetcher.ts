@@ -230,7 +230,15 @@ export function createGitFetcher(opts: GitFetcherOptions = {}): SkillPackFetcher
   ): Promise<string> {
     const out = await git(["ls-remote", repo.url, target, `${target}^{}`], cwd, auth, repo.gitConfig);
     const shas = new Map(out.split("\n").map((line) => line.trim().split(/\s+/).reverse() as [string, string]));
-    const sha = [`${target}^{}`, target, `refs/heads/${target}`, `refs/tags/${target}^{}`, `refs/tags/${target}`]
+    const sha = [
+      `${target}^{}`,
+      target,
+      `refs/${target}^{}`,
+      `refs/${target}`,
+      `refs/tags/${target}^{}`,
+      `refs/tags/${target}`,
+      `refs/heads/${target}`,
+    ]
       .map((name) => shas.get(name))
       .find((value) => value !== undefined);
     if (!sha || !SHA_RE.test(sha)) throw new Error(`could not resolve ref "${target}" for skill pack`);
