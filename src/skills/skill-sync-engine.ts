@@ -9,6 +9,7 @@ const DEFAULT_INTERVAL_MS = 300_000;
 
 export interface SkillSyncEngine {
   tick(now?: number): Promise<void>;
+  syncPack(packId: string): Promise<void>;
   start(intervalMs: number): void;
   stop(): Promise<void>;
 }
@@ -39,10 +40,14 @@ export function createSkillSyncEngine(deps: SkillSyncDeps): SkillSyncEngine {
     }
   }
 
+  const syncPack = async (packId: string): Promise<void> => {
+    await leaderLease.hold(`skills:sync:pack:${packId}`, () => syncOne(packId));
+  };
+
   async function syncAll(): Promise<void> {
     for (const pack of await deps.packs.list()) {
       try {
-        await syncOne(pack.id);
+        await syncPack(pack.id);
       } catch (e) {
         console.error("%s", `[skill-sync] pack ${pack.id} failed:`, errMessage(e));
       }
@@ -58,5 +63,5 @@ export function createSkillSyncEngine(deps: SkillSyncDeps): SkillSyncEngine {
     DEFAULT_INTERVAL_MS,
     { label: "skill-sync" },
   );
-  return { tick, start: sweeper.start, stop: sweeper.stop };
+  return { tick, syncPack, start: sweeper.start, stop: sweeper.stop };
 }

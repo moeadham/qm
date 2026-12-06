@@ -50,6 +50,7 @@ import type { EgressEnforcement, Sandbox } from "../sandbox/sandbox.ts";
 import type { EnvironmentStore } from "../environments/environment-store.ts";
 import type { Scheduler } from "../cron/scheduler.ts";
 import type { WebhookReceiver } from "../webhooks/webhook-receiver.ts";
+import type { SkillSyncEngine } from "../skills/skill-sync-engine.ts";
 import type { IdentityService } from "../identity/identity-service.ts";
 import type { PrincipalLinkService } from "../identity/principal-links.ts";
 import type { FeatureFlagStore } from "../feature-flags.ts";
@@ -202,6 +203,7 @@ export interface ServerDeps {
   appPageViews?: AppPageViewLog;
   scheduler?: Scheduler;
   webhookReceiver?: WebhookReceiver;
+  skillSync?: SkillSyncEngine;
   loopIngress?: LoopIngressService;
   identity?: IdentityService;
   principalLinks?: PrincipalLinkService;
