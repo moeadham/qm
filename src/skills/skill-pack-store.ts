@@ -28,6 +28,7 @@ export interface SkillPack {
   subset: "all" | string[];
   authCredentialSlug?: string;
   webhookNonce?: string;
+  syncRequestId?: string;
   createdBy: string;
   createdAt: number;
   lastImport?: ImportRecord;

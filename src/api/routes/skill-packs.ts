@@ -10,8 +10,6 @@ import { safeSkillFilePath } from "../../skills/skill-store.ts";
 import { checkDelivery } from "../../webhooks/verifiers.ts";
 import { reportFailureAs } from "../../util/errors.ts";
 
-const PACK_WEBHOOK_WAIT_MS = 60_000;
-
 function publicPack({ webhookNonce, ...pack }: SkillPack) {
   return { ...pack, webhook: Boolean(webhookNonce) };
 }
@@ -258,9 +256,7 @@ async function packWebhook(ctx: BaseCtx): Promise<void> {
   if (!pack || !secret || !deps.skillSync) return sendDelivery(res, { status: 404 });
   const checked = checkDelivery("github", { secret, headers: req.headers, rawBody }, null);
   if (checked) return sendDelivery(res, checked);
-  void deps.skillSync
-    .syncPack(pack.id, { waitMs: PACK_WEBHOOK_WAIT_MS })
-    .catch(reportFailureAs(`skill pack webhook sync ${pack.id}`, undefined));
+  void deps.skillSync.requestSync(pack.id).catch(reportFailureAs(`skill pack webhook sync ${pack.id}`, undefined));
   sendDelivery(res, { status: 202 });
 }
 

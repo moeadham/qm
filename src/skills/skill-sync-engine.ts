@@ -1,17 +1,17 @@
+import { randomUUID } from "node:crypto";
 import type { SkillPackStore } from "./skill-pack-store.ts";
 import type { SkillPackFetcher } from "./pack-fetcher.ts";
 import { createNoopLeaderLease, type LeaderLease } from "../persistence/leader-lease.ts";
 import { createSweeper } from "../util/sweeper.ts";
 import { errMessage, reportFailureAs } from "../util/errors.ts";
-import { sleep } from "../util/async.ts";
 
 const TICK_LEASE_KEY = "skills:sync:tick";
 const DEFAULT_INTERVAL_MS = 300_000;
-const PACK_LEASE_RETRY_MS = 2_000;
 
 export interface SkillSyncEngine {
   tick(now?: number): Promise<void>;
-  syncPack(packId: string, opts?: { waitMs?: number }): Promise<void>;
+  syncPack(packId: string): Promise<boolean>;
+  requestSync(packId: string): Promise<void>;
   start(intervalMs: number): void;
   stop(): Promise<void>;
 }
@@ -42,46 +42,27 @@ export function createSkillSyncEngine(deps: SkillSyncDeps): SkillSyncEngine {
     }
   }
 
-  const waiting = new Map<string, { run?: Promise<void> }>();
-
-  const attempt = (packId: string, onStart = () => {}): Promise<boolean | null> =>
-    leaderLease.hold(`skills:sync:pack:${packId}`, async () => {
-      onStart();
-      await syncOne(packId);
-      return true;
-    });
-
-  const waitForPack = async (packId: string, deadline: number, onStart: () => void): Promise<void> => {
-    for (;;) {
-      if (await attempt(packId, onStart)) return;
-      if (Date.now() >= deadline) {
-        console.log("%s", `[skill-sync] pack ${packId} sync skipped: another sync of it is running`);
-        return;
+  const syncPack = async (packId: string): Promise<boolean> => {
+    const ran = await leaderLease.hold(`skills:sync:pack:${packId}`, async () => {
+      for (;;) {
+        const requested = (await deps.packs.get(packId))?.syncRequestId;
+        await syncOne(packId);
+        if ((await deps.packs.get(packId))?.syncRequestId === requested) return true;
       }
-      await sleep(PACK_LEASE_RETRY_MS);
-    }
+    });
+    return ran === true;
   };
 
-  const syncPack = async (packId: string, opts: { waitMs?: number } = {}): Promise<void> => {
-    if (!opts.waitMs) {
-      await attempt(packId);
-      return;
-    }
-    const queued = waiting.get(packId);
-    if (queued?.run) return queued.run;
-    const entry: { run?: Promise<void> } = {};
-    const leaveQueue = () => {
-      if (waiting.get(packId) === entry) waiting.delete(packId);
-    };
-    waiting.set(packId, entry);
-    entry.run = waitForPack(packId, Date.now() + opts.waitMs, leaveQueue).finally(leaveQueue);
-    return entry.run;
+  const requestSync = async (packId: string): Promise<void> => {
+    await deps.packs.update(packId, { syncRequestId: randomUUID() });
+    await syncPack(packId);
   };
 
   async function syncAll(): Promise<void> {
     for (const pack of await deps.packs.list()) {
       try {
-        await syncPack(pack.id);
+        if (!(await syncPack(pack.id)))
+          console.log("%s", `[skill-sync] pack ${pack.id} skipped: another sync of it is running`);
       } catch (e) {
         console.error("%s", `[skill-sync] pack ${pack.id} failed:`, errMessage(e));
       }
@@ -97,5 +78,5 @@ export function createSkillSyncEngine(deps: SkillSyncDeps): SkillSyncEngine {
     DEFAULT_INTERVAL_MS,
     { label: "skill-sync" },
   );
-  return { tick, syncPack, start: sweeper.start, stop: sweeper.stop };
+  return { tick, syncPack, requestSync, start: sweeper.start, stop: sweeper.stop };
 }
