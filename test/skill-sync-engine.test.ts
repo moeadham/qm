@@ -134,3 +134,51 @@ test("a pack sync requested while that pack is already syncing waits and then pi
   await engine.syncPack(s.id);
   assert.deepEqual(reconciled, ["c2"], "without a wait budget a busy pack is skipped");
 });
+
+test("a push that arrives while a webhook sync of that pack is running queues one more sync for the newer commit", async () => {
+  const packs = createSkillPackStore();
+  const s = await packs.create(base);
+  await packs.recordImport(s.id, { at: 0, commit: "c1", status: "ok" });
+  const heads: Record<string, string> = { [s.id]: "c2" };
+  const reconciled: string[] = [];
+  let unblockFirst!: () => void;
+  const firstBlocked = new Promise<void>((r) => (unblockFirst = r));
+  let firstStarted!: () => void;
+  const firstRunning = new Promise<void>((r) => (firstStarted = r));
+  const busy = new Set<string>();
+  const engine = createSkillSyncEngine({
+    packs,
+    fetcher: fakeFetcher(heads),
+    reconcile: async (id) => {
+      const commit = heads[id]!;
+      reconciled.push(commit);
+      if (reconciled.length === 1) {
+        firstStarted();
+        await firstBlocked;
+      }
+      await packs.recordImport(id, { at: 0, commit, status: "ok" });
+    },
+    leaderLease: {
+      async hold(key, fn) {
+        if (busy.has(key)) return null;
+        busy.add(key);
+        try {
+          return await fn(new Promise<void>(() => {}));
+        } finally {
+          busy.delete(key);
+        }
+      },
+    },
+  });
+  const first = engine.syncPack(s.id, { waitMs: 10_000 });
+  await firstRunning;
+  heads[s.id] = "c3";
+  const second = engine.syncPack(s.id, { waitMs: 10_000 });
+  unblockFirst();
+  await Promise.all([first, second]);
+  assert.deepEqual(
+    reconciled,
+    ["c2", "c3"],
+    "the later push is synced after the running one instead of being merged into it",
+  );
+});
