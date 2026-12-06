@@ -1,5 +1,6 @@
 import type { Webhook } from "../../types.ts";
 import { WEBHOOK_SCHEMES } from "../../webhooks/verifiers.ts";
+import type { DeliverResult } from "../../webhooks/webhook-receiver.ts";
 import type { CreateWebhookInput } from "../../webhooks/webhook-store.ts";
 import { errMessage } from "../../util/errors.ts";
 import { canAdministerWebhook, editWebhookTask } from "../control-service.ts";
@@ -51,22 +52,17 @@ export function redactWebhook(w: Webhook): Webhook {
   return { ...w, verification: { ...w.verification, secret: "***" } };
 }
 
-async function incomingWebhook(ctx: BaseCtx): Promise<void> {
-  const { req, res, deps, params } = ctx;
-  if (!deps.webhookReceiver) {
-    req.resume();
-    return sendJson(res, 404, { error: "not_found" });
-  }
-  const id = params.id!;
-  let rawBody: string;
+export async function readWebhookBody(ctx: BaseCtx): Promise<string | null> {
   try {
-    rawBody = await readRawBody(req);
+    return await readRawBody(ctx.req);
   } catch (e) {
-    if (e instanceof PayloadTooLargeError)
-      return sendJson(res, 413, { error: "payload_too_large", message: errMessage(e) });
-    throw e;
+    if (!(e instanceof PayloadTooLargeError)) throw e;
+    sendJson(ctx.res, 413, { error: "payload_too_large", message: errMessage(e) });
+    return null;
   }
-  const out = await deps.webhookReceiver.deliver(id, { headers: req.headers, rawBody });
+}
+
+export function sendDelivery(res: BaseCtx["res"], out: DeliverResult): void {
   if (out.status === 200) {
     res.writeHead(200, { "content-type": "text/plain" });
     res.end(out.body);
@@ -75,7 +71,18 @@ async function incomingWebhook(ctx: BaseCtx): Promise<void> {
   if (out.status === 202) return sendJson(res, 202, { ok: true });
   if (out.status === 401)
     return sendJson(res, 401, { error: "unauthorized", message: "signature verification failed" });
-  return sendJson(res, 404, { error: "not_found" });
+  sendJson(res, 404, { error: "not_found" });
+}
+
+async function incomingWebhook(ctx: BaseCtx): Promise<void> {
+  const { req, res, deps, params } = ctx;
+  if (!deps.webhookReceiver) {
+    req.resume();
+    return sendJson(res, 404, { error: "not_found" });
+  }
+  const rawBody = await readWebhookBody(ctx);
+  if (rawBody === null) return;
+  sendDelivery(res, await deps.webhookReceiver.deliver(params.id!, { headers: req.headers, rawBody }));
 }
 
 const WEBHOOK_ERROR_STATUS: Record<string, number> = {

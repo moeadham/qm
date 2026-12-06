@@ -1150,7 +1150,8 @@ test("a pack skill whose name collides with a native skill in ANOTHER scope stil
 test("a signed GitHub push webhook syncs a tracked pack; bad, rotated and disabled secrets are refused", async () => {
   const SECRET = "skill-pack-webhook-signing-secret".repeat(2);
   const repo = makeFixtureRepo();
-  const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "pack-webhook-")), signingSecret: SECRET }));
+  const dataDir = mkdtempSync(join(tmpdir(), "pack-webhook-"));
+  const built = buildApp(testConfig({ dataDir, signingSecret: SECRET }));
   const server = createServer(built.app, {
     admin: built.admin,
     auditLog: built.auditLog,
@@ -1200,6 +1201,7 @@ test("a signed GitHub push webhook syncs a tracked pack; bad, rotated and disabl
     const hookPath = `/v1/skill-packs/${pack.id}/webhook`;
 
     assert.equal((await deliver(hookPath, "guess", "push", {})).status, 404, "no webhook until an admin enables one");
+    assert.equal((await admin("POST", "/v1/admin/skill-packs/no-such-pack/webhook")).status, 404);
 
     const enabled = await json(await admin("POST", `/v1/admin/skill-packs/${pack.id}/webhook`));
     assert.equal(enabled.path, hookPath);
@@ -1251,5 +1253,6 @@ test("a signed GitHub push webhook syncs a tracked pack; bad, rotated and disabl
   } finally {
     await new Promise<void>((r) => server.close(() => r()));
     rmSync(repo.dir, { recursive: true, force: true });
+    rmSync(dataDir, { recursive: true, force: true });
   }
 });

@@ -1,13 +1,16 @@
 import { createHmac, randomBytes } from "node:crypto";
-import { PayloadTooLargeError, readRawBody, sendJson } from "../http.ts";
+import { sendJson } from "../http.ts";
+import { readWebhookBody, sendDelivery } from "./webhooks.ts";
 import type { ApiCtx, BaseCtx, Route } from "./route.ts";
 import { audit, authorizeAdmin, orgScope } from "./shared.ts";
 import type { NewSkillPack, SkillPack } from "../../skills/skill-pack-store.ts";
 import type { PackConfig } from "../../skills/normalize.ts";
 import { parseScopeId, type ScopeId } from "../../types.ts";
 import { safeSkillFilePath } from "../../skills/skill-store.ts";
-import { getVerifier } from "../../webhooks/verifiers.ts";
-import { errMessage, reportFailureAs } from "../../util/errors.ts";
+import { checkDelivery } from "../../webhooks/verifiers.ts";
+import { reportFailureAs } from "../../util/errors.ts";
+
+const PACK_WEBHOOK_WAIT_MS = 60_000;
 
 function publicPack({ webhookNonce, ...pack }: SkillPack) {
   return { ...pack, webhook: Boolean(webhookNonce) };
@@ -217,8 +220,8 @@ async function removePack(ctx: ApiCtx): Promise<void> {
 async function enablePackWebhook(ctx: ApiCtx): Promise<void> {
   const actor = await authorizeAdmin(ctx, orgScope(ctx.deps));
   if (!actor) return;
-  if (!ctx.deps.signingSecret || !ctx.deps.skillSync)
-    return sendJson(ctx.res, 404, { error: "not_found", message: "skill pack webhooks are not available" });
+  if (!ctx.deps.signingSecret || !ctx.deps.skillSync || !(await ctx.app.getSkillPack(ctx.params.id!)))
+    return sendJson(ctx.res, 404, { error: "not_found" });
   const pack = await ctx.app.updateSkillPack(ctx.params.id!, { webhookNonce: randomBytes(16).toString("hex") });
   audit(ctx.deps, {
     principalId: actor.id,
@@ -235,6 +238,7 @@ async function enablePackWebhook(ctx: ApiCtx): Promise<void> {
 async function disablePackWebhook(ctx: ApiCtx): Promise<void> {
   const actor = await authorizeAdmin(ctx, orgScope(ctx.deps));
   if (!actor) return;
+  if (!(await ctx.app.getSkillPack(ctx.params.id!))) return sendJson(ctx.res, 404, { error: "not_found" });
   const pack = await ctx.app.updateSkillPack(ctx.params.id!, { webhookNonce: undefined });
   audit(ctx.deps, {
     principalId: actor.id,
@@ -247,29 +251,17 @@ async function disablePackWebhook(ctx: ApiCtx): Promise<void> {
 
 async function packWebhook(ctx: BaseCtx): Promise<void> {
   const { req, res, deps, app, params } = ctx;
-  let rawBody: string;
-  try {
-    rawBody = await readRawBody(req);
-  } catch (e) {
-    if (e instanceof PayloadTooLargeError)
-      return sendJson(res, 413, { error: "payload_too_large", message: errMessage(e) });
-    throw e;
-  }
+  const rawBody = await readWebhookBody(ctx);
+  if (rawBody === null) return;
   const pack = deps.signingSecret && deps.skillSync ? await app.getSkillPack(params.id!) : null;
   const secret = pack && deps.signingSecret ? packWebhookSecret(deps.signingSecret, pack) : null;
-  const verifier = getVerifier("github");
-  if (!pack || !secret || !verifier || !deps.skillSync) return sendJson(res, 404, { error: "not_found" });
-  const input = { secret, headers: req.headers, rawBody };
-  if (!verifier.verify(input))
-    return sendJson(res, 401, { error: "unauthorized", message: "signature verification failed" });
-  const handshake = verifier.handshake?.(input, null);
-  if (handshake != null) {
-    res.writeHead(200, { "content-type": "text/plain" });
-    res.end(handshake);
-    return;
-  }
-  void deps.skillSync.syncPack(pack.id).catch(reportFailureAs(`skill pack webhook sync ${pack.id}`, undefined));
-  sendJson(res, 202, { ok: true });
+  if (!pack || !secret || !deps.skillSync) return sendDelivery(res, { status: 404 });
+  const checked = checkDelivery("github", { secret, headers: req.headers, rawBody }, null);
+  if (checked) return sendDelivery(res, checked);
+  void deps.skillSync
+    .syncPack(pack.id, { waitMs: PACK_WEBHOOK_WAIT_MS })
+    .catch(reportFailureAs(`skill pack webhook sync ${pack.id}`, undefined));
+  sendDelivery(res, { status: 202 });
 }
 
 export const skillPackWebhookRoutes: ReadonlyArray<Route<BaseCtx>> = [

@@ -96,3 +96,41 @@ test("one failing pack never aborts the tick", async () => {
   await engine.tick();
   assert.deepEqual(calls, [good.id], "the healthy pack is still reconciled despite the failing one");
 });
+
+test("a pack sync requested while that pack is already syncing waits and then picks up the new commit", async () => {
+  const packs = createSkillPackStore();
+  const s = await packs.create(base);
+  await packs.recordImport(s.id, { at: 0, commit: "c1", status: "ok" });
+  const heads: Record<string, string> = { [s.id]: "c1" };
+  const reconciled: string[] = [];
+  const busy = new Set<string>();
+  const engine = createSkillSyncEngine({
+    packs,
+    fetcher: fakeFetcher(heads),
+    reconcile: async (id) => {
+      reconciled.push(heads[id]!);
+      await packs.recordImport(id, { at: 0, commit: heads[id]!, status: "ok" });
+    },
+    leaderLease: {
+      async hold(key, fn) {
+        if (busy.has(key)) return null;
+        busy.add(key);
+        try {
+          return await fn(new Promise<void>(() => {}));
+        } finally {
+          busy.delete(key);
+        }
+      },
+    },
+  });
+  busy.add(`skills:sync:pack:${s.id}`);
+  heads[s.id] = "c2";
+  const waiting = engine.syncPack(s.id, { waitMs: 10_000 });
+  setTimeout(() => busy.delete(`skills:sync:pack:${s.id}`), 100);
+  await waiting;
+  assert.deepEqual(reconciled, ["c2"], "the queued request syncs once the running sync releases the pack");
+  busy.add(`skills:sync:pack:${s.id}`);
+  heads[s.id] = "c3";
+  await engine.syncPack(s.id);
+  assert.deepEqual(reconciled, ["c2"], "without a wait budget a busy pack is skipped");
+});

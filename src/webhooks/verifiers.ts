@@ -146,3 +146,13 @@ export const WEBHOOK_SCHEMES = Object.keys(VERIFIERS) as readonly WebhookScheme[
 export function getVerifier(scheme: string): Verifier | null {
   return (VERIFIERS as Partial<Record<string, Verifier>>)[scheme] ?? null;
 }
+
+export type DeliveryCheck = { status: 401 } | { status: 404 } | { status: 200; body: string } | null;
+
+export function checkDelivery(scheme: string, input: VerifierInput, parsedBody: unknown): DeliveryCheck {
+  const verifier = getVerifier(scheme);
+  if (!verifier) return { status: 404 };
+  if (!verifier.verify(input)) return { status: 401 };
+  const handshake = verifier.handshake?.(input, parsedBody);
+  return handshake == null ? null : { status: 200, body: handshake };
+}
