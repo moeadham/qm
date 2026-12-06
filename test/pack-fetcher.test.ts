@@ -212,18 +212,36 @@ process.exit(result.status ?? 1);
   }
 });
 
-test("a branch ref that is not the default branch fetches that branch's tree", async () => {
-  const { dir } = makeSourceRepo();
+test("fetch and resolveRef agree on the commit for branches, nested decoys, annotated tags and full refnames", async () => {
+  const { dir, sha: base } = makeSourceRepo();
   try {
-    gitOut(dir, "checkout", "-q", "-b", "qm-skills");
+    gitOut(dir, "branch", "a/feature");
+    gitOut(dir, "checkout", "-q", "-b", "feature");
     writeFileSync(join(dir, "skills", "demo", "extra.md"), "extra");
     gitOut(dir, "add", "-A");
-    gitOut(dir, "commit", "-q", "-m", "branch");
-    const head = gitOut(dir, "rev-parse", "HEAD");
+    gitOut(dir, "commit", "-q", "-m", "feature");
+    const feature = gitOut(dir, "rev-parse", "HEAD");
+    gitOut(dir, "tag", "-a", "-m", "release", "v1");
     gitOut(dir, "checkout", "-q", "-");
-    const repo = await createGitFetcher({ allowLocalRepos: true }).fetch(src({ url: dir, ref: "qm-skills" }));
-    assert.equal(repo.commit, head);
-    assert.ok(repo.files.some((f) => f.path === "skills/demo/extra.md"));
+    const fetcher = createGitFetcher({ allowLocalRepos: true });
+    for (const [ref, expected] of [
+      ["", base],
+      ["feature", feature],
+      ["refs/heads/feature", feature],
+      ["v1", feature],
+      ["refs/tags/v1", feature],
+      ["a/feature", base],
+    ] as const) {
+      const pack = src({ url: dir, ref });
+      const repo = await fetcher.fetch(pack);
+      assert.equal(repo.commit, expected, `fetch ${ref || "(default)"}`);
+      assert.equal(await fetcher.resolveRef(pack), expected, `resolveRef ${ref || "(default)"}`);
+      assert.equal(
+        repo.files.some((f) => f.path === "skills/demo/extra.md"),
+        expected === feature,
+      );
+    }
+    await assert.rejects(() => fetcher.fetch(src({ url: dir, ref: "nope" })), /could not resolve ref "nope"/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
