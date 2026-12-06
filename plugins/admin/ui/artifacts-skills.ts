@@ -303,7 +303,7 @@ export function packs(root: HTMLElement, rows: Data[], c: Context) {
             ><span class=${"status" + (tone ? " " + tone : "")}>${message}</span>
           </div>
           <div class=${"pack-adv" + (advanced ? "" : " hidden")}>
-            ${input("ref", "ref (branch or SHA)", "Pin to a branch or full 40-hex commit SHA. Blank = the repo's default branch.")}${input("path", "directory (e.g. .agents)", "Import only this directory of the repo, as if it were the repo root. Blank = the whole repo.")}${input("exclude", "exclude globs, comma-separated", "e.g. trusted/*")}${input("slug", "deploy-token slug", "Private-repo deploy-token credential slug. Blank = your connected GitHub account.")}<select
+            ${input("ref", "ref (branch or SHA)", "Pin to a branch or full 40-hex commit SHA. Blank = the repo's default branch.")}${input("path", "path (e.g. .agents)", "Import only this directory of the repo, as if it were the repo root. Blank = the whole repo.")}${input("exclude", "exclude globs, comma-separated", "e.g. trusted/*")}${input("slug", "deploy-token slug", "Private-repo deploy-token credential slug. Blank = your connected GitHub account.")}<select
               title="Trust tier"
               .value=${draft.tier}
               @change=${change("tier")}

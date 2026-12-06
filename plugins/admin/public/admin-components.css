@@ -1457,7 +1457,7 @@ dialog.credential-dialog {
 
 :where(html body:is([data-subview="skills"], [data-subview="design-system"])) #app-view #main .pack-adv:not(.hidden) {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
   gap: 8px;
   margin-bottom: 16px;
 }
