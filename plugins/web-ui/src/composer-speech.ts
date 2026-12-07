@@ -181,8 +181,9 @@ export function createComposerSpeech(host: ComposerSpeechHost) {
   function pendingToolbar(send: TemplateResult): TemplateResult {
     const starting = speech.state === "starting";
     return html`<div class="composer-toolbar speech-pending-toolbar">
+      ${starting ? cancelButton() : nothing}
       <span role="status">${starting ? "Connecting microphone…" : "Finishing transcription…"}</span>
-      ${starting ? cancelButton() : nothing} ${send}
+      ${send}
     </div>`;
   }
 
