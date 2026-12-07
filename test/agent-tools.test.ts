@@ -2295,6 +2295,12 @@ test("webhook create surfaces BOTH the url and the secret verbatim", async () =>
   assert.match(out, /won't fire until the sender is pointed/);
 });
 
+test("the agent can register a Linear webhook, and not a scheme core cannot verify", () => {
+  const params = tool("webhook").parameters;
+  assert.ok(Check(params, { action: "create", task: "triage", verification: { scheme: "linear", secret: "s" } }));
+  assert.ok(!Check(params, { action: "create", task: "triage", verification: { scheme: "bitbucket", secret: "s" } }));
+});
+
 test("webhook create requires task + verification; list and disable dispatch", async () => {
   assert.match(
     textOut(await call(tool("webhook"), { action: "create", task: "x" })),
