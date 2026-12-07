@@ -1,6 +1,7 @@
 import type { CustomProviderStore } from "./model-credential-store.ts";
 import { httpFailure } from "../util/errors.ts";
-import { TRANSCRIBE_TIMEOUT_MS } from "../api/routes/voice.ts";
+
+export const TRANSCRIBE_TIMEOUT_MS = 600_000;
 
 export type Transcribe = (audio: Uint8Array, filename: string, mimetype: string) => Promise<string>;
 

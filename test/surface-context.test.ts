@@ -78,6 +78,7 @@ describe("surface-context pulls", async () => {
       testConfig({
         dataDir: mkdtempSync(join(tmpdir(), "surface-context-")),
         signingSecret: SECRET,
+        discordGuildIds: ["600"],
         externalSlackPolicies: {
           partner: { companyDomains: ["a.co"], companyTeamIds: ["T1"], serviceCredentials: [] },
         },

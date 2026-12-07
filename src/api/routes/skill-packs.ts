@@ -287,14 +287,12 @@ export const skillPackRoutes: ReadonlyArray<Route<ApiCtx>> = withAdmin([
   {
     method: "POST",
     path: "/v1/admin/skill-packs/:id/webhook",
-    browser: "self",
     auth: "either",
     handle: enablePackWebhook,
   },
   {
     method: "DELETE",
     path: "/v1/admin/skill-packs/:id/webhook",
-    browser: "self",
     auth: "either",
     handle: disablePackWebhook,
   },

@@ -78,6 +78,12 @@ const ADMIN_PAGES = [
   "GET /v1/admin/skill-packs/:id/catalog",
   "POST /v1/admin/skill-packs/:id/import",
   "POST /v1/admin/skill-packs/:id/sync",
+  "GET /v1/admin/model-accounts",
+  "POST /v1/admin/model-accounts/disconnect",
+  "POST /v1/admin/model-accounts/chatgpt/start",
+  "POST /v1/admin/model-accounts/chatgpt/poll",
+  "POST /v1/admin/model-accounts/claude/start",
+  "POST /v1/admin/model-accounts/claude/complete",
   "GET /v1/admin/skills",
   "GET /v1/admin/skills/:id",
   "DELETE /v1/admin/skills/:id",
@@ -111,6 +117,8 @@ const NOT_ADMIN_PAGES = [
   "GET /v1/admin/sandboxes/:scopeId",
   "POST /v1/admin/sandboxes/:scopeId",
   "GET /v1/admin/security/flags",
+  "POST /v1/admin/skill-packs/:id/webhook",
+  "DELETE /v1/admin/skill-packs/:id/webhook",
 ];
 
 const concrete = (path: string): string => path.replaceAll(/:[a-zA-Z]+/g, "x");
