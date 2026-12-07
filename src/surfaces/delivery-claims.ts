@@ -1,4 +1,5 @@
 import { sleep } from "../util/async.ts";
+import { swallow } from "../util/errors.ts";
 import type { Delivery } from "../types.ts";
 
 const CLAIM_MARGIN_MS = 2_000;
@@ -24,7 +25,8 @@ export async function drainClaimedDeliveries(opts: {
         const at = Date.now();
         for (const r of claimed) expiresAt.set(r.id, at + claimMs);
         rows.push(...claimed);
-      } catch {
+      } catch (error) {
+        swallow(`${label}: claim ${t} deliveries`, error);
         complete = false;
       }
     }

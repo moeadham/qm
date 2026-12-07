@@ -55,16 +55,6 @@ test("disconnecting ChatGPT removes its models even when deployment keys are ava
   assert.deepEqual((await userRuntimeConfigBody(ctx, "personal:alice", "alice")).models, []);
 });
 
-test("provider-specific personal access filters the picker even with company access as the default", async () => {
-  const { config, ctx, userModelCredentials } = await setup();
-  await config.setIndividualModelAuthMode("optional");
-  await config.setPersonalModelAuth("alice", true, "openai");
-  await userModelCredentials.setOAuth("alice", "anthropic", { accessToken: "test-claude" });
-  const result = await userRuntimeConfigBody(ctx, "personal:alice", "alice");
-  assert.ok(result.models.includes("codex/gpt-6-astra"));
-  assert.ok(!result.models.some((id) => id.startsWith("claude-")));
-});
-
 test("personal accounts offer every connected provider's models at once", async () => {
   const { ctx, userModelCredentials } = await setup();
   await userModelCredentials.setOAuth("alice", "anthropic", { accessToken: "test-claude" });

@@ -14,12 +14,13 @@ Status: in progress on branch `claude/slack-qm-integration-o4y3ag`. This is the 
 
 ## Configuration
 
-| Variable                 | Purpose                                              |
-| ------------------------ | ---------------------------------------------------- |
-| `DISCORD_BOT_TOKEN`      | Bot token (Bot tab)                                  |
-| `DISCORD_APPLICATION_ID` | Application / OAuth client id                        |
-| `DISCORD_CLIENT_SECRET`  | OAuth client secret, used only for account linking   |
-| `DISCORD_GUILD_IDS`      | Comma-separated allowlist of servers the bot acts in |
+| Variable                       | Purpose                                                                                                                                                                                                                                                                                                                                  |
+| ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DISCORD_BOT_TOKEN`            | Bot token (Bot tab)                                                                                                                                                                                                                                                                                                                      |
+| `DISCORD_APPLICATION_ID`       | Application / OAuth client id                                                                                                                                                                                                                                                                                                            |
+| `DISCORD_CLIENT_SECRET`        | OAuth client secret, used only for account linking                                                                                                                                                                                                                                                                                       |
+| `DISCORD_GUILD_IDS`            | Comma-separated allowlist of servers the bot acts in                                                                                                                                                                                                                                                                                     |
+| `DISCORD_TRUST_SERVER_MEMBERS` | Optional, default `false`. When `true`, every channel the bot has seen in an allowed server counts as an all-internal room: a linked person speaking there, and scheduled work owned by one, can use org credentials and org memory as in a direct message. Set it only when every member of the allowed servers may see the org's data. |
 
 The OAuth redirect is `<portal URL>/v1/discord-link/callback`; core builds it from the configured portal URL and linking reports itself unconfigured without one.
 

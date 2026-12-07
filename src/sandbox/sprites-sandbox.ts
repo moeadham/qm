@@ -83,7 +83,6 @@ export function retrySpritesControl<T>(operation: () => Promise<T>, timeoutMs = 
 
 const isMissing = (e: unknown): boolean => e instanceof APIError && e.statusCode === 404;
 
-const RESTORE_TIMEOUT_MS = 120_000;
 const PROBE_TIMEOUT_SEC = 30;
 const PROBE_WINDOW_MS = 45_000;
 const RECOVERY_COOLDOWN_MS = 10 * 60_000;
@@ -100,8 +99,7 @@ class SpritesExecTransportError extends Error {
   }
 }
 
-const wedged = (e: unknown): boolean =>
-  e instanceof SpritesExecTransportError && !e.submitted && e.reason === "WebSocket error: TypeError";
+const wedged = (e: unknown): boolean => e instanceof SpritesExecTransportError && !e.submitted;
 
 type Recovery = {
   code: "sandbox_rebooted" | "checkpoint_restored" | "sandbox_replaced";
@@ -427,7 +425,7 @@ function createBoundSpritesSandbox(opts: SpritesSandboxOptions, client: SpritesC
       } catch (e) {
         failure = errMessage(e);
       }
-      if (Date.now() >= deadline) return failure;
+      if (Date.now() >= deadline) return `${failure}; no test command succeeded within ${probeWindowMs}ms`;
       await sleep(Math.min(5_000, probeWindowMs));
     }
   }
@@ -470,7 +468,7 @@ function createBoundSpritesSandbox(opts: SpritesSandboxOptions, client: SpritesC
         () => undefined,
         (e) => spritesErrorDetail(e),
       );
-    const afterRestart = await probe(name);
+    const afterRestart = requested && !restartFailure ? undefined : await probe(name);
     if (!afterRestart)
       return {
         code: "sandbox_rebooted",
@@ -482,7 +480,18 @@ function createBoundSpritesSandbox(opts: SpritesSandboxOptions, client: SpritesC
     steps.push(
       restartFailure ? `restart failed (${restartFailure})` : `still failing after a reboot (${afterRestart})`,
     );
-    const restored = await withTimeout(() => restoreLatestCheckpoint(name), RESTORE_TIMEOUT_MS, "restore").then(
+    const check = await retrySpritesControl(() => sprite(name).check()).catch((e: unknown) => {
+      throw new Error(
+        `sprites recovery ${name}: ${steps.join("; ")}; health check failed (${spritesErrorDetail(e)}), so nothing was rolled back or replaced`,
+        { cause: e },
+      );
+    });
+    if (check.status !== "unhealthy")
+      throw new Error(
+        `sprites recovery ${name}: ${steps.join("; ")}; the health check reports ${describeCheck(check)}, not unhealthy, so nothing was rolled back or replaced`,
+      );
+    steps.push(`check reports ${describeCheck(check)}`);
+    const restored = await restoreLatestCheckpoint(name).then(
       async (checkpoint) => {
         if (!checkpoint) return "no checkpoint to restore";
         const afterRestore = await probe(name);
@@ -546,7 +555,11 @@ function createBoundSpritesSandbox(opts: SpritesSandboxOptions, client: SpritesC
     } catch (e) {
       const scope = base.scopeFor(name);
       if (!wedged(e) || !scope || inLifecycle.getStore()) throw e;
-      if (Date.now() - (lastRecovery.get(name) ?? 0) < RECOVERY_COOLDOWN_MS) throw e;
+      if (Date.now() - (lastRecovery.get(name) ?? 0) < RECOVERY_COOLDOWN_MS)
+        throw new Error(
+          `${errMessage(e)}. QM skipped automatic recovery because it already tried to recover this computer in the last ${RECOVERY_COOLDOWN_MS / 60_000} minutes; restart the computer with the sandbox tool to run recovery now.`,
+          { cause: e },
+        );
       const recovery = await runRecovery(name, scope).catch((failure: unknown) => {
         lastRecovery.set(name, Date.now());
         throw failure;

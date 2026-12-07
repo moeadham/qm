@@ -402,23 +402,20 @@ An unavailable saved microphone falls back to the system default.
 Automatic voice detection delivers completed phrases during pauses. Stop requests a
 commit, then uses a bounded close fallback if completion stalls; the latest partial
 words are retained. Silent input produces a microphone hint rather than a timeout.
-Safe `[qm-speech]` console diagnostics contain packet/byte/event counts and audio
-context state, without credentials, device identifiers, audio or transcript text.
+Safe `[qm-speech]` console diagnostics contain packet/byte/event counts, audio
+context state, browser error names, WebSocket close codes and provider error codes and
+messages, without credentials, device identifiers, audio or transcript text.
 
 Set `ALLMODELS_API_KEY` as a secret on **core**, which serves the web UI, then restart
 or deploy core. The CLI secret catalog includes this optional secret. Until configured,
-the microphone is disabled and the web shell's CSP does not admit the AllModels endpoint.
-When dictation starts, authenticated `/api/speech` returns the configured API key to the
-signed-in browser with `Cache-Control: no-store`. The browser uses it in the WebSocket
+the composer shows no microphone and the web shell's CSP does not admit the AllModels endpoint.
+When dictation starts, authenticated `/api/speech` returns the configured API key, model
+and realtime endpoint to the signed-in browser with `Cache-Control: no-store`. The browser uses it in the WebSocket
 subprotocol; it is not placed in a URL, local storage or preferences. Every signed-in
 user can read and reuse this key. Requests without a signed-in session cannot retrieve it.
 
-Optional core environment settings:
-
-| Variable                 | Default                                 | Purpose                                                                        |
-| ------------------------ | --------------------------------------- | ------------------------------------------------------------------------------ |
-| `ALLMODELS_STT_MODEL`    | `assemblyai/universal-3-5-pro-realtime` | AllModels model supporting realtime transcription and voice activity detection |
-| `ALLMODELS_STT_LANGUAGE` | unset                                   | Optional ISO language code                                                     |
+The key is the only speech setting; dictation always uses AllModels'
+`assemblyai/universal-3-5-pro-realtime` model.
 
 Use HTTPS (localhost also works) and allow microphone access in the browser.
 An AudioWorklet captures mono PCM at 24 kHz and streams it through AllModels'

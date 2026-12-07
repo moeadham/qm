@@ -80,10 +80,7 @@ export async function userRuntimeConfigBody(
   const account = await ctx.deps.config?.getModelAccountDurable(actorId);
   const store = ctx.deps.userModelCredentials;
   if (!store || !account || account === "company") return runtimeConfigBody(ctx, scope, undefined, purpose, requested);
-  const [anthropic, openai] = await Promise.all([
-    account === "openai" ? null : store.get(actorId, "anthropic"),
-    account === "anthropic" ? null : store.get(actorId, "openai"),
-  ]);
+  const [anthropic, openai] = await Promise.all([store.get(actorId, "anthropic"), store.get(actorId, "openai")]);
   const snapshot = await runtimeConfigBody(
     ctx,
     scope,
@@ -302,10 +299,15 @@ export async function requestedRuntimeError(
   scope: ScopeId,
   requested: Partial<RuntimeChoice>,
   purpose?: TurnRuntimePurpose,
+  actorId?: string,
 ): Promise<string | null> {
-  const { effective } = await runtimeConfigBody(ctx, scope, undefined, purpose, requested).catch((error: unknown) => {
+  const menu = (choice?: Partial<RuntimeChoice>) =>
+    actorId
+      ? userRuntimeConfigBody(ctx, scope, actorId, purpose, choice)
+      : runtimeConfigBody(ctx, scope, undefined, purpose, choice);
+  const { effective } = await menu(requested).catch((error: unknown) => {
     if (!(error instanceof NonRetryableTurnError)) throw error;
-    return runtimeConfigBody(ctx, scope, undefined, purpose);
+    return menu();
   });
   return availableRuntimeError(
     ctx,
@@ -315,6 +317,7 @@ export async function requestedRuntimeError(
       modelId: requested.modelId ?? effective.modelId,
     },
     purpose,
+    actorId,
   );
 }
 
@@ -349,7 +352,13 @@ export async function turnModelRefusal(
     ...(typeof req.fastMode === "boolean" ? { fastMode: req.fastMode } : {}),
   };
   if (req.origin?.kind === "automation" && req.model) {
-    const error = await requestedRuntimeError({ deps }, scope, requested, purpose);
+    const error = await requestedRuntimeError(
+      { deps },
+      scope,
+      requested,
+      purpose,
+      individualAuth ? actorId : undefined,
+    );
     if (error) return error;
   }
   if (req.surface !== "web") return null;

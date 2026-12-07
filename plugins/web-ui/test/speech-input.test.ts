@@ -12,7 +12,7 @@ class Socket {
   onopen: (() => void) | null = null;
   onmessage: ((event: { data: string }) => void) | null = null;
   onerror: (() => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((event: { code: number; reason: string }) => void) | null = null;
   readonly url: URL;
   readonly protocols: string[];
   constructor(url: URL, protocols: string[]) {
@@ -23,6 +23,9 @@ class Socket {
   }
   receive(frame: Record<string, unknown>) {
     this.onmessage?.({ data: JSON.stringify(frame) });
+  }
+  closedByServer(code = 1000, reason = "") {
+    this.onclose?.({ code, reason });
   }
   send(text: string) {
     const frame = JSON.parse(text);
@@ -93,7 +96,11 @@ function fixture(t: TestContext, getUserMedia?: () => Promise<MediaStream>) {
     error: (error) => errors.push(error),
     configure: async (signal) => {
       configSignal = signal;
-      return { apiKey: "browser-test-key", model: "assemblyai/universal-3-5-pro-realtime", language: "en" };
+      return {
+        apiKey: "browser-test-key",
+        model: "assemblyai/universal-3-5-pro-realtime",
+        url: "wss://speech.example.test/oai/realtime",
+      };
     },
   });
   t.after(() => input.cancel());
@@ -118,7 +125,7 @@ test("streams PCM directly using browser subprotocol auth, previews deltas and f
   await f.input.start();
   const socket = Socket.latest;
   assert.equal(f.input.state, "recording");
-  assert.equal(socket.url.origin, "wss://api.allmodels.io");
+  assert.equal(socket.url.origin, "wss://speech.example.test");
   assert.equal(socket.url.pathname, "/oai/realtime");
   assert.ok(!socket.url.toString().includes("browser-test-key"));
   assert.deepEqual(socket.protocols, ["realtime", "openai-insecure-api-key.browser-test-key"]);
@@ -145,7 +152,7 @@ test("streams PCM directly using browser subprotocol auth, previews deltas and f
   };
   socket.receive(completed);
   socket.receive(completed);
-  socket.onclose?.();
+  socket.closedByServer();
   assert.equal(f.input.state, "idle");
   assert.deepEqual(f.texts, ["Add speech"]);
   assert.deepEqual(f.errors, []);
@@ -202,13 +209,67 @@ test("provider failures are sanitized and release the microphone", async (t) => 
   assert.ok(!f.errors[0].includes("browser-test-key"));
 });
 
+function diagnostics(t: TestContext): Record<string, unknown>[] {
+  const logged: Record<string, unknown>[] = [];
+  t.mock.method(console, "debug", (_tag: string, line: string) => logged.push(JSON.parse(line)));
+  return logged;
+}
+
+test("provider error frames reach the user and the diagnostics without the key", async (t) => {
+  const f = fixture(t);
+  const logged = diagnostics(t);
+  await f.input.start();
+  Socket.latest.receive({
+    type: "conversation.item.input_audio_transcription.failed",
+    item_id: "one",
+    error: {
+      type: "invalid_request_error",
+      code: "insufficient_balance",
+      message: "Balance too low for browser-test-key",
+    },
+  });
+  assert.deepEqual(f.errors, ["AllModels could not transcribe this audio: Balance too low for [redacted]"]);
+  const { reason, providerEvent, providerError, providerCode, providerMessage } = logged.at(-1)!;
+  assert.deepEqual(
+    { reason, providerEvent, providerError, providerCode, providerMessage },
+    {
+      reason: f.errors[0],
+      providerEvent: "conversation.item.input_audio_transcription.failed",
+      providerError: "invalid_request_error",
+      providerCode: "insufficient_balance",
+      providerMessage: "Balance too low for [redacted]",
+    },
+  );
+});
+
+test("an unexpected socket close logs its code and reason", async (t) => {
+  const f = fixture(t);
+  const logged = diagnostics(t);
+  await f.input.start();
+  Socket.latest.closedByServer(4001, "session expired");
+  assert.match(f.errors[0], /closed before transcription finished/);
+  assert.equal(logged.at(-1)?.closeCode, 4001);
+  assert.equal(logged.at(-1)?.closeReason, "session expired");
+});
+
+test("a denied microphone logs the browser error name", async (t) => {
+  const f = fixture(t, async () => {
+    throw new DOMException("Permission denied", "NotAllowedError");
+  });
+  const logged = diagnostics(t);
+  await f.input.start();
+  assert.match(f.errors[0], /Microphone access was denied/);
+  assert.equal(logged.at(-1)?.error, "NotAllowedError");
+  assert.equal(logged.at(-1)?.message, "Permission denied");
+});
+
 test("backpressure closes a slow connection", async (t) => {
   const f = fixture(t);
   await f.input.start();
   Socket.latest.bufferedAmount = 512 * 1024 + 1;
   Capture.latest.port.onmessage?.({ data: new ArrayBuffer(4800) });
   assert.equal(f.input.state, "idle");
-  assert.match(f.errors[0], /cannot keep up/);
+  assert.match(f.errors[0], /network connection is too slow/);
 });
 
 test("completion arriving before commit acknowledgment still completes the stop", async (t) => {
@@ -224,7 +285,7 @@ test("completion arriving before commit acknowledgment still completes the stop"
   });
   assert.equal(f.input.state, "transcribing");
   Socket.latest.receive({ type: "input_audio_buffer.committed", item_id: "one" });
-  Socket.latest.onclose?.();
+  Socket.latest.closedByServer();
   assert.equal(f.input.state, "idle");
   assert.deepEqual(f.texts, ["Ready"]);
 });
@@ -313,7 +374,7 @@ test("Stop sends a close control to flush a provider that does not finalize the 
   await tick();
   t.mock.timers.tick(1500);
   assert.equal(Socket.latest.frames.at(-1)?.type, "close");
-  Socket.latest.onclose?.();
+  Socket.latest.closedByServer();
   assert.equal(f.input.state, "idle");
   assert.deepEqual(f.texts, ["Keep these words"]);
   assert.deepEqual(f.errors, []);
@@ -408,7 +469,11 @@ test("the microphone preference survives a new controller", async (t) => {
     text: () => {},
     preview: () => {},
     error: () => {},
-    configure: async () => ({ apiKey: "test", model: "assemblyai/universal-3-5-pro-realtime" }),
+    configure: async () => ({
+      apiKey: "test",
+      model: "assemblyai/universal-3-5-pro-realtime",
+      url: "wss://speech.example.test/oai/realtime",
+    }),
   });
   assert.equal(second.selectedMicrophone, "remembered-mic");
   await second.selectMicrophone("");
@@ -432,7 +497,7 @@ test("stop waits for final text and returns one shared completion result", async
     item_id: "final",
     transcript: "Finalized instruction.",
   });
-  Socket.latest.onclose?.();
+  Socket.latest.closedByServer();
   assert.equal(await result, true);
   assert.deepEqual(f.texts, ["Finalized instruction."]);
   assert.equal(f.input.state, "idle");

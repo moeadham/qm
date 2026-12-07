@@ -22,7 +22,8 @@ export function createDiscordSurface(deps: { deliveries: DeliveryStore }): Surfa
     kind: DISCORD,
     label: "Discord",
     capabilities: {
-      mirrored: true,
+      mirrored: false,
+      servesContext: true,
       liveReplies: false,
       nativeActor: false,
       externalParticipants: false,

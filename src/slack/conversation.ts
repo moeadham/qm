@@ -2,7 +2,6 @@ import { resolveMentions } from "./mrkdwn.ts";
 import type { OverheardMessage } from "../types.ts";
 export { resolveMentions } from "./mrkdwn.ts";
 import { encodeTs } from "./reactions.ts";
-import { isDiscordSnowflake } from "../util/message-tag.ts";
 import { summarizeReactions, type ReactionTally } from "../surfaces/reactions.ts";
 import {
   buildContextWindow as buildSurfaceContextWindow,
@@ -88,6 +87,7 @@ export interface ConversationView {
   messages: readonly RecentMessage[];
   here: { kind: "thread"; youOpenedIt: boolean; openerText?: string } | { kind: "top-level" };
   nameById?: ReadonlyMap<string, string>;
+  refOf?: (ts: string) => string;
 }
 
 export interface ConversationTurn {
@@ -111,16 +111,13 @@ const clipMessage = (t: string, max: number): string => clipText(t, max);
 
 export const formatSlackTs = epochTsTime;
 
-export function messageRef(ts: string): string {
-  return isDiscordSnowflake(ts) ? ts : encodeTs(ts);
-}
-
 function messageTurnText(
   m: RecentMessage,
   isReply: boolean,
   nameById: ReadonlyMap<string, string> | undefined,
+  refOf: (ts: string) => string,
 ): string {
-  const id = messageRef(m.ts);
+  const id = refOf(m.ts);
   const idTag = id ? `[${id}] ` : "";
   const replyTag = isReply ? "(reply) " : "";
   const body = clipMessage(resolveMentions(m.text ?? "", nameById), MAX_TURN_MESSAGE_CHARS);
@@ -136,7 +133,7 @@ export function renderConversationView(view: ConversationView): RenderedConversa
 
   const display = arrangeForDisplay(msgs).filter(({ message: m }) => !m.isTrigger);
   const rawTurns: ConversationTurn[] = display.map(({ message: m, isReply }) => {
-    const text = messageTurnText(m, isReply, view.nameById);
+    const text = messageTurnText(m, isReply, view.nameById, view.refOf ?? encodeTs);
     if (m.isSelf) return { role: "assistant", ...(m.name ? { name: m.name } : {}), text };
     return { role: m.isBot ? "bot" : "user", name: m.name || "someone", text };
   });

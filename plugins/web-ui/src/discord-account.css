@@ -11,10 +11,3 @@ qm-discord-account {
 .settings-discord-account:has(> qm-discord-account[hidden]) {
   display: none;
 }
-.settings-discord-account qm-discord-account {
-  width: 100%;
-}
-.settings-discord-account .slack-connected,
-.settings-discord-account .welcome-slack {
-  margin-bottom: 0;
-}

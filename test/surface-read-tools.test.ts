@@ -412,3 +412,50 @@ test("external Slack accounts disable in-process surface-context and mirror read
   assert.equal((await nonSlack.readThread!()).ok, true);
   assert.equal(pulled, 1);
 });
+
+test("searching a Discord conversation reads Discord itself, since nothing mirrors it", async () => {
+  const { createSurfaceToolDeps } = await import("../src/surfaces/surface-tools.ts");
+  const { createDiscordSurface } = await import("../src/discord/surface.ts");
+  const fail = async () => {
+    throw new Error("should not search the surface cache");
+  };
+  const pulls: unknown[] = [];
+  const deps = createSurfaceToolDeps({
+    tenant: { id: "t1" } as any,
+    deps: {
+      surfaceContext: {
+        pull: async (_source: string, query: unknown) => (
+          pulls.push(query),
+          {
+            messages: [
+              { ts: "1300000000000000001", author: "alice", text: "the deploy plan", time: "2026-01-01 10:00Z" },
+            ],
+          }
+        ),
+      },
+      surfaceCache: { search: fail, containerState: fail, bots: fail },
+      surfaces: new Map([["discord", createDiscordSurface({ deliveries: {} as any })]]),
+    } as any,
+    input: { surface: "discord", surfaceTools: true, origin: { kind: "human" } } as any,
+    actor: { id: "u1" } as any,
+    conversation: { kind: "dm", audience: [] } as any,
+    session: { id: "s1" } as any,
+    scopeId: "personal:u1" as any,
+    strictReadOnly: false,
+    defaultDestination: { type: "discord", target: "D1", audienceScopeId: "personal:u1" },
+    blobTransfer: {} as any,
+    fileRegistration: {} as any,
+    provision: fail as any,
+    openStored: fail as any,
+    postProvenance: () => ({}) as any,
+    postKeys: {} as any,
+    spine: {} as any,
+  })!;
+  const result = await deps.search!("deploy");
+  assert.equal(result.ok, true);
+  assert.equal(pulls.length, 1);
+  assert.deepEqual(
+    (result as { hits?: Array<{ snippet: string }> }).hits?.map((hit) => hit.snippet),
+    ["the deploy plan"],
+  );
+});

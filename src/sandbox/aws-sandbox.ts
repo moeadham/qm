@@ -7,7 +7,7 @@ import { createKeyedQueue } from "../util/async.ts";
 import { scopeStorageKey } from "../../cli/src/scope-storage-key.ts";
 import { swallowAs, errMessage } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
-import { commandScript } from "./sandbox-env.ts";
+import { commandScript, workspacePresent } from "./sandbox-env.ts";
 import { createExecProcessSessions, type ExecProcessIo } from "./exec-process-session.ts";
 import {
   createBackendBlobStaging,
@@ -461,8 +461,7 @@ export function createAwsSandbox(opts: AwsSandboxOptions): Sandbox {
       const timeoutSec = execOpts?.timeoutMs ? Math.ceil(execOpts.timeoutMs / 1000) : defaultTimeoutSec;
       execOpts?.signal?.throwIfAborted();
       await ensureRunning(handle.id);
-      const script = commandScript(handle, command);
-      return execRaw(handle.id, script, timeoutSec);
+      return workspacePresent(await execRaw(handle.id, commandScript(handle, command), timeoutSec));
     },
 
     async writeFileBytes(handle, relPath, data): Promise<void> {

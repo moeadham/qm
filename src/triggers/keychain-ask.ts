@@ -9,7 +9,6 @@ import { errMessage, swallow } from "../util/errors.ts";
 import { isTransientFailure } from "../core/turn-error.ts";
 import { cronIdOf } from "../sessions/session-store.ts";
 import { samePerson } from "../directory/person.ts";
-import { KEYCHAIN_ASK_SURFACE, SECRET_DROP_SURFACE } from "../core/turn-origin.ts";
 import { withTenant } from "../tenants/context.ts";
 
 function resolutionInput(ask: KeychainAsk, grant?: KeychainGrant): string {
@@ -68,7 +67,8 @@ export async function fireAskResolution(
     ),
     input: resolutionInput(ask, grant),
     fireKey: `ask:${ask.id}:${ask.status}`,
-    surface: KEYCHAIN_ASK_SURFACE,
+    surface: "keychain-ask",
+    ...(cronId ? {} : { resumesOwnersTask: true as const }),
     ...(cron?.runtime ? { runtime: cron.runtime } : {}),
     ...(destination ? { destination } : {}),
     ...(ask.requesterThreadRef ? { threadRef: ask.requesterThreadRef } : {}),
@@ -134,7 +134,8 @@ export async function fireDropResolution(deps: TriggerDeps, drop: DropResolution
     ownerScopeId: drop.audienceScopeId,
     input: dropResolutionInput(drop),
     fireKey: `drop:${drop.id}`,
-    surface: SECRET_DROP_SURFACE,
+    surface: "secret-drop",
+    ...(cronIdOf(drop.threadRef) ? {} : { resumesOwnersTask: true as const }),
     ...(drop.botActor ? { botActor: true } : {}),
     ...(drop.destination ? { destination: drop.destination } : {}),
     ...(drop.threadRef ? { threadRef: drop.threadRef } : {}),

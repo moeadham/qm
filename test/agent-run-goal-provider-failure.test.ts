@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createGoalRecord, type GoalRecord } from "../src/agent/goal.ts";
 import { createAgent } from "../src/agent/agent-run.ts";
-import { createModelRoutes } from "../src/model/model-route.ts";
+import { createModelRoutes, type LoginState } from "../src/model/model-route.ts";
 import { ProviderTurnError } from "../src/core/turn-error.ts";
 import type { AgentTurnInput } from "../src/agent/agent.ts";
 import { storedItem, type Item } from "../src/sessions/items.ts";
@@ -159,9 +159,13 @@ test("a goal never falls back to a model that already refused in the same turn",
   }
 });
 
-test("a 401 on a Claude or ChatGPT subscription login retries, while the same 401 on an API key does not", async () => {
+test("a 401 retries only on a stored login that can refresh, never on a static token or API key", async () => {
   const segment = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
   const chatgptToken = `${segment({ alg: "none" })}.${segment({ "https://api.openai.com/auth": { chatgpt_account_id: "acct" } })}.sig`;
+  const login = (key: string, token: string, state: LoginState) => async () => ({
+    keys: { [key]: token },
+    logins: { [key]: state },
+  });
   const realFetch = globalThis.fetch;
   globalThis.fetch = (async () =>
     new Response(JSON.stringify({ error: { type: "authentication_error", message: "token revoked" } }), {
@@ -171,15 +175,25 @@ test("a 401 on a Claude or ChatGPT subscription login retries, while the same 40
   try {
     for (const [label, opts, retryable] of [
       [
-        "chatgpt",
-        { modelId: "codex/gpt-5.6-sol", resolveProviderKeys: async () => ({ "openai-codex": chatgptToken }) },
+        "chatgpt login",
+        { modelId: "codex/gpt-5.6-sol", resolveLogins: login("openai-codex", chatgptToken, "refreshable") },
         true,
       ],
-      ["claude", { modelId: "claude-sonnet-5", apiKey: "sk-ant-oat01-test" }, true],
+      [
+        "claude login",
+        { modelId: "claude-sonnet-5", resolveLogins: login("anthropic", "sk-ant-oat01-test", "refreshable") },
+        true,
+      ],
+      [
+        "claude login without a refresh token",
+        { modelId: "claude-sonnet-5", resolveLogins: login("anthropic", "sk-ant-oat01-test", "static") },
+        false,
+      ],
+      ["static claude token", { modelId: "claude-sonnet-5", apiKey: "sk-ant-oat01-test" }, false],
       ["api-key", { modelId: "claude-sonnet-5", apiKey: "sk-test" }, false],
     ] as const) {
       const outcome = await createAgent({ routes: createModelRoutes(opts) })
-        .runTurn(goalTurn(`auth-${label}`, new AbortController().signal, []))
+        .runTurn(goalTurn(`auth-${label.replaceAll(" ", "-")}`, new AbortController().signal, []))
         .then(
           () => null,
           (error: unknown) => error,

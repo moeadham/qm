@@ -1,4 +1,5 @@
-import { buildContextWindow, type RecentMessage } from "../slack/conversation.ts";
+import { buildContextWindow, type ContextSourceMessage } from "../surfaces/context-window.ts";
+import { resolveMentions } from "../slack/mrkdwn.ts";
 import type { SurfaceContextRequest } from "../reach/reach.ts";
 import { errMessage } from "../util/errors.ts";
 import {
@@ -11,10 +12,12 @@ import {
 } from "./api.ts";
 import type { DiscordCoreClient } from "./core.ts";
 import { receiveDiscordFiles } from "./files.ts";
+import { snowflakeTime } from "./snowflake.ts";
 
 const PAGE = 100;
 const SCAN_PAGES_FOR_MATCH = 3;
 const DEFAULT_COUNT = 50;
+const CONTEXT_MESSAGE_CHARS = 600;
 
 export function createDiscordContextFulfiller(deps: {
   api: Pick<DiscordApi, "recentMessages" | "message">;
@@ -83,23 +86,28 @@ export function createDiscordContextFulfiller(deps: {
       const before = typeof q.before === "string" && q.before ? q.before : undefined;
       const { raw, hasMore } = await readHistory(channelId, before, match || count > PAGE ? SCAN_PAGES_FOR_MATCH : 1);
       const nameById = new Map<string, string>();
-      const shaped: RecentMessage[] = raw
+      const shaped: ContextSourceMessage[] = raw
         .filter((m) => isConversationMessage(m) && (messageText(m).trim() || messageAttachments(m).length))
         .map((m) => {
           nameById.set(m.author.id, discordDisplayName(m.author));
           return {
             ts: m.id,
             name: discordDisplayName(m.author),
-            authorId: m.author.id,
             text: messageText(m),
             parentTs: channelId,
             ...(messageAttachments(m).length ? { files: messageAttachments(m).map((a) => a.filename) } : {}),
-            ...(m.author.bot ? { isBot: true } : {}),
             ...(m.author.id === deps.selfId ? { isSelf: true } : {}),
           };
         });
       return await post(
-        buildContextWindow(shaped, { count, ...(match ? { match } : {}), scanHasMore: hasMore, nameById }),
+        buildContextWindow(shaped, {
+          count,
+          ...(match ? { match } : {}),
+          scanHasMore: hasMore,
+          renderText: (text) => resolveMentions(text, nameById),
+          timeOf: snowflakeTime,
+          clipChars: CONTEXT_MESSAGE_CHARS,
+        }),
       );
     } catch (error) {
       return await post({ error: `Discord read failed: ${errMessage(error)}` });

@@ -6,26 +6,11 @@ export function xmlAttrEscape(s: string): string {
   return xmlEscape(s).replace(/"/g, "&quot;");
 }
 
-const DISCORD_EPOCH_MS = 1_420_070_400_000n;
-const DISCORD_SNOWFLAKE = /^\d{15,20}$/;
-
-export function isDiscordSnowflake(id: string): boolean {
-  return DISCORD_SNOWFLAKE.test(id);
-}
-
-export function messageTimeMs(ts: string | undefined): number | undefined {
-  if (!ts) return undefined;
-  if (isDiscordSnowflake(ts)) {
-    const ms = Number((BigInt(ts) >> 22n) + DISCORD_EPOCH_MS);
-    return ms > 0 ? ms : undefined;
-  }
-  const seconds = Number.parseFloat(ts);
-  return Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds * 1000) : undefined;
-}
-
 export function isoFromTs(ts: string | undefined): string {
-  const ms = messageTimeMs(ts);
-  return ms === undefined ? "" : new Date(ms).toISOString();
+  if (!ts) return "";
+  const n = Number.parseFloat(ts);
+  const at = new Date(n * 1000);
+  return Number.isFinite(n) && n > 0 && !Number.isNaN(at.getTime()) ? at.toISOString() : "";
 }
 
 export interface MessageTagAttrs {

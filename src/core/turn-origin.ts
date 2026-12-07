@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import type { Destination, TurnOrigin, TurnRequest } from "../types.ts";
+import type { Destination, ScopeId, TurnOrigin, TurnRequest } from "../types.ts";
 export type { TurnOrigin } from "../types.ts";
 
 export function isPersonAuthored(kind: TurnOrigin["kind"]): boolean {
@@ -8,6 +8,28 @@ export function isPersonAuthored(kind: TurnOrigin["kind"]): boolean {
 
 export function spokenByPerson(origin: TurnOrigin): boolean {
   return origin.kind === "human" || (origin.kind === "ambient" && origin.live === true);
+}
+
+export function trustedRoomSurface(
+  input: Partial<Pick<TurnRequest, "origin" | "surface" | "sessionSenderId" | "delegatingRunId">> & {
+    conversation: { kind: string; channelRef?: string };
+  },
+  scopeId: ScopeId,
+): string | undefined {
+  const { origin, surface, conversation } = input;
+  if (!origin || conversation.kind === "dm" || !conversation.channelRef || isSessionTurn(input)) return undefined;
+  if (spokenByPerson(origin)) return surface || undefined;
+  return surface === "cron" && origin.kind === "automation" && origin.destination?.audienceScopeId === scopeId
+    ? origin.destination.type
+    : undefined;
+}
+
+export function firesOnOwnersModel(request: Partial<Pick<TurnRequest, "origin" | "surface">>): boolean {
+  return (
+    request.origin?.kind === "automation" &&
+    request.origin.fire === true &&
+    (request.surface === "cron" || request.surface === "monitor")
+  );
 }
 
 export function withMessageId(origin: TurnOrigin, sessionTurn: boolean, fresh = false): TurnOrigin {
@@ -36,7 +58,7 @@ export function midTurnSessionMessage(message: string, fromParent: boolean): str
 export function sessionTurnOrigin(origin: TurnOrigin | undefined, text: string): TurnOrigin {
   if (!origin) return { kind: "automation", screenData: text };
   if (origin.kind === "automation") {
-    const { fire: _fire, ...relayed } = origin;
+    const { fire: _fire, resumesOwnersTask: _resumes, ...relayed } = origin;
     return { ...relayed, screenData: text };
   }
   if (origin.kind === "human") return { kind: "human" };
@@ -83,9 +105,6 @@ export function automationDestination(request: Pick<TurnRequest, "origin" | "sur
   return request.origin?.kind === "automation" && !request.surfaceTools ? request.origin.destination : undefined;
 }
 
-export const KEYCHAIN_ASK_SURFACE = "keychain-ask";
-export const SECRET_DROP_SURFACE = "secret-drop";
-
-export function resumesOwnersTask(request: { surface?: string }): boolean {
-  return request.surface === KEYCHAIN_ASK_SURFACE || request.surface === SECRET_DROP_SURFACE;
+export function resumesOwnersTask(request: Pick<TurnRequest, "origin">): boolean {
+  return request.origin?.kind === "automation" && request.origin.resumesOwnersTask === true;
 }

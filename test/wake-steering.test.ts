@@ -322,7 +322,12 @@ test("a person's reply never steers into a live AUTOMATION run — it enqueues b
 
 test("the owner's reply steers into the turn their secret-drop resumed, but still queues behind their own cron", async () => {
   const built = freshApp();
-  const resumed = await built.app.turn({ ...automationRun("C15", "1500.1"), actor, surface: "secret-drop" });
+  const resumed = await built.app.turn({
+    ...automationRun("C15", "1500.1"),
+    actor,
+    surface: "secret-drop",
+    origin: { kind: "automation", fire: true, resumesOwnersTask: true },
+  });
   const reply = await built.app.turn(mention("@bot use the second option", "C15", "1500.1"));
   assert.equal(reply.runId, resumed.runId, "the owner's reply joined the resumed turn");
   assert.deepEqual(
@@ -657,7 +662,7 @@ for (const personalSide of ["ambient", "mention"] as const) {
     const channel = `C-account-${personalSide}`;
     const askTs = "1600.2";
     const ambientRef = `slack:${channel}:ambient:${askTs}`;
-    await built.config.setPersonalModelAuth(personalSide === "ambient" ? "jordan@acme.test" : "U1", true, "openai");
+    await built.config.setPersonalModelAuth(personalSide === "ambient" ? "jordan@acme.test" : "U1", true);
     await built.sessions.getOrCreateByThread(ambientRef, "channel", `channel:${channel}`);
     const ambient = await built.app.turn(spawnedWorker(channel, askTs));
     const second = await built.app.turn({
@@ -670,7 +675,7 @@ for (const personalSide of ["ambient", "mention"] as const) {
     assert.deepEqual(await built.signals.pending(ambient.runId!), []);
     assert.equal(
       (await built.runs.get(second.runId!))?.request.modelAccount,
-      personalSide === "mention" ? "openai" : "company",
+      personalSide === "mention" ? "personal" : "company",
     );
   });
 }
@@ -1124,7 +1129,7 @@ test("web's Steer preference folds a typed message into a live automation turn; 
 test("signalRun: a steer the live turn can't take runs as its own turn instead of vanishing", async () => {
   const built = freshApp();
   const threadRef = "web:U1:other-account";
-  const { run } = await automationWakeRun(built, threadRef, "openai");
+  const { run } = await automationWakeRun(built, threadRef, "personal");
   const steer = { kind: "steer" as const, text: "also this", ts: "t-1", request: web("stale draft", threadRef) };
   const outcome = await built.app.signalRun(run.id, steer, "U1");
   assert.equal(outcome.accepted, true);
@@ -1139,7 +1144,7 @@ test("signalRun: a steer the live turn can't take runs as its own turn instead o
 
 test("a person's Steer into a bot's hand-off stops the bot's turn and runs their message as their own turn", async () => {
   const built = freshApp();
-  const { run } = await automationWakeRun(built, "web:U1:bot", "openai", true);
+  const { run } = await automationWakeRun(built, "web:U1:bot", "personal", true);
   assert.ok(await built.runs.claimById(run.id, "worker", 30_000));
   const typed = (await built.app.turn(web("set Beta as the default", "web:U1:bot", "steer"))).runId!;
   assert.equal((await built.app.signalRun(run.id, { kind: "steer", text: "x" })).reason, "not_steerable");
@@ -1157,7 +1162,7 @@ test("a person's Steer into a bot's hand-off stops the bot's turn and runs their
 test("a refused Steer or a voice remark leaves a bot's turn running", async () => {
   const built = freshApp();
   const threadRef = "web:U1:bot-kept";
-  const { run } = await automationWakeRun(built, threadRef, "openai", true);
+  const { run } = await automationWakeRun(built, threadRef, "personal", true);
   assert.ok(await built.runs.claimById(run.id, "worker", 30_000));
   const refused = [
     { ...web("x", threadRef), model: "no-such-model" },
@@ -1172,7 +1177,7 @@ test("a refused Steer or a voice remark leaves a bot's turn running", async () =
 
 test("a person's Steer stays queued when the bot's turn fails to stop", async () => {
   const built = freshApp();
-  const { run } = await automationWakeRun(built, "web:U1:bot-stuck", "openai", true);
+  const { run } = await automationWakeRun(built, "web:U1:bot-stuck", "personal", true);
   assert.ok(await built.runs.claimById(run.id, "worker", 30_000));
   built.signals.send = async () => {
     throw new Error("signal write failed");

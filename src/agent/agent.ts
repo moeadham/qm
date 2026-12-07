@@ -21,6 +21,7 @@ import type { GoalRecord } from "./goal.ts";
 import type { GrindMeter } from "./goal.ts";
 import type { McpToolDescriptor } from "../mcp/mcp-tool-service.ts";
 import type { ProviderKeys } from "../model/model-runtime.ts";
+import type { LoginState } from "../model/model-route.ts";
 import type { ToolContext } from "../tools/primitives.ts";
 import type { SurfaceToolPrompt } from "../surfaces/registry.ts";
 import type { SecurityScreenVerdict, ToolResultScreen, ToolResultScreenInput } from "../security/security-posture.ts";
@@ -130,6 +131,7 @@ export interface AgentTurnInput {
   scopeLabel: ScopeId;
   orgScopeId: ScopeId;
   providerKeys?: ProviderKeys;
+  providerLogin?: LoginState;
   runtimePinned?: boolean;
   turnStart?: () => Promise<import("../decisions/decisions.ts").DecisionResult[]>;
   onRuntime?(runtime: TurnRuntime): void;
@@ -203,7 +205,10 @@ export interface DetectResult {
 }
 
 export type SessionRoute = Partial<
-  Pick<AgentTurnInput, "scopeLabel" | "runtime" | "runtimePurpose" | "runtimePinned" | "providerKeys" | "session">
+  Pick<
+    AgentTurnInput,
+    "scopeLabel" | "runtime" | "runtimePurpose" | "runtimePinned" | "providerKeys" | "providerLogin" | "session"
+  >
 >;
 
 export interface CompactInput extends SessionRoute {

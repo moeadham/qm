@@ -244,7 +244,7 @@ for (const fork of [false, true]) {
       surface: "web",
       text: "start another task",
     });
-    await built.config.setPersonalModelAuth("U1", true, "openai");
+    await built.config.setPersonalModelAuth("U1", true);
     const out = await startSession(built.app, built.sessions, "U1", {
       scopeId: session.scopeId,
       ...(fork ? { forkOf: session.id } : {}),

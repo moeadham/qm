@@ -1,5 +1,4 @@
 import { utcMinute } from "../util/time.ts";
-import { messageTimeMs } from "../util/message-tag.ts";
 
 interface ContextReaction {
   name: string;
@@ -56,8 +55,9 @@ export function detectInputs(
 }
 
 export function epochTsTime(ts: string): string {
-  const ms = messageTimeMs(ts);
-  return ms === undefined ? "" : utcMinute(ms);
+  const sec = Number(ts);
+  if (!Number.isFinite(sec) || sec <= 0) return "";
+  return utcMinute(sec * 1000);
 }
 
 export function compareTs(a: { ts: string }, b: { ts: string }): number {
@@ -73,6 +73,7 @@ export function buildContextWindow(
     match?: string;
     scanHasMore?: boolean;
     renderText?: (text: string) => string;
+    timeOf?: (ts: string) => string;
     clipChars?: number;
   },
 ): { messages: ContextWireMessage[]; hasMore: boolean; nextBefore?: string; selfTs?: string[] } {
@@ -83,7 +84,7 @@ export function buildContextWindow(
   const kept = matched.slice(-count);
   const render = opts.renderText ?? ((text: string) => text);
   const messages = kept.map((m) => {
-    const time = epochTsTime(m.ts);
+    const time = (opts.timeOf ?? epochTsTime)(m.ts);
     const text = render(m.text ?? "");
     return {
       ts: m.ts,

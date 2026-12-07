@@ -276,6 +276,7 @@ test("AI access", async (t) => {
   await t.test("an organization that runs on its own accounts hides personal AI access in Settings", async () => {
     await mount({ mode: "org-only" });
     assert.equal(doc.querySelector("qm-model-connect section"), null);
+    assert.equal(doc.querySelector<HTMLElement>("qm-model-connect")!.hidden, true);
   });
 
   await t.test("disconnecting asks twice, then falls back to company access", async () => {

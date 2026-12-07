@@ -5,7 +5,7 @@ import { orgId as configOrgId } from "../config.ts";
 import { createKeyedQueue } from "../util/async.ts";
 import { swallowAs, errMessage } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
-import { commandScript, DROPPED_PROXY_ENV, forceThroughProxyEnv } from "./sandbox-env.ts";
+import { commandScript, DROPPED_PROXY_ENV, forceThroughProxyEnv, workspacePresent } from "./sandbox-env.ts";
 import { createExecProcessSessions, type ExecProcessIo } from "./exec-process-session.ts";
 import { withConnectorSdk, type ConnectorSdkBundle } from "./connector-sdk.ts";
 import { createLayerToolInstaller } from "./layer-tool-install.ts";
@@ -794,12 +794,14 @@ export function createModalSandbox(opts: ModalSandboxOptions): Sandbox {
     async run(handle, command, execOpts?: ExecOptions): Promise<ExecResult> {
       const timeoutSec = execOpts?.timeoutMs ? Math.ceil(execOpts.timeoutMs / 1000) : defaultTimeoutSec;
       const script = commandScript({ rootDir: handle.rootDir }, command);
-      return runAbortable(
-        execOpts?.signal,
-        script,
-        (s) => execRaw(handle.id, s, timeoutSec, handle.env),
-        (s) => execRaw(handle.id, s, 15),
-        "modal-sandbox",
+      return workspacePresent(
+        await runAbortable(
+          execOpts?.signal,
+          script,
+          (s) => execRaw(handle.id, s, timeoutSec, handle.env),
+          (s) => execRaw(handle.id, s, 15),
+          "modal-sandbox",
+        ),
       );
     },
 

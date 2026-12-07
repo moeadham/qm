@@ -128,7 +128,7 @@ test("a personal Claude subscription turn runs end to end on Pi with OAuth beare
     refreshToken: "refresh-e2e",
     expiresAt: Date.now() + 3_600_000,
   });
-  await built.config.setPersonalModelAuth("U1", true, "anthropic");
+  await built.config.setPersonalModelAuth("U1", true);
   const submitted = await built.app.turn({
     surface: "slack",
     actor: { externalId: "U1" },
@@ -164,6 +164,45 @@ test("a company Claude subscription token in ANTHROPIC_API_KEY serves company tu
   built.runtime.start();
   try {
     await assertSubscriptionTurn(built, seen, submitted.runId!, companyToken);
+  } finally {
+    await built.runtime.stop();
+  }
+});
+
+test("an organization Claude login that needs reconnecting fails company turns instead of billing ANTHROPIC_API_KEY", async (t) => {
+  const seen = fakeAnthropic(t);
+  const metered = "sk-ant-api03-metered-e2e";
+  const prior = process.env.ANTHROPIC_API_KEY;
+  process.env.ANTHROPIC_API_KEY = metered;
+  t.after(() => {
+    if (prior === undefined) delete process.env.ANTHROPIC_API_KEY;
+    else process.env.ANTHROPIC_API_KEY = prior;
+  });
+  const config = testConfig({ anthropicApiKey: metered });
+  const built = buildApp(config, { agent: undefined });
+  await built.userModelCredentials.setOAuth(`org:${config.orgId}`, "anthropic", {
+    accessToken: "sk-ant-oat01-expired-org-login",
+    expiresAt: Date.now() - 60_000,
+  });
+  const submitted = await built.app.turn({
+    surface: "slack",
+    actor: { externalId: "U1" },
+    conversation: { kind: "dm", threadRef: "claude-org-login-reconnect" },
+    text: "ping",
+    origin: { kind: "human" },
+    async: true,
+    model: "claude-opus-5",
+  });
+  built.runtime.start();
+  try {
+    const finished = await built.runs.waitFor(submitted.runId!, 20_000);
+    assert.equal(finished.status, "failed", JSON.stringify(finished.result));
+    assert.match(JSON.stringify(finished), /organization's Claude login needs reconnecting/);
+    assert.equal(finished.errorAttempts, 1, "a login that needs reconnecting is not retried");
+    assert.deepEqual(
+      seen.filter((call) => JSON.stringify(call.body.system ?? "").includes("QM")),
+      [],
+    );
   } finally {
     await built.runtime.stop();
   }

@@ -123,7 +123,7 @@ export interface CapabilityClaims {
   externalSlack?: true;
   actorId: string;
   browserModel?: string;
-  browserAccount?: "company" | "personal" | "openai" | "anthropic";
+  browserAccount?: "company" | "personal";
   aud?: string;
   scopeId: ScopeId;
   audienceScopeId?: ScopeId;
@@ -226,11 +226,7 @@ export async function verifyCapabilityToken(
   ) {
     return null;
   }
-  if (
-    claims.browserAccount !== undefined &&
-    !["company", "personal", "openai", "anthropic"].includes(claims.browserAccount)
-  )
-    return null;
+  if (claims.browserAccount !== undefined && !["company", "personal"].includes(claims.browserAccount)) return null;
   if (claims.browserModel !== undefined && (typeof claims.browserModel !== "string" || !claims.browserModel))
     return null;
   if (claims.timezone !== undefined && !isValidCapabilityTimezone(claims.timezone)) return null;

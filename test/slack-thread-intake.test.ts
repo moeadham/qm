@@ -79,7 +79,7 @@ test("changing model accounts queues in the same Slack thread without steering t
     const old = (
       await b.runs.enqueue({
         sessionId: b.root.sessionId,
-        request: { ...b.root.request, modelAccount: "openai" },
+        request: { ...b.root.request, modelAccount: "personal" },
       })
     ).run;
     const update = await b.app.turn(message("10.1"));

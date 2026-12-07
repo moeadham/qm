@@ -1,7 +1,20 @@
 import type { KeychainApprovalView } from "../credentials/keychain-approval.ts";
+import {
+  APPROVAL_ACTION_IDS,
+  APPROVAL_DECISION_LABEL,
+  KEYCHAIN_ACTION_IDS,
+  approvalButtons,
+  approvalDecision,
+  keychainButtons,
+  keychainCardWording,
+  keychainDecision,
+  type ApprovalActionId,
+  type ApprovalDecision,
+  type CardButton,
+  type KeychainActionId,
+} from "../surfaces/approval-cards.ts";
 import type { StoredApprovalView } from "../surfaces/surface-core-client.ts";
 import { safeClip } from "../slack/safe-cut.ts";
-import { parseScopeId } from "../types.ts";
 import { DISCORD_MESSAGE_LIMIT, type DiscordButton } from "./api.ts";
 
 export interface DiscordCard {
@@ -9,13 +22,15 @@ export interface DiscordCard {
   buttons: DiscordButton[];
 }
 
-const COMMAND_SCOPES = ["once", "session", "always", "deny"] as const;
-const KEYCHAIN_DECISIONS = ["once", "standing", "deny"] as const;
-const DEPLOY_DECISIONS = ["approve", "decline"] as const;
+const COMMAND_SCOPES: readonly string[] = APPROVAL_ACTION_IDS.map(approvalDecision);
+const KEYCHAIN_DECISIONS: readonly string[] = KEYCHAIN_ACTION_IDS.map(keychainDecision);
+const DEPLOY_DECISIONS: readonly string[] = ["approve", "decline"];
+
+type KeychainChoice = ReturnType<typeof keychainDecision>;
 
 export type ApprovalButton =
-  | { kind: "command"; id: string; scope: (typeof COMMAND_SCOPES)[number] }
-  | { kind: "keychain"; id: string; decision: (typeof KEYCHAIN_DECISIONS)[number] }
+  | { kind: "command"; id: string; scope: ApprovalDecision }
+  | { kind: "keychain"; id: string; decision: KeychainChoice }
   | { kind: "deploy"; id: string; approve: boolean };
 
 const ID = /^[A-Za-z0-9_-]{1,80}$/;
@@ -23,12 +38,11 @@ const ID = /^[A-Za-z0-9_-]{1,80}$/;
 export function parseApprovalButton(customId: string): ApprovalButton | null {
   const [prefix, kind, choice = "", id = "", ...rest] = customId.split(":");
   if (prefix !== "qm" || rest.length || !ID.test(id)) return null;
-  if (kind === "cmd" && (COMMAND_SCOPES as readonly string[]).includes(choice))
-    return { kind: "command", id, scope: choice as (typeof COMMAND_SCOPES)[number] };
-  if (kind === "key" && (KEYCHAIN_DECISIONS as readonly string[]).includes(choice))
-    return { kind: "keychain", id, decision: choice as (typeof KEYCHAIN_DECISIONS)[number] };
-  if (kind === "app" && (DEPLOY_DECISIONS as readonly string[]).includes(choice))
-    return { kind: "deploy", id, approve: choice === "approve" };
+  if (kind === "cmd" && COMMAND_SCOPES.includes(choice))
+    return { kind: "command", id, scope: choice as ApprovalDecision };
+  if (kind === "key" && KEYCHAIN_DECISIONS.includes(choice))
+    return { kind: "keychain", id, decision: choice as KeychainChoice };
+  if (kind === "app" && DEPLOY_DECISIONS.includes(choice)) return { kind: "deploy", id, approve: choice === "approve" };
   return null;
 }
 
@@ -37,67 +51,68 @@ export function escapeMarkdown(text: string): string {
 }
 
 function code(text: string): string {
-  const clean = text.replaceAll("`", "ˋ");
-  return `\`${safeClip(clean, 600)}\``;
+  return `\`${text.replaceAll("`", "ˋ")}\``;
+}
+
+function discordButton(b: CardButton, customId: string): DiscordButton {
+  return { id: customId, label: b.label, style: b.style ?? "secondary" };
 }
 
 function card(lines: string[], buttons: DiscordButton[]): DiscordCard {
   return { content: safeClip(lines.join("\n"), DISCORD_MESSAGE_LIMIT), buttons };
 }
 
-export function commandApprovalCard(approval: StoredApprovalView): DiscordCard {
+function webLink(originUrl: string | undefined): string {
+  return originUrl && /^https?:\/\//.test(originUrl)
+    ? `[this conversation in QM](<${originUrl}>)`
+    : "this conversation in QM";
+}
+
+export function commandApprovalCard(
+  approval: StoredApprovalView,
+  opts: { originUrl?: string; notice?: string } = {},
+): DiscordCard {
   const input = approval.kind === "input";
   const lines = [
+    ...(opts.notice ? [opts.notice] : []),
     input ? "🔒 **My security screen flagged part of this message. Allow it?**" : "🔒 **Approval needed.**",
   ];
   if (approval.summary) lines.push(escapeMarkdown(safeClip(approval.summary, 400)));
   if (approval.purpose) lines.push(`**Why:** ${escapeMarkdown(safeClip(approval.purpose, 400))}`);
-  if (!input) lines.push(`**Command:** ${code(approval.command)}`);
-  lines.push(`**Flagged as:** ${escapeMarkdown(safeClip(approval.reason ?? "requires approval", 200))}`);
-  const id = (scope: (typeof COMMAND_SCOPES)[number]) => `qm:cmd:${scope}:${approval.requestId}`;
-  return card(lines, [
-    { id: id("once"), label: "Allow once", style: "primary" },
-    ...(approval.grantModes?.session === false
-      ? []
-      : [{ id: id("session"), label: "Allow session", style: "secondary" as const }]),
-    ...(approval.grantModes?.always === false
-      ? []
-      : [{ id: id("always"), label: "Allow always", style: "secondary" as const }]),
-    { id: id("deny"), label: "Deny", style: "danger" },
-  ]);
+  const flagged = `**Flagged as:** ${escapeMarkdown(safeClip(approval.reason ?? "requires approval", 200))}`;
+  const command = `**Command:** ${code(approval.command)}`;
+  const shown = input || [...lines, command, flagged].join("\n").length <= DISCORD_MESSAGE_LIMIT;
+  if (!input)
+    lines.push(
+      shown
+        ? command
+        : `**Command:** too long to show in Discord. Open ${webLink(opts.originUrl)} on the web to review and approve it.`,
+    );
+  lines.push(flagged);
+  return card(
+    lines,
+    approvalButtons(approval, shown).map((b) =>
+      discordButton(b, `qm:cmd:${approvalDecision(b.actionId as ApprovalActionId)}:${b.value}`),
+    ),
+  );
 }
 
-export function commandDecisionText(scope: (typeof COMMAND_SCOPES)[number], command: string): string {
-  if (scope === "deny") return `Denied ${code(command)}.`;
-  const label = { once: "Allowed once", session: "Allowed for this conversation", always: "Allowed always" }[scope];
-  return `${label}: ${code(command)}.`;
+export function commandDecisionText(scope: ApprovalDecision, command: string): string {
+  const label = `${APPROVAL_DECISION_LABEL[scope]}${scope === "deny" ? " " : ": "}`;
+  return `${label}${code(safeClip(command, DISCORD_MESSAGE_LIMIT - label.length - 4))}.`;
 }
 
 export function keychainCard(view: KeychainApprovalView): DiscordCard {
-  const { ask } = view;
-  const pending = ask.status === "pending";
-  const { kind } = parseScopeId(ask.requesterScopeId);
-  let audience = "this group";
-  if (kind === "personal") audience = "your personal conversations";
-  if (kind === "channel") audience = "this channel";
-  const standing = `ongoing access across ${audience}`;
-  const duration = pending ? ` (${ask.requestedMode === "once" ? "one-time access" : standing})` : "";
+  const { pending, duration, status } = keychainCardWording(view);
   const summary = `Use your **${escapeMarkdown(safeClip(view.service, 150))}** credential in ${escapeMarkdown(
     safeClip(view.conversation, 200),
   )}${duration}.`;
-  if (!pending) {
-    let status = "This request expired.";
-    if (ask.status === "approved") status = `Approved — ${view.mode === "standing" ? standing : "one-time access"}.`;
-    if (ask.status === "declined") status = "Denied.";
-    return card([`**${status}**`, summary], []);
-  }
-  const id = (decision: (typeof KEYCHAIN_DECISIONS)[number]) => `qm:key:${decision}:${ask.id}`;
-  const once: DiscordButton = { id: id("once"), label: "Allow once", style: "secondary" };
-  const always: DiscordButton = { id: id("standing"), label: "Allow", style: "secondary" };
-  const [first, second] = ask.requestedMode === "once" ? [once, always] : [always, once];
+  if (!pending) return card([`**${status}**`, summary], []);
   return card(
     ["🔒 **Approval needed.**", summary],
-    [{ ...first!, style: "primary" }, second!, { id: id("deny"), label: "Deny", style: "danger" }],
+    keychainButtons(view.ask).map((b) =>
+      discordButton(b, `qm:key:${keychainDecision(b.actionId as KeychainActionId)}:${b.value}`),
+    ),
   );
 }
 

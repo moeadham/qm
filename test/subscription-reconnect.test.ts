@@ -7,7 +7,10 @@ import {
   type KeychainGrant,
 } from "../src/credentials/keychain.ts";
 import { deriveConnectorKey } from "../src/connectors/connector-client-store.ts";
-import { createUserModelCredentialStore } from "../src/model/user-model-credential-store.ts";
+import {
+  createUserModelCredentialStore,
+  type UserModelCredentialStore,
+} from "../src/model/user-model-credential-store.ts";
 import { testAdvisoryLock, testMap } from "./support/test-database.ts";
 
 function fixture(refreshConnector?: Parameters<typeof createKeychain>[0]["refreshConnector"]) {
@@ -27,6 +30,11 @@ function fixture(refreshConnector?: Parameters<typeof createKeychain>[0]["refres
   return { make, creds };
 }
 
+async function accessToken(store: UserModelCredentialStore, user: string, provider: "anthropic" | "openai") {
+  const login = await store.login(user, provider);
+  return typeof login === "object" ? login.accessToken : login;
+}
+
 for (const first of ["anthropic", "openai"] as const) {
   test(`reconnecting ${first} preserves the other subscription and user`, async () => {
     const { make } = fixture();
@@ -44,12 +52,12 @@ for (const first of ["anthropic", "openai"] as const) {
       refreshToken: "new-refresh",
       expiresAt: Date.now() + 3600000,
     });
-    assert.equal((await store.derivedOAuth("alice", other))?.accessToken, "alice" + other);
-    assert.equal((await store.derivedOAuth("bob", first))?.accessToken, "bob" + first);
-    assert.equal((await store.derivedOAuth("alice", first))?.accessToken, "replacement");
+    assert.equal(await accessToken(store, "alice", other), "alice" + other);
+    assert.equal(await accessToken(store, "bob", first), "bob" + first);
+    assert.equal(await accessToken(store, "alice", first), "replacement");
     assert.equal((await store.connections("alice")).length, 2);
     await store.delete("alice", first);
-    assert.equal((await store.derivedOAuth("alice", other))?.accessToken, "alice" + other);
+    assert.equal(await accessToken(store, "alice", other), "alice" + other);
   });
 }
 
@@ -96,7 +104,7 @@ test("reconnection survives an in-flight refresh and never blocks the other prov
   const a = createUserModelCredentialStore({ keychain: make() }),
     b = createUserModelCredentialStore({ keychain: make() });
   await a.setOAuth("alice", "anthropic", { accessToken: "old", refreshToken: "old-refresh", expiresAt: 1 });
-  const refresh = a.derivedOAuth("alice", "anthropic");
+  const refresh = a.login("alice", "anthropic");
   await started.promise;
   await b.setOAuth("alice", "openai", { accessToken: "codex", expiresAt: Date.now() + 3600000 });
   const reconnect = b.setOAuth("alice", "anthropic", {
@@ -106,8 +114,8 @@ test("reconnection survives an in-flight refresh and never blocks the other prov
   });
   release.resolve();
   await Promise.all([refresh, reconnect]);
-  assert.equal((await a.derivedOAuth("alice", "anthropic"))?.accessToken, "reconnected");
-  assert.equal((await a.derivedOAuth("alice", "openai"))?.accessToken, "codex");
+  assert.equal(await accessToken(a, "alice", "anthropic"), "reconnected");
+  assert.equal(await accessToken(a, "alice", "openai"), "codex");
 });
 
 test("legacy Codex logins without expiry refresh from their access-token JWT deadline", async () => {
@@ -131,10 +139,10 @@ test("failed Claude refresh is visible as reconnect-required without disabling C
   const store = createUserModelCredentialStore({ keychain: make() });
   await store.setOAuth("alice", "anthropic", { accessToken: "expired", refreshToken: "invalid", expiresAt: 1 });
   await store.setOAuth("alice", "openai", { accessToken: "codex", expiresAt: Date.now() + 3600000 });
-  assert.equal(await store.derivedOAuth("alice", "anthropic"), null);
+  assert.equal(await store.login("alice", "anthropic"), "reconnect");
   assert.deepEqual(await store.connections("alice"), [
     { provider: "anthropic", kind: "oauth", needsReconnect: true },
     { provider: "openai", kind: "oauth" },
   ]);
-  assert.equal((await store.derivedOAuth("alice", "openai"))?.accessToken, "codex");
+  assert.equal(await accessToken(store, "alice", "openai"), "codex");
 });

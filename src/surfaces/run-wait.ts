@@ -1,5 +1,5 @@
 import type { App } from "../api/app-types.ts";
-import { isTerminal, type RunStore, type SessionWatch } from "../runs/run-store.ts";
+import { isTerminal, type Run, type RunStore, type SessionWatch } from "../runs/run-store.ts";
 import type { TurnStream } from "../runs/turn-stream.ts";
 import type { TurnResult } from "../types.ts";
 import { sleep } from "../util/async.ts";
@@ -11,10 +11,11 @@ const RUN_FALLBACK_POLL_MS = 1_000;
 const RUN_STALL_BUDGET_MS = 300_000;
 
 export function createRunWaiter(deps: {
-  runs: Pick<RunStore, "get" | "watchSession"> & Partial<Pick<RunStore, "activeForThread">>;
+  runs: Pick<RunStore, "get" | "watchSession">;
   turnStream: TurnStream;
   getRun: App["getRun"];
   getRunToolItems?: App["getRunToolItems"];
+  runAhead?: (threadRef: string) => Promise<Run | null>;
   shutdown?: () => AbortSignal;
 }) {
   return async function waitRun(runId: string, hooks: RunHooks = {}): Promise<TurnResult | null> {
@@ -87,7 +88,7 @@ export function createRunWaiter(deps: {
         let ahead;
         try {
           run = await deps.runs.get(runId);
-          ahead = run?.status === "pending" ? await deps.runs.activeForThread?.(run.sessionId) : null;
+          ahead = run?.status === "pending" ? await deps.runAhead?.(run.sessionId) : null;
         } catch (err) {
           if (Date.now() - lastProgressAt >= RUN_STALL_BUDGET_MS) throw err;
           swallowAs("run wait: run lookup", undefined)(err);
@@ -109,7 +110,8 @@ export function createRunWaiter(deps: {
           await emitGoal().catch(swallowAs("run wait: goal refresh", undefined));
           const fb = deps.turnStream.firstBlock(runId);
           if (fb?.closed) signalFirstBlock(fb.text);
-          await signalToolCalls().catch(swallowAs("run wait: tool call refresh", undefined));
+          if (run.status === "running")
+            await signalToolCalls().catch(swallowAs("run wait: tool call refresh", undefined));
           const mark = [run, ...(ahead && ahead.id !== run.id ? [ahead] : [])]
             .map((r) => `${r.id}:${r.status}:${r.attempts}:${r.leaseExpiresAt ?? ""}`)
             .join("|");

@@ -1,4 +1,6 @@
-import { SandboxProvisionCleanupError } from "../src/sandbox/sandbox.ts";
+import { SandboxProvisionCleanupError, SandboxRecoveredError } from "../src/sandbox/sandbox.ts";
+import { existsSync, rmSync } from "node:fs";
+import { join } from "node:path";
 import { pollProcess } from "../src/sandbox/process-poll.ts";
 import { test, afterEach, beforeEach } from "node:test";
 import assert from "node:assert/strict";
@@ -56,6 +58,19 @@ test("provision runs commands with env and cwd", async () => {
   assert.equal(r.code, 0);
   assert.match(r.stdout, /workspace/);
   assert.match(r.stdout, /VAR=v1/);
+});
+
+test("a command whose workspace is gone fails as a reset instead of running in the home directory", async () => {
+  const h = await sandbox.provision(scope);
+  rmSync(join(fake.homeDir(scopeName()), "workspace"), { recursive: true });
+  await assert.rejects(sandbox.run(h, "touch ran-anyway"), (e: Error) => {
+    assert.ok(e instanceof SandboxRecoveredError);
+    assert.match(e.message, /workspace is missing.*Nothing from the command ran/);
+    return true;
+  });
+  assert.ok(!existsSync(join(fake.homeDir(scopeName()), "ran-anyway")));
+  const again = await sandbox.provision(scope);
+  assert.match((await sandbox.run(again, "pwd")).stdout.trim(), /\/workspace$/);
 });
 
 test("two cores provisioning the same stopped computer create one sandbox", async () => {
@@ -218,11 +233,14 @@ test("expired pause falls back to a fresh sandbox with home hydrated from the sn
   assert.equal(r.stdout.trim(), "revived");
 });
 
-test("a sandbox that dies mid-turn is revived transparently for the next command", async () => {
+test("a sandbox that dies mid-turn is revived, and the next command reports the reset instead of running outside its workspace", async () => {
   const h = await sandbox.provision(scope);
   fake.pause(h.id);
   fake.expirePaused();
-  const r = await sandbox.run(h, "echo back");
+  await assert.rejects(sandbox.run(h, "echo back"), SandboxRecoveredError);
+  assert.equal(fake.createdCount(scopeName()), 2);
+  const again = await sandbox.provision(scope);
+  const r = await sandbox.run(again, "echo back");
   assert.equal(r.code, 0);
   assert.equal(r.stdout.trim(), "back");
   assert.equal(fake.createdCount(scopeName()), 2);
@@ -291,7 +309,9 @@ test("a scratch sandbox that dies mid-turn is revived as scratch, not as a durab
   const h = await sandbox.provision(scope, { scratch: { key: "job-revive" } });
   fake.pause(h.id);
   fake.expirePaused();
-  const r = await sandbox.run(h, "echo scratch-back");
+  await assert.rejects(sandbox.run(h, "echo scratch-back"), SandboxRecoveredError);
+  const again = await sandbox.provision(scope, { scratch: { key: "job-revive" } });
+  const r = await sandbox.run(again, "echo scratch-back");
   assert.equal(r.stdout.trim(), "scratch-back");
   const cur = fake.current(h.id);
   assert.equal(cur?.metadata.scratch, "true", "revived sandbox must still be tagged scratch");

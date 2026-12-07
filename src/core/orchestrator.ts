@@ -82,8 +82,10 @@ import {
   isPersonAuthored,
   isSessionTurn,
   mayDriveDesktop,
+  firesOnOwnersModel,
   runStarter,
   spokenByPerson,
+  trustedRoomSurface,
 } from "./turn-origin.ts";
 import { resolveTurnFastMode, turnRuntimePurpose } from "./turn-options.ts";
 import { orgId } from "../config.ts";
@@ -555,15 +557,15 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
       const humanTurn = input.origin.kind === "human";
       const sessionTurn = isSessionTurn(input);
       const humanInput = humanTurn && !sessionTurn;
-      const trustedRoom =
-        conversation.kind !== "dm" &&
-        !!conversation.channelRef &&
-        !!input.surface &&
-        !sessionTurn &&
-        spokenByPerson(input.origin) &&
-        (await deps.trustedChatRoom?.(input.surface, conversation.channelRef)) === true;
+      const scopeId = deps.resolution.scopeFor(conversation, actor);
+      const roomSurface = trustedRoomSurface(input, scopeId);
+      const inTrustedRoom =
+        !!roomSurface && (await deps.trustedChatRoom?.(roomSurface, conversation.channelRef!)) === true;
+      const internalPeople = deps.identity.audienceIsAllInternal(conversation.audience);
+      const trustedRoom = inTrustedRoom && spokenByPerson(input.origin);
+      const trustedCronRoom = inTrustedRoom && internalPeople && !trustedRoom;
       const allInternal =
-        deps.identity.audienceIsAllInternal(conversation.audience) &&
+        internalPeople &&
         (conversation.kind === "dm" ||
           trustedRoom ||
           (!!conversation.publishMembers?.length && conversation.publishMembers.every((p) => p.type === "internal")));
@@ -660,7 +662,6 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
       const admissionRefusal = await admitAudienceAndBudget(tenant, deps, conversation, actor, surface, external);
       if (admissionRefusal) return admissionRefusal;
 
-      const scopeId = deps.resolution.scopeFor(conversation, actor);
       const ownScopeBotWork = isOwnScopeBotWork({ actorId: actor.id, scopeId, botActor: input.botActor });
       const resolution = await deps.resolution.resolve(tenant, conversation, actor, external, ownScopeBotWork);
       const automationDestination = input.origin.kind === "automation" ? input.origin.destination : undefined;
@@ -1369,16 +1370,6 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         restoreCommand,
         quarantineReleaseApprovals,
       } = await createApprovalLedger({ approvalGrantsFor, actor, session, resolution });
-      const trustedCronRoom =
-        input.surface === "cron" &&
-        !sessionTurn &&
-        conversation.kind !== "dm" &&
-        !!conversation.channelRef &&
-        input.origin.kind === "automation" &&
-        !!input.origin.destination &&
-        input.origin.destination.audienceScopeId === scopeId &&
-        deps.identity.audienceIsAllInternal(conversation.audience) &&
-        (await deps.trustedChatRoom?.(input.origin.destination.type, conversation.channelRef)) === true;
       const credentialCatalog = await createCredentialCatalog({
         tenant,
         deps,
@@ -1440,7 +1431,11 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         strictReadOnly,
         allInternal,
         automatedTurn,
-        personalModelAuth: speakerTurn || personFireTurn || !!delegated || !!readOnlyDelegation,
+        personalModelAuth:
+          speakerTurn ||
+          (personFireTurn && !sessionTurn && firesOnOwnersModel(input)) ||
+          !!delegated ||
+          !!readOnlyDelegation,
         swarmBinding,
         connectorEnv,
       });
@@ -1543,6 +1538,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         turnDefault,
         workdir,
         provision,
+        wakeComputerEarly,
         provisionScratch,
         provisionJobComputer,
         provisionJobSandbox,
@@ -1565,6 +1561,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         transferId,
         swarmSandboxId: swarmBinding?.sandboxId,
         turnSessionKey,
+        strictReadOnly,
         connectorEnv,
         egressTokenForTurn,
         egressTokenForPolicy,
@@ -1691,20 +1688,6 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         systemPrompt = finished.systemPrompt;
         const { sideDiscussions } = finished;
 
-        const wakeComputerEarly = async (items: Item[]): Promise<void> => {
-          const sessionUsedTools = items.some(
-            (e) => e.kind === "ToolCall" && !(e.tool === "skill" || (e.tool === "skills" && e.body.action === "read")),
-          );
-          if (
-            !strictReadOnly &&
-            !ephemeral &&
-            sessionUsedTools &&
-            !firedByPoll(input) &&
-            (boundSandboxId || (await deps.sandboxResources?.resolve(memoryScopeId)) !== null)
-          ) {
-            void provision(true).catch(swallowAs("orchestrator: eager provision", undefined));
-          }
-        };
         if (
           ambientTurn &&
           !sessionTurn &&
@@ -2425,7 +2408,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         const servesModel = (requested: string, routed: string | undefined, keys: ProviderKeys | undefined) =>
           (keys ? personalModelId(requested, keys) : requested) === routed;
         const requestedModel = input.model ?? purposeDefault?.modelId;
-        let { userProviderKeys, userModelOverride, personalAuth, authLabel } = await initialRuntimeAuth;
+        let { userProviderKeys, providerLogin, userModelOverride, personalAuth, authLabel } = await initialRuntimeAuth;
         if (
           (input.surface === "web" || purposeDefault) &&
           personalAuth &&
@@ -2464,7 +2447,8 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
           if (error) throw new NonRetryableTurnError(error);
           agentSwitch = lifetime;
           switchedRuntime = choice;
-          ({ userProviderKeys, userModelOverride, personalAuth, authLabel } = await loadRuntimeAuth(choice));
+          ({ userProviderKeys, providerLogin, userModelOverride, personalAuth, authLabel } =
+            await loadRuntimeAuth(choice));
           requestedRuntime = userModelOverride ? { ...choice, modelId: userModelOverride } : choice;
         };
         if (restoredRuntime) await adoptRuntime(restoredRuntime.choice, restoredRuntime.lifetime);
@@ -2724,6 +2708,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
               documentInputs,
             }),
             ...(userProviderKeys ? { providerKeys: userProviderKeys } : {}),
+            ...(providerLogin ? { providerLogin } : {}),
             ...(personalAuth && !purposeDefault && !restoredRuntime && runtimeHandoffs === 0
               ? { runtimePinned: true }
               : {}),

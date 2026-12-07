@@ -6,7 +6,7 @@ import { DISCORD_PRINCIPAL_PREFIX as ALIAS_PREFIX, personIds } from "../director
 import type { AuditLog } from "../audit/audit-log.ts";
 import type { PrincipalLinkService } from "./principal-links.ts";
 import type { UserLink } from "./user-store.ts";
-import { isDiscordSnowflake } from "../util/message-tag.ts";
+import { isDiscordSnowflake } from "../discord/snowflake.ts";
 
 const TICKET_TTL_MS = 30 * 60_000;
 

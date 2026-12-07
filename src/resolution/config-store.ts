@@ -49,7 +49,7 @@ export type PersistedSecurityPosture = ScopedRow<"posture", SecurityPosture>;
 export type PersistedSharingPosture = ScopedRow<"posture", SharingPosture>;
 export type PersistedApprovalGrantModes = ScopedRow<"modes", ApprovalGrantModes>;
 export type PersistedEgressPolicy = ScopedRow<"policy", EgressPolicy>;
-export type ModelAccount = "company" | "personal" | "anthropic" | "openai";
+export type ModelAccount = "company" | "personal";
 
 export const INDIVIDUAL_MODEL_AUTH_MODES = ["org-only", "optional", "required"] as const;
 export type IndividualModelAuthMode = (typeof INDIVIDUAL_MODEL_AUTH_MODES)[number];
@@ -57,12 +57,11 @@ export type IndividualModelAuthMode = (typeof INDIVIDUAL_MODEL_AUTH_MODES)[numbe
 interface PersistedModelAccount {
   scopeId: ScopeId;
   on?: boolean;
-  provider?: "anthropic" | "openai";
   mode?: IndividualModelAuthMode;
 }
 
 function individualModelAuthMode(row: PersistedModelAccount): IndividualModelAuthMode {
-  return row.mode ?? (row.on ? "required" : "optional");
+  return row.mode ?? "optional";
 }
 
 export type PersistedScopedFlag = ScopedRow<"on", boolean>;
@@ -183,7 +182,7 @@ export interface ScopedConfigStore {
   setIndividualModelAuthMode(mode: IndividualModelAuthMode): Promise<void>;
   getIndividualModelAuthModeDurable(): Promise<IndividualModelAuthMode>;
   getIndividualModelAuthDurable(principalId: string): Promise<boolean>;
-  setPersonalModelAuth(principalId: string, on: boolean, provider?: "anthropic" | "openai"): Promise<void>;
+  setPersonalModelAuth(principalId: string, on: boolean): Promise<void>;
   getModelAccountDurable(principalId: string, requested?: ModelAccount): Promise<ModelAccount>;
   getBaseModelOwnDurable(id: ScopeId): Promise<string | null>;
   getWebuiModels(id: ScopeId): string[] | null;
@@ -766,12 +765,12 @@ export function createConfigStore(
       if (mode === "org-only") return "company";
       if (requested) return requested;
       const row = await settings.individualModelAuth.store.get(scopeId("personal", principalId));
-      if (row?.on) return row.provider ?? "personal";
+      if (row?.on) return "personal";
       return mode === "required" ? "personal" : "company";
     },
-    async setPersonalModelAuth(principalId, on, provider) {
+    async setPersonalModelAuth(principalId, on) {
       const id = scopeId("personal", principalId);
-      await settings.individualModelAuth.store.put(id, { scopeId: id, on, ...(on && provider ? { provider } : {}) });
+      await settings.individualModelAuth.store.put(id, { scopeId: id, on });
     },
     getBaseModelOwnDurable: async (id) => (await baseModelStore.get(id))?.modelId ?? null,
     getBaseModelDurable: async (id) =>

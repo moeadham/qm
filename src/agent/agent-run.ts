@@ -57,13 +57,7 @@ import {
   type ModelGatewayTransportConfig,
   type ModelRequestPurpose,
 } from "../model/provider-endpoints.ts";
-import {
-  createModelRoutes,
-  routeLabel,
-  servesRefreshableLogin,
-  type ModelRoute,
-  type ModelRoutes,
-} from "../model/model-route.ts";
+import { createModelRoutes, routeLabel, type ModelRoute, type ModelRoutes } from "../model/model-route.ts";
 import {
   type Agent,
   type CompactInput,
@@ -496,7 +490,7 @@ export function createAgent(opts?: AgentOptions): Agent {
   const agent: Agent = {
     async runTurn(dispatched: AgentTurnInput): Promise<AgentTurnResult> {
       const route = await sessionRoute(dispatched);
-      const failureOptions = { refreshableAuth: servesRefreshableLogin(route) };
+      const failureOptions = { refreshableAuth: route.login === "refreshable" };
       const desiredModelId = route.modelId;
       const wantFast = wantsFastMode(dispatched.runtime?.fastMode, desiredModelId);
       const ref = turnToolRef(dispatched);

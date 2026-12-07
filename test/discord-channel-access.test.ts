@@ -57,7 +57,12 @@ test("a channel from a server later removed from the allowed list stops counting
 test("the Slack directory's answer wins over a Discord record, and deactivated people are not members", async () => {
   const channels = { has: async () => true, remember: async () => {} };
   const directoryStore = () => createPostgresDirectoryStore(testDatabaseUrl());
-  const slack = { ...directoryStore(), channelPrivacy: async () => true, channelMember: async () => false };
+  const slack = {
+    ...directoryStore(),
+    channelPrivacy: async () => true,
+    channelMemberships: async (ids: readonly string[]) =>
+      new Map(ids.map((id) => [id, { member: false, membership: false, isPrivate: true }])),
+  };
   const directory = withDiscordChannels(slack, channels, (id) => id === "alice@default-org");
   assert.equal(await directory.channelPrivacy("C0PRIVATE"), true);
   assert.equal(await directory.channelMember("C0PRIVATE", "alice@default-org"), false);
@@ -193,4 +198,13 @@ test("with DISCORD_TRUST_SERVER_MEMBERS, an allowed Discord room admits live and
       await built.runtime.stop();
     }
   }
+});
+
+test("only an instance configured for Discord offers it as a chat surface", () => {
+  const kinds = (config: Parameters<typeof testConfig>[0]) =>
+    buildApp(testConfig({ seedSkills: false, ...config }))
+      .app.chatSurfaces()
+      .map((surface) => surface.kind);
+  assert.deepEqual(kinds({}), ["slack"]);
+  assert.deepEqual(kinds({ discordGuildIds: ["700000000000000001"] }), ["slack", "discord"]);
 });

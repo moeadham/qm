@@ -4,7 +4,6 @@ import { parseSlackThreadRef, slackThreadRefCandidates } from "./message-gating.
 import type { IngestEvent, SurfaceCache } from "../surface-cache/types.ts";
 import { messageRevision, type MessageRevisionPayload } from "../sessions/message-revisions.ts";
 import { sleep } from "../util/async.ts";
-import { messageTimeMs } from "../util/message-tag.ts";
 import { isAgentReply, isHidden, isUserItem, type Item, messageTs } from "../sessions/items.ts";
 
 interface MessageRevisionSource {
@@ -137,6 +136,11 @@ export async function revisionAnchorAt(
   return undefined;
 }
 
+export function slackTsToMs(ts: string | undefined): number | undefined {
+  const seconds = Number(ts);
+  return Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds * 1000) : undefined;
+}
+
 export async function reconcileMessageRevisions(opts: {
   sessions: Pick<SessionStore, "append" | "getItems">;
   surfaceCache: Pick<SurfaceCache, "revisedSince">;
@@ -148,7 +152,7 @@ export async function reconcileMessageRevisions(opts: {
 }): Promise<number> {
   const ref = parseSlackThreadRef(opts.session.threadRef);
   if (!ref) return 0;
-  const since = Math.max(1, Math.min(opts.anchorAt ?? opts.fallbackSince, messageTimeMs(opts.triggerTs) ?? Infinity));
+  const since = Math.max(1, Math.min(opts.anchorAt ?? opts.fallbackSince, slackTsToMs(opts.triggerTs) ?? Infinity));
   const revised = await opts.surfaceCache.revisedSince(ref.container, since, ref.root ? { thread: ref.root } : {});
   if (!revised.length) return 0;
   const items = await opts.sessions.getItems(opts.session.id);

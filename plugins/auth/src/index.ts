@@ -7,7 +7,7 @@ import { bootProblems, readConfig } from "./config.ts";
 import { coreClaimStore } from "../../chassis/src/claims.ts";
 import { signedHeaders, withSourceAuthNonce } from "../../chassis/src/core-client.ts";
 import { createBrandingCache } from "../../chassis/src/branding.ts";
-import { mailerFor } from "./email.ts";
+import { mailerFor } from "../../chassis/src/email-config.ts";
 import { loadSigningKey } from "./keys.ts";
 import { TokenSigner } from "./tokens.ts";
 import { createAuthHandler } from "./server.ts";

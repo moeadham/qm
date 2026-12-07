@@ -96,7 +96,7 @@ export function createMessagingMethods(
   | "enqueueDeliveries"
   | "ingestSurfaceEvents"
   | "holdSurfaceRoom"
-  | "surfaceMirrored"
+  | "surfaceServesContext"
   | "chatSurfaces"
   | "searchSurface"
   | "readSurfaceMessages"
@@ -345,8 +345,8 @@ export function createMessagingMethods(
     async enqueueDeliveries(inputs) {
       await deps.deliveries.enqueueMany(inputs);
     },
-    surfaceMirrored(kind) {
-      return deps.surfaces.get(kind)?.capabilities.mirrored === true;
+    surfaceServesContext(kind) {
+      return deps.surfaces.get(kind)?.capabilities.servesContext === true;
     },
     chatSurfaces() {
       return deps.surfaces.list().map(({ kind, label, mark }) => ({ kind, label, ...(mark ? { mark } : {}) }));

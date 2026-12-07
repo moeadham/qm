@@ -544,9 +544,16 @@ test("fireAskResolution: a turn that fires but doesn't land falls back to a plai
     assert.ok(!prompt.includes(ask.purpose) && !prompt.includes("payments work"), "no purpose text");
   }
 
-  const ok = mkDeps(async () => ({ status: "ok", reply: "done" }) as TurnResult);
+  const resumed: TurnRequest[] = [];
+  const ok = mkDeps(async (req) => (resumed.push(req), { status: "ok", reply: "done" }) as TurnResult);
   await fireAskResolution(ok, ask);
   assert.deepEqual(await texts(ok), ["done"], "just the turn's reply, no fallback");
+  assert.deepEqual(resumed[0]!.origin, {
+    kind: "automation",
+    fire: true,
+    resumesOwnersTask: true,
+    destination: ask.requesterDestination,
+  });
 });
 
 test("an ask's resolution is one event line, shown only to the first turn after it resolved", async () => {

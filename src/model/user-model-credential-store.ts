@@ -28,10 +28,9 @@ interface UserCredentialConnection {
 export interface UserModelCredentialStore {
   get(userId: string, provider: ModelProvider): Promise<UserModelCredential | null>;
   connections(userId: string): Promise<UserCredentialConnection[]>;
-  subscription(userId: string, provider: ModelProvider): Promise<"active" | "reconnect" | undefined>;
   setApiKey(userId: string, provider: ModelProvider, apiKey: string): Promise<void>;
   setOAuth(userId: string, provider: ModelProvider, tokens: UserOAuthTokens): Promise<void>;
-  derivedOAuth(userId: string, provider: ModelProvider): Promise<DerivedOAuthAuth | null>;
+  login(userId: string, provider: ModelProvider): Promise<DerivedOAuthAuth | "reconnect" | undefined>;
   delete(userId: string, provider: ModelProvider): Promise<void>;
 }
 
@@ -97,12 +96,6 @@ export function createUserModelCredentialStore(input: { keychain: Keychain }): U
       return found;
     },
 
-    async subscription(userId, provider) {
-      const cred = await oauthCredential(userId, provider);
-      if (!cred) return undefined;
-      return cred.oauth?.needsReconnect ? "reconnect" : "active";
-    },
-
     async setApiKey(userId, provider, apiKey) {
       const secret = apiKey.trim();
       if (!secret) throw new Error("API key is required");
@@ -131,10 +124,9 @@ export function createUserModelCredentialStore(input: { keychain: Keychain }): U
       if (apiKeyMeta) await keychain.remove(userId, apiKeyMeta.id);
     },
 
-    async derivedOAuth(userId, provider) {
+    async login(userId, provider) {
       const host = oauthHostFor(provider);
-      if (!host) return null;
-      return keychain.connectorDerivedAuth(host, userId, AI_ACCOUNT_TYPE);
+      return (host && (await keychain.connectorLogin(host, userId, AI_ACCOUNT_TYPE))) || undefined;
     },
 
     async delete(userId, provider) {

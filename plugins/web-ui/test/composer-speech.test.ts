@@ -48,7 +48,7 @@ test("dictation locks typing and distinguishes partial words until finalization"
     const { createComposerSurface } = await vite.ssrLoadModule("/src/composer.ts");
     const { seedRuntimeConfig } = await vite.ssrLoadModule("/src/runtime-config-store.ts");
     const { render } = await vite.ssrLoadModule("lit");
-    appState.me = { user: "tester", personalScope: "personal:tester", org: "test", speechEnabled: true };
+    appState.me = { user: "tester", personalScope: "personal:tester", org: "test", speechEnabled: false };
     const { SpeechInput } = await vite.ssrLoadModule("/src/speech.ts");
     let active!: {
       state: () => string;
@@ -149,6 +149,10 @@ test("dictation locks typing and distinguishes partial words until finalization"
       input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
     };
     composer!.state.draft = "Keep";
+    draw();
+    assert.equal(host.querySelector(".composer-mic"), null);
+    assert.ok(host.querySelector(".send-btn"));
+    appState.me.speechEnabled = true;
     draw();
     assert.equal(host.querySelector("select[aria-label=Microphone]"), null);
     button(".composer-mic").click();

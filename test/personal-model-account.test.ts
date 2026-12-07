@@ -13,6 +13,9 @@ import { stopAtEnd, testCore } from "./support/build-app.ts";
 import { testConfig } from "./support/test-config.ts";
 import { testConfigStore, testMap, testDatabaseUrl } from "./support/test-database.ts";
 import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { createPgPool, migrateDatabase } from "../src/persistence/pg-pool.ts";
+import { createPostgresMapFactory } from "../src/persistence/durable-map.ts";
+import { scopeId } from "../src/types.ts";
 
 const buildApp = (...args: Parameters<typeof buildProductionApp>) => stopAtEnd(buildProductionApp(...args));
 
@@ -35,12 +38,48 @@ test("personal account choice persists across instances without changing anyone 
   assert.equal(await second.getIndividualModelAuthDurable("alice"), true);
 });
 
-test("an org saved with the old on/off switch reads as the matching mode", async () => {
-  const rows: ModelAccountRows = testMap();
-  const config = testConfigStore("default-org", { individualModelAuth: rows });
-  await rows.put("org:default-org", { scopeId: "org:default-org", on: true });
-  assert.equal(await config.getIndividualModelAuthModeDurable(), "required");
-  assert.equal(await config.getModelAccountDurable("bob"), "personal");
+test("0028 turns provider accounts into personal and an org's on/off switch into its mode", async () => {
+  const url = testDatabaseUrl();
+  await migrateDatabase(url);
+  const pg = createPgPool(url);
+  const alice = scopeId("personal", "alice@migrated.test");
+  const bob = scopeId("personal", "bob@migrated.test");
+  const saved: Record<string, object> = {
+    "org:migrated-required": { scopeId: "org:migrated-required", on: true },
+    "org:migrated-optional": { scopeId: "org:migrated-optional", on: false },
+    [alice]: { scopeId: alice, on: true, provider: "openai" },
+    [bob]: { scopeId: bob, on: false, provider: "anthropic" },
+  };
+  for (const [id, json] of Object.entries(saved))
+    await pg.q(
+      "INSERT INTO individual_model_auth_flag(id, json) VALUES ($1, $2::jsonb) ON CONFLICT (tenant_id, id) DO UPDATE SET json = EXCLUDED.json",
+      [id, JSON.stringify(json)],
+    );
+  await pg.q("DELETE FROM qm_schema_migrations WHERE id = 'migrations/0028-model-account-company-or-personal'");
+  await migrateDatabase(url);
+  const rows = Object.fromEntries(
+    (await pg.q("SELECT id, json FROM individual_model_auth_flag WHERE id = ANY($1)", [Object.keys(saved)])).map(
+      (row) => [row.id, row.json],
+    ),
+  );
+  await pg.close();
+  assert.deepEqual(rows, {
+    "org:migrated-required": { scopeId: "org:migrated-required", mode: "required" },
+    "org:migrated-optional": { scopeId: "org:migrated-optional", mode: "optional" },
+    [alice]: { scopeId: alice, on: true },
+    [bob]: { scopeId: bob, on: false },
+  });
+  const maps = createPostgresMapFactory(url);
+  const optional = testConfigStore("migrated-optional", {
+    individualModelAuth: maps.map("individual_model_auth_flag"),
+  });
+  const required = testConfigStore("migrated-required", {
+    individualModelAuth: maps.map("individual_model_auth_flag"),
+  });
+  assert.equal(await optional.getModelAccountDurable("alice@migrated.test"), "personal");
+  assert.equal(await optional.getModelAccountDurable("bob@migrated.test"), "company");
+  assert.equal(await required.getModelAccountDurable("bob@migrated.test"), "personal");
+  await maps.pool.close();
 });
 
 test("account API binds choice to the signed-in person, preserves connections, fails closed after disconnect, and keeps every remaining account in use", async () => {
@@ -116,7 +155,7 @@ test("account API binds choice to the signed-in person, preserves connections, f
     assert.equal((await disconnect("anthropic")).account, "company");
     await built.userModelCredentials.setApiKey(alice, "anthropic", "test-anthropic-key");
     await built.userModelCredentials.setApiKey(alice, "openai", "test-openai-key");
-    await built.config.setPersonalModelAuth(alice, true, "anthropic");
+    await built.config.setPersonalModelAuth(alice, true);
     assert.equal((await disconnect("anthropic")).account, "personal");
     await built.userModelCredentials.setApiKey(alice, "anthropic", "test-anthropic-key");
     await built.config.setIndividualModelAuthMode("required");
@@ -135,11 +174,11 @@ test("account API binds choice to the signed-in person, preserves connections, f
   }
 });
 
-test("personal provider choice is durable and controls the submitted run independently of the company model", async () => {
+test("the personal account choice is durable and controls the submitted run independently of the company model", async () => {
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "personal-routing-")) }));
   await built.userModelCredentials.setApiKey("U1", "anthropic", "test-anthropic-key");
   await built.userModelCredentials.setApiKey("U1", "openai", "test-openai-key");
-  await built.config.setPersonalModelAuth("U1", true, "openai");
+  await built.config.setPersonalModelAuth("U1", true);
   const submitted = await built.app.turn({
     surface: "slack",
     actor: { externalId: "U1" },
@@ -150,10 +189,10 @@ test("personal provider choice is durable and controls the submitted run indepen
     model: "company-only-custom-model",
   });
   const run = await built.runs.get(submitted.runId!);
-  assert.equal(run?.request.modelAccount, "openai");
+  assert.equal(run?.request.modelAccount, "personal");
   assert.equal(run?.request.model, undefined);
   await built.config.setPersonalModelAuth("U1", false);
-  assert.equal((await built.runs.get(submitted.runId!))?.request.modelAccount, "openai");
+  assert.equal((await built.runs.get(submitted.runId!))?.request.modelAccount, "personal");
   const steered = await built.app.signalRun(submitted.runId!, { kind: "steer", text: "more work" }, "U1");
   assert.equal(steered.accepted, true, "a steer on a different account runs as its own turn on that account");
   assert.equal((await built.runs.get(steered.queuedRunId!))?.request.modelAccount, "company");
@@ -170,7 +209,7 @@ test("shared chat messages queue instead of borrowing another person's account",
     origin: { kind: "human" as const },
     async: true,
   });
-  await built.config.setPersonalModelAuth("U1", true, "anthropic");
+  await built.config.setPersonalModelAuth("U1", true);
   const first = await built.app.turn(message("U1"));
   const other = await built.app.turn(message("U2"));
   assert.notEqual(first.runId, other.runId);
@@ -181,8 +220,8 @@ test("shared chat messages queue instead of borrowing another person's account",
 
 test("org-only ignores every saved personal account choice, and switching back restores them", async () => {
   const config = testConfigStore("default-org");
-  await config.setPersonalModelAuth("alice", true, "openai");
-  assert.equal(await config.getModelAccountDurable("alice"), "openai");
+  await config.setPersonalModelAuth("alice", true);
+  assert.equal(await config.getModelAccountDurable("alice"), "personal");
 
   await config.setIndividualModelAuthMode("org-only");
   assert.equal(await config.getIndividualModelAuthModeDurable(), "org-only");
@@ -195,5 +234,5 @@ test("org-only ignores every saved personal account choice, and switching back r
   assert.equal(await config.getIndividualModelAuthDurable("alice"), false);
 
   await config.setIndividualModelAuthMode("optional");
-  assert.equal(await config.getModelAccountDurable("alice"), "openai");
+  assert.equal(await config.getModelAccountDurable("alice"), "personal");
 });

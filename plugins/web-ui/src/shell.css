@@ -895,11 +895,14 @@ a.navrow {
 .settings-row:last-child {
   border-bottom: 0;
 }
-.settings-slack-account qm-slack-account {
+.settings-slack-account qm-slack-account,
+.settings-discord-account qm-discord-account {
   width: 100%;
 }
 .settings-slack-account .slack-connected,
-.settings-slack-account .welcome-slack {
+.settings-slack-account .welcome-slack,
+.settings-discord-account .slack-connected,
+.settings-discord-account .welcome-slack {
   margin-bottom: 0;
 }
 .settings-row-copy {
@@ -11873,8 +11876,8 @@ body.app-edit-embed .main {
 }
 
 .composer-mic.recording {
-  color: var(--danger, #dc2626);
-  background: rgba(220, 38, 38, 0.1);
+  color: var(--destructive);
+  background: color-mix(in srgb, var(--destructive) 10%, transparent);
 }
 
 .speech-devices {
@@ -12692,7 +12695,8 @@ button:disabled .qm-switch {
     border-bottom: 0;
   }
   .settings-general .settings-section:not(:last-child) .settings-row:last-child,
-  .settings-connections > .settings-slack-account {
+  .settings-connections > .settings-slack-account,
+  .settings-connections > .settings-discord-account {
     border-bottom: 1px solid var(--border);
   }
   .settings-connections > * {

@@ -671,8 +671,12 @@ class ModelConnect extends LitElement {
     </div>`;
   }
 
+  protected willUpdate(): void {
+    this.hidden = !this.gate && this.status?.mode === "org-only";
+  }
+
   protected render(): TemplateResult | typeof nothing {
-    if (!this.gate && this.status?.mode === "org-only") return nothing;
+    if (this.hidden) return nothing;
     return html`<section
       class="mc ${this.gate ? "mc-gate" : ""}"
       aria-labelledby="mc-title"

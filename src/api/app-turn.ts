@@ -38,6 +38,7 @@ import { replayableRequest } from "../core/orchestrator/turn-helpers.ts";
 import { rosterChanged } from "../core/orchestrator/admit.ts";
 import {
   desktopClientForTurn,
+  firesOnOwnersModel,
   isPersonAuthored,
   isSessionTurn,
   spokenByPerson,
@@ -389,11 +390,14 @@ export function createTurnMethods(
         Boolean(sessionTurn),
       );
 
-      const personFire = isPersonFire({ origin, botActor: req.botActor, actor });
+      const ownersModelFire =
+        !sessionTurn &&
+        firesOnOwnersModel({ origin, surface: req.surface }) &&
+        isPersonFire({ origin, botActor: req.botActor, actor });
       const modelAccount =
         req.surfaceOrigin?.audience !== "external" &&
         deps.userModelCredentials &&
-        ((spokenByPerson(origin) && !sessionTurn) || personFire)
+        ((spokenByPerson(origin) && !sessionTurn) || ownersModelFire)
           ? await deps.config.getModelAccountDurable(actor.id)
           : "company";
       const individualAuth = modelAccount !== "company";
@@ -404,7 +408,7 @@ export function createTurnMethods(
       );
       const modelRefusal = await turnModelRefusal(deps, req, actor.id, individualAuth, runtimePurpose);
       if (modelRefusal) return { status: "refused", reason: modelRefusal };
-      const preserveRuntime = !individualAuth || req.surface === "web" || personFire;
+      const preserveRuntime = !individualAuth || req.surface === "web" || ownersModelFire;
 
       const rawAudience = req.conversation.audience ?? [req.actor];
       const audience: Principal[] =

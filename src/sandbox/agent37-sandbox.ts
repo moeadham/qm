@@ -4,7 +4,7 @@ import { createKeyedQueue, fetchWithRetry, sleep } from "../util/async.ts";
 import { withRequestId, swallowAs, errMessage } from "../util/errors.ts";
 import { NonRetryableTurnError } from "../core/turn-error.ts";
 import { shq } from "../util/shell.ts";
-import { commandScript } from "./sandbox-env.ts";
+import { commandScript, DROPPED_PROXY_ENV, forceThroughProxyEnv, workspacePresent } from "./sandbox-env.ts";
 import { createExecProcessSessions, type ExecProcessIo } from "./exec-process-session.ts";
 import {
   createExecExport,
@@ -18,7 +18,6 @@ import {
   ephemeralCredLinkPaths,
   type CredentialPathSpec,
 } from "../credentials/resident-paths.ts";
-import { DROPPED_PROXY_ENV, forceThroughProxyEnv } from "./sandbox-env.ts";
 import type { BlobTransferStore } from "../persistence/blob-transfer.ts";
 import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
 import { runAbortable } from "./exec-kill.ts";
@@ -553,12 +552,14 @@ export function createAgent37Sandbox(opts: Agent37SandboxOptions): Sandbox {
     async run(handle, command, execOpts?: ExecOptions): Promise<ExecResult> {
       const timeoutSec = execOpts?.timeoutMs ? Math.ceil(execOpts.timeoutMs / 1000) : defaultTimeoutSec;
       const script = commandScript(handle, command);
-      return runAbortable(
-        execOpts?.signal,
-        script,
-        (s) => execRaw(handle.id, s, timeoutSec),
-        (s) => execRaw(handle.id, s, 15),
-        "agent37-sandbox",
+      return workspacePresent(
+        await runAbortable(
+          execOpts?.signal,
+          script,
+          (s) => execRaw(handle.id, s, timeoutSec),
+          (s) => execRaw(handle.id, s, 15),
+          "agent37-sandbox",
+        ),
       );
     },
 

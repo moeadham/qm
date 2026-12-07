@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { fakeSmtp } from "../../chassis/test/smtp-fixture.ts";
 import { readConfig } from "../src/config.ts";
-import { mailerFor, renderSignInEmail } from "../src/email.ts";
+import { renderSignInEmail } from "../src/email.ts";
+import { mailerFor } from "../../chassis/src/email-config.ts";
 import { testEnv } from "./helpers.ts";
 
 function smtpMailer(port: number, overrides: Record<string, string> = {}) {

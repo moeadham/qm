@@ -1388,7 +1388,7 @@ async function getSurfaceConfig(ctx: ApiCtx): Promise<void> {
         providerStatus.openai ||
         providerStatus.openrouter ||
         providerStatus.modelIds?.size ||
-        deps.companySubscriptionAuth,
+        providerStatus.codexOAuth,
       ),
     }),
     externalSlackParticipants,

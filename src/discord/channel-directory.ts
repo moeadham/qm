@@ -18,6 +18,7 @@ export function createDiscordChannels(
   const known = new Set<string>();
   return {
     async has(channelId) {
+      if (!allowedGuilds.size) return false;
       if (known.has(channelId)) return true;
       const record = await store.get(channelId);
       if (!record || !allowedGuilds.has(record.guildId)) return false;
@@ -45,8 +46,9 @@ export function withDiscordChannels(
       return (await channels.has(channelId)) ? false : undefined;
     },
     async channelMember(channelId, principalId) {
-      if (await directory.channelMember(channelId, principalId)) return true;
-      if ((await directory.channelPrivacy(channelId)) !== undefined) return false;
+      const facts = (await directory.channelMemberships([channelId], principalId)).get(channelId);
+      if (facts?.member) return true;
+      if (facts?.isPrivate !== undefined) return false;
       return isInternal(principalId) && (await channels.has(channelId));
     },
   };

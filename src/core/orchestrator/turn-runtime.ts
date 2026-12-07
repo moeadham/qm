@@ -47,6 +47,7 @@ export async function resolveTurnRuntimeAuth(turn: TurnRuntimeAuthTurn) {
     if (!userCredStore || !personalModelAuth || account === "company")
       return {
         userProviderKeys: undefined,
+        providerLogin: undefined,
         userModelOverride: undefined,
         personalAuth: false,
         authLabel: "api-key",
@@ -55,10 +56,7 @@ export async function resolveTurnRuntimeAuth(turn: TurnRuntimeAuthTurn) {
     const personal = await loadPersonalModelAuth(
       userCredStore,
       actor.id,
-      account,
-      account === "personal" || input.surface === "web"
-        ? (runtime.modelId ?? input.model ?? purposeDefault?.modelId)
-        : (runtime.modelId ?? purposeDefault?.modelId),
+      runtime.modelId ?? input.model ?? purposeDefault?.modelId,
     );
     if (!personal)
       throw new NonRetryableTurnError(
@@ -68,6 +66,7 @@ export async function resolveTurnRuntimeAuth(turn: TurnRuntimeAuthTurn) {
       );
     return {
       userProviderKeys: personal.keys,
+      providerLogin: personal.login,
       userModelOverride: personal.modelId,
       personalAuth: true,
       authLabel: personal.subscription ? `${personal.subscription}-subscription` : "api-key",
@@ -80,6 +79,7 @@ export async function resolveTurnRuntimeAuth(turn: TurnRuntimeAuthTurn) {
   const sessionRoute: SessionRoute | undefined = sessionAuth && {
     ...(sessionModel ? { runtime: { modelId: sessionModel } } : {}),
     ...(sessionAuth.userProviderKeys ? { providerKeys: sessionAuth.userProviderKeys, runtimePinned: true } : {}),
+    ...(sessionAuth.providerLogin ? { providerLogin: sessionAuth.providerLogin } : {}),
     ...(runtimePurpose ? { runtimePurpose } : {}),
   };
   const browserModel =

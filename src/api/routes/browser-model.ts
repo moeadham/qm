@@ -44,7 +44,7 @@ async function browserModel(ctx: ApiCtx): Promise<void> {
   const personal =
     account === "company"
       ? undefined
-      : await loadPersonalModelAuth(deps.userModelCredentials, capability.actorId, account, capability.browserModel);
+      : await loadPersonalModelAuth(deps.userModelCredentials, capability.actorId, capability.browserModel);
   if (account !== "company" && personal?.modelId !== capability.browserModel)
     return sendJson(res, 409, { error: "Reconnect your selected AI account in Settings, then start a new turn" });
   const route = await deps.modelRoutes.session({

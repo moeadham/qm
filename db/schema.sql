@@ -5622,3 +5622,4 @@ INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0024-v
 INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0025-items-target-seq-index', 'ac464d7027d2f9475f5bb6972c9032559a51164e2e7be5a3872822f1846a4d14');
 INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0026-todo-profiles', '445d938fca30f0354267978ccc55783db17ed600adc9f222175546b11dcee5f6');
 INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0027-discord-channels', 'dee9eca42402eccb50985af1e1fba49b860cc900349c37f4b2286bea30fd7a9d');
+INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0028-model-account-company-or-personal', 'a6e6c5ca8f69679c8e771fe071405965648bcd9768be5188d9304eed13c33612');

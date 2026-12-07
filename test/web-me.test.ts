@@ -198,8 +198,13 @@ test("/api/speech hands signed-in people the realtime speech settings uncached, 
   const speaking = await serve({
     web: {
       events: {} as never,
-      me: webMeConfig({ ALLMODELS_API_KEY: " browser-test-key ", ALLMODELS_STT_LANGUAGE: "en" }),
+      me: webMeConfig({ ALLMODELS_API_KEY: " browser-test-key " }),
       shell: { release: async () => undefined } as never,
+    },
+    identity: {
+      ...built.identity,
+      classify: (id: string) =>
+        id.startsWith("guest@") ? { id, type: "guest" as const } : built.identity.classify(id),
     },
   });
   const settings = await fetch(`${speaking}/api/speech`, { headers: { cookie } });
@@ -208,9 +213,18 @@ test("/api/speech hands signed-in people the realtime speech settings uncached, 
   assert.deepEqual(await settings.json(), {
     apiKey: "browser-test-key",
     model: "assemblyai/universal-3-5-pro-realtime",
-    language: "en",
+    url: "wss://api.allmodels.io/oai/realtime",
   });
   assert.equal((await me(cookie, speaking)).speechEnabled, true);
+  const impersonating = `${browserSessionCookie("admin-alice")}; ${browserImpersonationCookie("admin-alice", "erin@example.com")}`;
+  const impersonated = await fetch(`${speaking}/api/speech`, { headers: { cookie: impersonating } });
+  assert.equal(impersonated.status, 404);
+  assert.ok(!(await impersonated.text()).includes("browser-test-key"));
+  assert.equal((await me(impersonating, speaking)).speechEnabled, false);
+  const outsider = browserSessionCookie("guest@outside.test");
+  const external = await fetch(`${speaking}/api/speech`, { headers: { cookie: outsider } });
+  assert.equal(external.status, 401);
+  assert.ok(!(await external.text()).includes("browser-test-key"));
   const anonymous = await fetch(`${speaking}/api/speech`);
   assert.equal(anonymous.status, 401);
   assert.ok(!(await anonymous.text()).includes("browser-test-key"));

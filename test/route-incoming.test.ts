@@ -27,10 +27,12 @@ test("a message already routed once, or from automation or a direct caller, is a
 });
 
 test("a different model account queues; a personal account steers only its owner's turn", () => {
-  const personal = { ...live, modelAccount: "openai" };
-  assert.equal(routeIncoming({ ...person, modelAccount: "openai" }, live, steer).kind, "turn");
-  assert.equal(routeIncoming({ ...person, modelAccount: "openai" }, personal, steer).kind, "steer");
-  assert.deepEqual(routeIncoming({ ...person, actorId: "U2", modelAccount: "openai" }, personal, steer), {
+  const personal = { ...live, actorId: "alice@example.com", modelAccount: "personal" };
+  const alice = { ...person, actorId: "alice@example.com", modelAccount: "personal" };
+  assert.equal(routeIncoming(alice, live, steer).kind, "turn");
+  assert.equal(routeIncoming(alice, personal, steer).kind, "steer");
+  assert.equal(routeIncoming({ ...alice, actorId: "Alice@Example.com" }, personal, steer).kind, "steer");
+  assert.deepEqual(routeIncoming({ ...alice, actorId: "U2" }, personal, steer), {
     kind: "turn",
     reason: "account",
   });
@@ -85,7 +87,7 @@ test("an un-mentioned bare stop stops a run or its subagents only when their sta
 });
 
 test("an empty message is dropped before any reason to run it as its own turn", () => {
-  assert.deepEqual(routeIncoming({ ...person, text: " ", modelAccount: "openai" }, live, steer), {
+  assert.deepEqual(routeIncoming({ ...person, text: " ", modelAccount: "personal" }, live, steer), {
     kind: "drop",
     reason: "empty",
   });

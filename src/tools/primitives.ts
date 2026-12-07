@@ -918,17 +918,21 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
         const resources = deps.sandboxResources;
         if (!resources) throw new Error("sandbox inventory unavailable");
         const { resource } = await accessSandbox(sandboxId);
-        const note = await resources.restart(deps.createdBy, sandboxId, memoryGb);
-        deps.invalidateProvision?.({ resourceId: resource.id });
-        return note;
+        try {
+          return await resources.restart(deps.createdBy, sandboxId, memoryGb);
+        } finally {
+          deps.invalidateProvision?.({ resourceId: resource.id });
+        }
       }
       if (memoryGb !== undefined) throw new Error("a memory size needs a computer from sandbox list");
       if (!deps.sandbox.restartComputer) {
         throw new CapabilityUnsupportedError(deps.sandbox.profile.backend, "restarting the computer");
       }
-      const note = await deps.sandbox.restartComputer(writableScopeId, undefined, fallback);
-      deps.invalidateProvision?.();
-      return note;
+      try {
+        return await deps.sandbox.restartComputer(writableScopeId, undefined, fallback);
+      } finally {
+        deps.invalidateProvision?.();
+      }
     },
     async execute(
       command: string,

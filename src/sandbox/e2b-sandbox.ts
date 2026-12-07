@@ -4,7 +4,7 @@ import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
 import { createKeyedQueue } from "../util/async.ts";
 import { swallowAs, errMessage } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
-import { commandScript, DROPPED_PROXY_ENV, forceThroughProxyEnv } from "./sandbox-env.ts";
+import { commandScript, DROPPED_PROXY_ENV, forceThroughProxyEnv, workspacePresent } from "./sandbox-env.ts";
 import { createExecProcessSessions, type ExecProcessIo } from "./exec-process-session.ts";
 import { createLayerToolInstaller } from "./layer-tool-install.ts";
 import type { LayerInstallFile } from "../deployment/load-layer.ts";
@@ -441,12 +441,14 @@ export function createE2bSandbox(opts: E2bSandboxOptions): Sandbox {
     async run(handle, command, execOpts?: ExecOptions): Promise<ExecResult> {
       const timeoutSec = execOpts?.timeoutMs ? Math.ceil(execOpts.timeoutMs / 1000) : defaultTimeoutSec;
       const script = commandScript(handle, command);
-      return runAbortable(
-        execOpts?.signal,
-        script,
-        (s) => execRaw(handle.id, s, timeoutSec),
-        (s) => execRaw(handle.id, s, 15),
-        "e2b-sandbox",
+      return workspacePresent(
+        await runAbortable(
+          execOpts?.signal,
+          script,
+          (s) => execRaw(handle.id, s, timeoutSec),
+          (s) => execRaw(handle.id, s, 15),
+          "e2b-sandbox",
+        ),
       );
     },
 

@@ -2,7 +2,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readConfig } from "../src/config.ts";
 import { resendMailer } from "../../chassis/src/resend.ts";
-import { mailerFor, renderSignInEmail } from "../src/email.ts";
+import { renderSignInEmail } from "../src/email.ts";
+import { mailerFor } from "../../chassis/src/email-config.ts";
 import { testEnv } from "./helpers.ts";
 
 const cfg = readConfig(testEnv());

@@ -442,16 +442,14 @@ test("deployment control credentials are conditional and cannot be delivered to 
   );
 });
 
-test("AllModels speech credentials are optional and delivered only to web-ui", () => {
-  const config = makeConfig({ services: ["core", "web-ui", "portal", "admin"] });
-  const key = secretByName(config, "ALLMODELS_API_KEY");
-  assert.equal(key.required, false);
-  assert.deepEqual(key.services, ["web-ui"]);
-  assert.deepEqual([...secretDestinations(key).keys()], ["web-ui"]);
-  assert.deepEqual(runtimeSecretNames("web-ui", key), ["ALLMODELS_API_KEY"]);
-  assert.match(renderEnvExample(config), /^# ALLMODELS_API_KEY=\s{2}# optional$/m);
-  assert.equal(
-    computedSecrets(makeConfig()).some((secret) => secret.name === "ALLMODELS_API_KEY"),
-    false,
-  );
+test("AllModels speech and Discord credentials are optional core secrets", () => {
+  const config = makeConfig({ services: ["core", "auth"] });
+  for (const name of ["ALLMODELS_API_KEY", "DISCORD_BOT_TOKEN", "DISCORD_CLIENT_SECRET"]) {
+    const key = secretByName(config, name);
+    assert.equal(key.required, false, name);
+    assert.deepEqual(key.services, ["core"], name);
+    assert.deepEqual([...secretDestinations(key).keys()], ["core"], name);
+    assert.deepEqual(runtimeSecretNames("core", key), [name]);
+    assert.match(renderEnvExample(config), new RegExp(`^# ${name}=\\s{2}# optional$`, "m"));
+  }
 });

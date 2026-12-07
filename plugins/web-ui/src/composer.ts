@@ -2,8 +2,7 @@ import { sideChatExcerpt } from "./side-chat-excerpt";
 import { emojiCompletion } from "./emoji-completion";
 import { composerInput, imeComposing, modKey, onModifierHeld, resizeComposerInput } from "./composer-input";
 import { slackComposerForm, type SlackSkin } from "./composer-slack";
-import { SpeechInput, type SpeechConnection } from "./speech";
-import { SpeechWaveform } from "./speech-waveform";
+import { createComposerSpeech } from "./composer-speech";
 import { reportHandledError } from "./browser-errors.ts";
 import { appEditSlug } from "../../chassis/src/app-edit";
 import { runtimeConfigKey, loadRuntimeConfig, saveRuntimeConfig, subscribeRuntimeConfig } from "./runtime-config-store";
@@ -12,9 +11,8 @@ import type { Agent, AgentMessage } from "@earendil-works/pi-agent-core";
 import { createFileDragState } from "./file-drag";
 import type { Attachment } from "@earendil-works/pi-web-ui";
 import { carriesFiles, dropContents, folderDropMessage, folderToZipFile, type DropEntryLike } from "./folder-drop";
-import { html, nothing, render, type TemplateResult } from "lit";
+import { html, nothing, type TemplateResult } from "lit";
 import { live } from "lit/directives/live.js";
-import { ref } from "lit/directives/ref.js";
 import { repeat } from "lit/directives/repeat.js";
 import {
   ArrowUp,
@@ -24,7 +22,6 @@ import {
   FileText,
   Ghost,
   ListEnd,
-  Mic,
   Paperclip,
   Square,
   X,
@@ -257,7 +254,6 @@ export interface ComposerOptions {
 
 export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {}): ComposerSurface {
   let submitting = false;
-  let speechSending = false;
   const loadoutKey = options.preferenceKey ? `web-ui:loadout:${options.preferenceKey}` : undefined;
   const refreshAccount = () => {
     loadoutRestored = false;
@@ -399,76 +395,26 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   };
 
   let disposed = false;
-  let speechThread: string | null = null;
-  let speechPreview = "";
-  let followSpeechTail = true;
-  const speechDisplayElement = document.createElement("div");
-  speechDisplayElement.className = "composer-input speech-input-display";
-  speechDisplayElement.setAttribute("aria-hidden", "true");
-  speechDisplayElement.dir = "auto";
-  function speechDisplay(): HTMLDivElement {
-    render(
-      html`${composerState.draft}${speechPreview ? html`${composerState.draft && !/\s$/.test(composerState.draft) ? " " : ""}<span class="speech-partial">${speechPreview}</span>` : nothing}`,
-      speechDisplayElement,
-    );
-    return speechDisplayElement;
-  }
-
-  const waveform = new SpeechWaveform();
-  const speech = new SpeechInput({
-    amplitude: (level) => waveform.push(level),
-    changed: () => {
-      if (!disposed) ctx.chat.drawActiveChat();
-    },
-    state: (state) => {
-      if (state === "idle" || state === "starting") {
-        speechPreview = "";
-        followSpeechTail = true;
-        waveform.reset();
-      }
-      if (!disposed) {
-        ctx.chat.drawActiveChat();
-        resizeComposer();
-        if (state === "idle" && pendingComposerFocus) focusComposerEnd();
-      }
+  const speech = createComposerSpeech({
+    draft: () => composerState.draft,
+    thread: () => ctx.chat.state.threadRef,
+    draw: () => ctx.chat.drawActiveChat(),
+    resize: () => resizeComposer(),
+    idle: () => {
+      if (pendingComposerFocus) focusComposerEnd();
     },
     error: (message) => {
-      if (disposed) return;
       composerState.error = message;
       ctx.chat.drawActiveChat();
     },
-    text: (text) => {
-      if (disposed || ctx.chat.state.threadRef !== speechThread) return;
-      composerState.draft = [composerState.draft, text]
-        .filter(Boolean)
-        .join(composerState.draft && !/\s$/.test(composerState.draft) ? " " : "");
+    dictated: (draft) => {
+      composerState.draft = draft;
       persistDraft();
       ctx.chat.drawActiveChat();
       resizeComposer();
       focusComposerEnd();
     },
-    preview: (text) => {
-      speechPreview = text;
-      if (!disposed) {
-        ctx.chat.drawActiveChat();
-        resizeComposer();
-      }
-    },
-    configure: (signal) => api<SpeechConnection>("/api/speech", { signal }),
   });
-  void speech.refreshMicrophones();
-  const refreshSpeechDevices = () => {
-    void speech.refreshMicrophones();
-  };
-  navigator.mediaDevices?.addEventListener?.("devicechange", refreshSpeechDevices);
-  const speechDraft = () =>
-    [composerState.draft, speechPreview]
-      .filter(Boolean)
-      .join(composerState.draft && !/\s$/.test(composerState.draft) ? " " : "");
-  const cancelHiddenSpeech = () => {
-    if (document.visibilityState === "hidden" && speech.state !== "idle") speech.cancel();
-  };
-  document.addEventListener("visibilitychange", cancelHiddenSpeech);
 
   const pastedTextIds = new Set<string>();
 
@@ -517,16 +463,6 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   let slashActiveIndex = 0;
   function effectiveFastMode(): boolean {
     return composerState.fastMode === true;
-  }
-
-  function speechEnabled(): boolean {
-    return appState.me?.speechEnabled === true;
-  }
-
-  function speechTooltip(): string {
-    if (!speechEnabled()) return "Speech input is not configured";
-    if (speech.state === "recording") return "Stop dictation";
-    return "Dictate instruction";
   }
 
   function resetComposer(): void {
@@ -832,8 +768,6 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     const runtimePending = activeRuntimeConfig === null;
     const inputBlocked = runtimePending || ctx.chat.state.resolvingApprovals.size > 0;
     const attachingDisabled = inputBlocked;
-    if ((inputBlocked || ctx.chat.state.threadRef !== speechThread) && speech.state !== "idle")
-      queueMicrotask(() => speech.cancel());
     let placeholder =
       options.placeholder ??
       (appEditSlug(ctx.chat.state.threadRef, appState.me?.user) ? "Describe a change…" : "Ask anything");
@@ -898,165 +832,45 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
         ${attachmentStrip(agent)}
         ${approvalPauses.length ? composerApprovalPanel(approvalPauses, ctx.chat.resolveCommandApproval, docked.length > 0) : nothing}
         ${!approvalPauses.length && receipt ? approvalReceipt(receipt) : nothing}
-        ${
-          speech.state !== "idle"
-            ? html`<div class="speech-input-wrap">
-                <textarea
-                  class="composer-input speech-input-readonly"
-                  dir="auto"
-                  rows="1"
-                  readonly
-                  aria-label="Dictation draft"
-                  placeholder="Speak your instruction…"
-                  .value=${live(speechDraft())}
-                  @input=${(event: InputEvent) => onDraftInput(event, agent)}
-                  @scroll=${(event: Event) => {
-                    const input = event.currentTarget as HTMLTextAreaElement;
-                    const display = input.parentElement?.querySelector<HTMLElement>(".speech-input-display");
-                    followSpeechTail = input.scrollHeight - input.clientHeight - input.scrollTop <= 8;
-                    if (display) display.scrollTop = input.scrollTop;
-                  }}
-                ></textarea>
-                ${speechDisplay()}
-              </div>`
-            : composerInput({
-                value: composerState.draft,
-                placeholder,
-                disabled: inputBlocked,
-                mentions: mentionsOn() ? mentionAdds.source : undefined,
-                onInput: (e) => onDraftInput(e, agent),
-                onKeydown: (e) => onComposerKeydown(e, agent),
-                onPaste: (e) => void onComposerPaste(e, agent),
-              })
-        }
-        ${
-          speech.state === "recording"
-            ? html`<div class="speech-devices">
-                <label @focusin=${() => void speech.refreshMicrophones()}
-                  >Microphone
-                  ${fieldSelect({
-                    ariaLabel: "Microphone",
-                    value: speech.selectedMicrophone,
-                    disabled: inputBlocked || speech.switchingMicrophone,
-                    compact: true,
-                    onChange: (value) => {
-                      composerState.error = "";
-                      void speech.selectMicrophone(value);
-                    },
-                    options: html`<option value="" ?selected=${!speech.selectedMicrophone}>System default</option>
-                      ${
-                        speech.selectedMicrophone &&
-                        !speech.microphones.some((device) => device.deviceId === speech.selectedMicrophone)
-                          ? html`<option value=${speech.selectedMicrophone} selected>
-                              Previously selected microphone (unavailable)
-                            </option>`
-                          : nothing
-                      }
-                      ${speech.microphones.map((device) => html`<option value=${device.deviceId} ?selected=${device.deviceId === speech.selectedMicrophone}>${device.label}</option>`)}`,
-                  })}
-                </label>
-              </div>`
-            : nothing
-        }
-        ${
-          speech.state === "recording"
-            ? html` <div class="composer-toolbar speech-recording-toolbar">
+        ${speech.render({
+          blocked: inputBlocked,
+          send: () => sendButton("Send"),
+          input: () =>
+            composerInput({
+              value: composerState.draft,
+              placeholder,
+              disabled: inputBlocked,
+              mentions: mentionsOn() ? mentionAdds.source : undefined,
+              onInput: (e) => onDraftInput(e, agent),
+              onKeydown: (e) => onComposerKeydown(e, agent),
+              onPaste: (e) => void onComposerPaste(e, agent),
+            }),
+          toolbar: () =>
+            html`<div class="composer-toolbar">
+              <div class="composer-left">
+                <input
+                  class="file-input"
+                  type="file"
+                  multiple
+                  hidden
+                  ?disabled=${attachingDisabled}
+                  @change=${(e: Event) => void onFilesSelected(e, agent)}
+                />
                 <button
+                  class="icon-btn composer-attach"
                   type="button"
-                  class="icon-btn speech-recording-cancel"
-                  aria-label="Cancel dictation"
-                  ${tip("Cancel dictation")}
-                  @click=${() => speech.cancel()}
+                  aria-label="Attach files"
+                  ${tip("Attach files")}
+                  ?disabled=${attachingDisabled}
+                  @click=${() => pickFiles()}
                 >
-                  ${icon(X, 18)}
+                  ${icon(Paperclip, 18)}
                 </button>
-                <div
-                  class="speech-recording-track"
-                  role="img"
-                  aria-label="Live microphone waveform: newest sound enters from the right"
-                >
-                  <canvas class="speech-recording-waveform" aria-hidden="true" ${ref(waveform.attach)}></canvas>
-                </div>
-                <button
-                  type="button"
-                  class="icon-btn composer-mic recording"
-                  aria-label="Stop recording"
-                  ${tip("Stop dictation")}
-                  @click=${() => speech.stop()}
-                >
-                  ${icon(Square, 18)}
-                </button>
-                ${sendControls(agent, true)}
-              </div>`
-            : nothing
-        }
-        ${
-          speech.state === "starting" || speech.state === "transcribing"
-            ? html`<div class="composer-toolbar speech-pending-toolbar">
-                <span role="status"
-                  >${speech.state === "starting" ? "Connecting microphone…" : "Finishing transcription…"}</span
-                >
-                ${
-                  speech.state === "starting"
-                    ? html`<button
-                        type="button"
-                        class="icon-btn"
-                        aria-label="Cancel dictation"
-                        @click=${() => speech.cancel()}
-                      >
-                        ${icon(X, 18)}
-                      </button>`
-                    : nothing
-                }
-                ${sendControls(agent, true)}
-              </div>`
-            : nothing
-        }
-        ${
-          speech.state === "idle"
-            ? html` <div class="composer-toolbar">
-                <div class="composer-left">
-                  <input
-                    class="file-input"
-                    type="file"
-                    multiple
-                    hidden
-                    ?disabled=${attachingDisabled}
-                    @change=${(e: Event) => void onFilesSelected(e, agent)}
-                  />
-                  <button
-                    class="icon-btn composer-attach"
-                    type="button"
-                    aria-label="Attach files"
-                    ${tip("Attach files")}
-                    ?disabled=${attachingDisabled}
-                    @click=${() => pickFiles()}
-                  >
-                    ${icon(Paperclip, 18)}
-                  </button>
-                  ${runtimeControls}
-                </div>
-                <div class="composer-right">
-                  <button
-                    type="button"
-                    class="icon-btn composer-mic"
-                    aria-label="Dictate instruction"
-                    aria-pressed="false"
-                    ${tip(speechTooltip())}
-                    ?disabled=${inputBlocked || speechSending || !speechEnabled()}
-                    @click=${() => {
-                      speechThread = ctx.chat.state.threadRef;
-                      composerState.error = "";
-                      void speech.start();
-                    }}
-                  >
-                    ${icon(Mic, 18)}
-                  </button>
-                  ${sendControls(agent)}
-                </div>
-              </div>`
-            : nothing
-        }
+                ${runtimeControls}
+              </div>
+              <div class="composer-right">${speech.button(inputBlocked)} ${sendControls(agent)}</div>
+            </div>`,
+        })}
         ${composerNotice} ${botRoute.notice()}
       </form>
       ${pasteViewDialog(agent)}
@@ -1174,8 +988,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     </button>`;
   }
 
-  function sendControls(agent: Agent, dictating = false): TemplateResult {
-    if (dictating) return sendButton("Send");
+  function sendControls(agent: Agent): TemplateResult {
     const docked = dockedApprovals(agent);
     if (docked.length && !composerState.draft.trim() && !composerState.attachments.length)
       return html`<button
@@ -1713,10 +1526,6 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
 
   function onDraftInput(e: InputEvent, agent: Agent): void {
     const input = e.currentTarget as HTMLTextAreaElement;
-    if (speech.state !== "idle") {
-      input.value = speechDraft();
-      return;
-    }
     const wasEmpty = !composerState.draft;
     composerState.draft = input.value;
     persistDraft();
@@ -1746,7 +1555,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   function composerCanSend(): boolean {
     return (
       Boolean(
-        speechDraft().trim() || composerState.attachments.length || speech.state !== "idle" || dockedApprovals().length,
+        speech.draft().trim() || composerState.attachments.length || speech.active() || dockedApprovals().length,
       ) && readyToSend()
     );
   }
@@ -1756,8 +1565,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
     if (!currentModelOption()) return false;
     return (
       !composerState.processingFiles &&
-      speech.state !== "starting" &&
-      !speechSending &&
+      !speech.busy() &&
       !submitting &&
       getRuntimeConfig(scopeKey()) !== null &&
       ctx.chat.state.resolvingApprovals.size === 0
@@ -2066,12 +1874,9 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
 
   async function sendPromptNow(agent: Agent, flipSteer = false, fromKey = false): Promise<void> {
     if (!composerCanSend()) return;
-    if (speech.state !== "idle") {
+    if (speech.active()) {
       const thread = ctx.chat.state.threadRef;
-      speechSending = true;
-      const completed = await speech.stop();
-      speechSending = false;
-      if (!disposed) ctx.chat.drawActiveChat();
+      const completed = await speech.stopForSend();
       if (!completed || disposed || agent !== ctx.chat.state.agent || thread !== ctx.chat.state.threadRef) return;
       if (!composerCanSend()) return;
     }
@@ -2615,15 +2420,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
       autosizedValue = ta.value;
       const minHeight = ctx.pane ? 0 : 48;
       resizeComposerInput(ta, options.slack ? 32 : minHeight);
-      if (ta.readOnly) {
-        if (followSpeechTail) ta.scrollTop = ta.scrollHeight;
-        const display = ta.parentElement?.querySelector<HTMLElement>(".speech-input-display");
-        if (display) {
-          const scrollbar = Math.max(0, ta.offsetWidth - ta.clientWidth);
-          display.style.paddingRight = `${(parseFloat(getComputedStyle(ta).paddingRight) || 0) + scrollbar}px`;
-          display.scrollTop = ta.scrollTop;
-        }
-      }
+      speech.follow(ta);
     });
   }
 
@@ -2644,10 +2441,7 @@ export function createComposerSurface(ctx: ConvCtx, options: ComposerOptions = {
   function dispose(): void {
     disposed = true;
     stopTrackingFlip();
-    speech.cancel();
-    waveform.dispose();
-    navigator.mediaDevices?.removeEventListener?.("devicechange", refreshSpeechDevices);
-    document.removeEventListener("visibilitychange", cancelHiddenSpeech);
+    speech.dispose();
     if (!pendingSubmissions) window.removeEventListener("qm:prepare-update", preventUnsafeUpdate);
     window.removeEventListener("model-account-changed", refreshAccount);
     document.removeEventListener("visibilitychange", revalidateRuntime);

@@ -13,6 +13,7 @@ import {
 import type { ModelProvider } from "../model/provider-endpoints.ts";
 import type { UserModelCredential, UserModelCredentialStore } from "../model/user-model-credential-store.ts";
 import type { ProviderKeys } from "../model/model-runtime.ts";
+import type { LoginState } from "../model/model-route.ts";
 import { ProviderTurnError } from "./turn-error.ts";
 
 export type IndividualAuthRouting =
@@ -82,33 +83,31 @@ export function resolveIndividualAuthRouting(
 export async function loadPersonalModelAuth(
   credentials: UserModelCredentialStore,
   actorId: string,
-  account: string,
   requestedModel: string | undefined,
-): Promise<{ keys: ProviderKeys; modelId: string | undefined; subscription?: "anthropic" | "openai" } | undefined> {
+): Promise<
+  | { keys: ProviderKeys; modelId: string | undefined; subscription?: "anthropic" | "openai"; login?: LoginState }
+  | undefined
+> {
   const [anthCred, oaiCred] = await Promise.all([
-    account === "openai" ? null : credentials.get(actorId, "anthropic"),
-    account === "anthropic" ? null : credentials.get(actorId, "openai"),
+    credentials.get(actorId, "anthropic"),
+    credentials.get(actorId, "openai"),
   ]);
-  const routing = resolveIndividualAuthRouting(anthCred ?? null, oaiCred ?? null, requestedModel);
+  const routing = resolveIndividualAuthRouting(anthCred, oaiCred, requestedModel);
   if (routing?.kind === "apikey") return { keys: { [routing.provider]: routing.apiKey }, modelId: routing.model };
   if (routing?.kind !== "oauth") return undefined;
-  const derived = await credentials.derivedOAuth(actorId, routing.provider);
-  if (!derived) {
+  const login = await credentials.login(actorId, routing.provider);
+  if (typeof login !== "object") {
     const name = routing.provider === "anthropic" ? "Claude" : "ChatGPT";
-    throw new ProviderTurnError(
-      `Your connected ${name} account could not refresh. Retry the turn; if it keeps failing, reconnect ${name} in Settings → AI access.`,
-      { code: "auth", retryable: true, raw: `${routing.provider} subscription OAuth refresh returned no access token` },
-    );
+    throw new ProviderTurnError(`Your connected ${name} account needs reconnecting in Settings → AI access.`, {
+      code: "auth",
+      retryable: false,
+      raw: `${routing.provider} subscription login has no usable access token`,
+    });
   }
-  return routing.provider === "anthropic"
-    ? {
-        keys: { anthropic: derived.accessToken },
-        modelId: routing.model,
-        subscription: "anthropic",
-      }
-    : {
-        keys: { [CODEX_SUBSCRIPTION_PROVIDER]: derived.accessToken },
-        modelId: routing.model,
-        subscription: "openai",
-      };
+  return {
+    keys: { [routing.provider === "anthropic" ? "anthropic" : CODEX_SUBSCRIPTION_PROVIDER]: login.accessToken },
+    modelId: routing.model,
+    subscription: routing.provider,
+    login: login.refreshable ? "refreshable" : "static",
+  };
 }

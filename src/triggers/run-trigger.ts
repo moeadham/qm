@@ -76,6 +76,7 @@ export interface TriggerSpec extends Pick<
   turnWallClockMs?: number;
   errorNotice?: (noteOrStatus: string) => string;
   redrivesHandOff?: boolean;
+  resumesOwnersTask?: true;
   onClaimed?: () => Promise<void>;
 }
 
@@ -326,6 +327,7 @@ export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<
       origin: {
         kind: "automation",
         fire: true,
+        ...(spec.resumesOwnersTask ? { resumesOwnersTask: true } : {}),
         ...(spec.securityScreenData !== undefined ? { screenData: spec.securityScreenData } : {}),
         ...(spec.destination ? { destination: spec.destination } : {}),
       },

@@ -2,8 +2,10 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { withOffChatRecipients } from "../src/delivery/off-chat-delivery.ts";
 import type { DeliveryStore } from "../src/delivery/delivery-store.ts";
+import { installPrincipalLinks } from "../src/directory/person.ts";
+import { linkedDiscordId } from "../src/identity/discord-link.ts";
 
-function harness(chatMembers: string[]) {
+function harness(chatMembers: string[], opts: { signsIn?: string[]; onDiscord?: boolean } = {}) {
   const sent: Array<{ destination: { type: string; target: string }; idempotencyKey: string }> = [];
   let getManyCalls = 0;
   let enqueueManyCalls = 0;
@@ -25,7 +27,8 @@ function harness(chatMembers: string[]) {
         new Map(homes.map((h) => [h.principalId, h.threadRef]))
       ),
     },
-    signInMembers: async () => [],
+    signInMembers: async () => (opts.signsIn ?? []).map((principalId) => ({ principalId })),
+    ...(opts.onDiscord ? { reachableOnChat: (id: string) => linkedDiscordId(id) !== undefined } : {}),
   } as unknown as Parameters<typeof withOffChatRecipients>[1]);
   return { deliveries, sent, counts: () => ({ getManyCalls, enqueueManyCalls, ensureHomesCalls }) };
 }
@@ -80,4 +83,35 @@ test("a card with a native principal route gets no web copy", async () => {
     { ...card("w2@example.com"), idempotencyKey: "w2" },
   ]);
   assert.deepEqual(offChatBatch.counts(), { getManyCalls: 1, enqueueManyCalls: 1, ensureHomesCalls: 1 });
+});
+
+test("an approval for a person reachable on Discord stays a principal delivery instead of moving to their web home", async () => {
+  const aliases: Record<string, string> = { "discord:100000000000000001": "alice@example.com" };
+  installPrincipalLinks({
+    userId: () => undefined,
+    claim: () => {},
+    canonical: (key) => aliases[key],
+    aliases: (key) => Object.keys(aliases).filter((alias) => aliases[alias] === key),
+  });
+  try {
+    const approval = {
+      destination: { type: "principal" as const, target: "alice@example.com", commandApprovalId: "req1" },
+      text: "Approval needed",
+      idempotencyKey: "command-approval:req1:5",
+    };
+    const discord = harness([], { signsIn: ["alice@example.com"], onDiscord: true });
+    await discord.deliveries.enqueue(approval);
+    assert.deepEqual(
+      discord.sent.map((d) => d.destination),
+      [approval.destination],
+    );
+    const webOnly = harness([], { signsIn: ["alice@example.com"] });
+    await webOnly.deliveries.enqueue(approval);
+    assert.deepEqual(
+      webOnly.sent.map((d) => d.destination.type),
+      ["web"],
+    );
+  } finally {
+    installPrincipalLinks(null);
+  }
 });

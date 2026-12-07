@@ -83,13 +83,11 @@ async function me(ctx: ApiCtx): Promise<void> {
     slackAppIconUrl: slack.appIconUrl,
     chatSurfaces: app.chatSurfaces(),
     individualModelAuth: auth.individualModelAuth,
-    modelAuthConnected: auth.connections.some(
-      (c) => !auth.account || auth.account === "personal" || auth.account === c.provider,
-    ),
+    modelAuthConnected: auth.account === "personal" && auth.connections.length > 0,
     impersonatedBy: actor.imp ?? null,
     displayName: actor.n?.trim() || null,
     hasSentWebMessage,
-    speechEnabled: Boolean(config.speech),
+    speechEnabled: Boolean(config.speech) && !actor.imp && deps.identity.classify(user).type === "internal",
     ...(teammate ? { teammate } : {}),
     ...(generated ? { suggestedActivitiesGeneration: true } : {}),
     ...(starters.welcome ? { welcome: starters.welcome } : {}),
@@ -102,7 +100,8 @@ function speech(ctx: ApiCtx): void {
   ctx.res.setHeader("cache-control", "no-store");
   if (!ctx.actor) return sendJson(ctx.res, 403, { message: "Sign in to use speech input." });
   const settings = ctx.deps.web?.me.speech;
-  if (!settings) return sendJson(ctx.res, 404, { error: "not_found", message: "Speech input is not configured." });
+  if (!settings || ctx.actor.imp || ctx.deps.identity.classify(ctx.actor.p).type !== "internal")
+    return sendJson(ctx.res, 404, { error: "not_found", message: "Speech input is not available to this account." });
   sendJson(ctx.res, 200, settings);
 }
 

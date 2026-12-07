@@ -56,6 +56,7 @@ export interface SurfaceAction {
 
 export interface SurfaceCapabilities {
   mirrored: boolean;
+  servesContext: boolean;
   liveReplies: boolean;
   nativeActor: boolean;
   externalParticipants: boolean;

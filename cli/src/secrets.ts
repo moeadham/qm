@@ -1,5 +1,5 @@
 import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { EMAIL_ENV_NAMES, hostedServiceEnv, serviceHost, type DeclaredServiceName } from "./services.ts";
+import { runtimeServiceEnv, serviceHost, type DeclaredServiceName } from "./services.ts";
 import { effectiveModelProvider, type ModelProvider, type QmConfig } from "./config.ts";
 import { TARGET_ENV_DEFAULTS } from "./target-env-defaults.ts";
 import { deploymentSecretValue, isInvalidSecret } from "./util.ts";
@@ -321,6 +321,18 @@ export const FIRST_PARTY_SECRET_SPECS: readonly SecretSpec[] = [
     description: "Slack request-signing secret (from the Slack app's Basic Information page); HTTP events mode only.",
   },
   {
+    name: "DISCORD_BOT_TOKEN",
+    service: "core",
+    required: false,
+    description: "Optional; Discord bot token. Setting it runs the Discord surface instead of Slack.",
+  },
+  {
+    name: "DISCORD_CLIENT_SECRET",
+    service: "core",
+    required: false,
+    description: "Optional; Discord OAuth client secret, used only to link Discord accounts to QM users.",
+  },
+  {
     name: "CORE_SIGNING_SECRET",
     service: "slack",
     required: true,
@@ -573,7 +585,7 @@ function conditionMatches(config: QmConfig, condition: SecretCondition): boolean
   const configuredSandboxBackend =
     condition.service === "core" && condition.name === "SANDBOX_BACKEND" ? config.sandbox?.backend : undefined;
   const value = (
-    hostedServiceEnv(config.services, config.env, condition.service)[condition.name] ??
+    runtimeServiceEnv(config.services, config.env, condition.service)[condition.name] ??
     configuredSandboxBackend ??
     targetEnvDefault(config, condition.service, condition.name)
   )?.trim();
@@ -604,15 +616,7 @@ export function emailSecretNames(config: QmConfig): string[] {
 
 export function computedSecrets(config: QmConfig): ComputedSecret[] {
   const byName = new Map<string, ComputedSecret>();
-  for (const original of FIRST_PARTY_SECRET_SPECS) {
-    const email = EMAIL_ENV_NAMES.some((name) => name === original.name);
-    const source = email
-      ? (config.secretEnv?.[original.service]?.[original.name] ??
-        (original.service === "core" && config.services.includes("auth")
-          ? config.secretEnv?.auth?.[original.name]
-          : undefined))
-      : undefined;
-    const spec = source && source !== original.name ? { ...original, name: source, envName: original.name } : original;
+  for (const spec of FIRST_PARTY_SECRET_SPECS) {
     if (!config.services.includes(spec.service)) continue;
     const required = requirementFor(config, spec);
     if (required === null) continue;
@@ -774,7 +778,7 @@ export function serviceSecretValue(
   name: string,
   values: ReadonlyMap<string, string>,
 ): string | undefined {
-  let value = hostedServiceEnv(config.services, config.env, service)[name];
+  let value = runtimeServiceEnv(config.services, config.env, service)[name];
   for (const secret of validatedSecrets(config)) {
     if (!runtimeSecretNames(service, secret).includes(name)) continue;
     const supplied = deploymentSecretValue(secret.name, values.get(secret.name));
@@ -794,7 +798,7 @@ function requiresOtherEmailTransport(config: QmConfig, condition: SecretConditio
     condition.name !== "AUTH_EMAIL_TRANSPORT"
   )
     return false;
-  const configured = hostedServiceEnv(config.services, config.env, condition.service).AUTH_EMAIL_TRANSPORT?.trim();
+  const configured = runtimeServiceEnv(config.services, config.env, condition.service).AUTH_EMAIL_TRANSPORT?.trim();
   return configured !== undefined && configured !== "" && configured !== condition.value;
 }
 

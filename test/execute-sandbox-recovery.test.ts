@@ -70,3 +70,16 @@ test("a status check that finds the sandbox reset drops it so the next command p
   assert.equal(status.guestResponsive, false);
   assert.deepEqual(dropped(), [["box", "res-1"]]);
 });
+
+test("a restart that fails partway still drops the turn's handle to the computer", async () => {
+  const { ctx, dropped } = resetContext({
+    sandbox: {
+      profile: { backend: "sprites" },
+      async restartComputer() {
+        throw new Error("sprites recovery: replacing the sandbox failed");
+      },
+    } as unknown as Sandbox,
+  });
+  await assert.rejects(ctx.restartComputer(), /replacing the sandbox failed/);
+  assert.deepEqual(dropped(), [[undefined, undefined]]);
+});

@@ -1,5 +1,5 @@
 import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
-import { jwtExpiryMs } from "../util/jwt.ts";
+import { tokenExpiry } from "../model/chatgpt-auth-file.ts";
 import { orgId as configOrgId } from "../config.ts";
 import { randomBytes } from "node:crypto";
 import { actingScope, scopeId as toScopeId, parseScopeId, type Destination, type ScopeId } from "../types.ts";
@@ -261,6 +261,7 @@ export interface DerivedOAuthAuth {
   idToken?: string;
   accountId?: string;
   expiresAt?: number;
+  refreshable?: true;
 }
 
 export interface OAuthTokenStatus {
@@ -393,6 +394,11 @@ interface GrantListFilter {
 }
 
 export interface Keychain extends ServiceCredentialStore, ConnectorTokenStore {
+  connectorLogin(
+    host: string,
+    principalId: string,
+    accountType?: string,
+  ): Promise<DerivedOAuthAuth | "reconnect" | null>;
   save(input: SaveCredentialInput): Promise<KeychainCredentialMeta>;
   create(input: SaveCredentialInput): Promise<KeychainCredentialMeta | null>;
   claimWriter(ownerId: string, id: string, writer: { holder: string; until: number }): Promise<boolean | null>;
@@ -911,7 +917,7 @@ export function createKeychain(deps: {
       rec.refresh?.accountType !== "individual-model"
     )
       return rec;
-    const expiresAt = jwtExpiryMs(await accessTokenOf(rec));
+    const expiresAt = tokenExpiry({ access_token: (await accessTokenOf(rec)) ?? undefined });
     return expiresAt === undefined ? rec : { ...rec, expiresAt };
   }
 
@@ -987,6 +993,27 @@ export function createKeychain(deps: {
       return pending;
     }
     return unexpiredAccessToken(rec);
+  }
+
+  async function connectorLogin(
+    host: string,
+    principalId: string,
+    accountType?: string,
+  ): Promise<DerivedOAuthAuth | "reconnect" | null> {
+    const rec = await connectorRecord(host, principalId, accountType);
+    if (!rec) return null;
+    const refreshing = refreshDue(rec);
+    if ((await connectorTokenForRecord(rec)) === null) return "reconnect";
+    const fresh = refreshing ? ((await connectorRecord(host, principalId, accountType)) ?? rec) : rec;
+    const token = await tryDecrypt(fresh, recToOAuthToken);
+    if (!token) return "reconnect";
+    return {
+      accessToken: token.accessToken,
+      ...(token.idToken ? { idToken: token.idToken } : {}),
+      ...(token.accountId ? { accountId: token.accountId } : {}),
+      ...(token.expiresAt !== undefined ? { expiresAt: token.expiresAt } : {}),
+      ...(token.refreshToken ? { refreshable: true as const } : {}),
+    };
   }
 
   async function credentialRecord(input: SaveCredentialInput) {
@@ -1658,20 +1685,11 @@ export function createKeychain(deps: {
       return connectorTokenForRecord(rec);
     },
 
+    connectorLogin,
+
     async connectorDerivedAuth(host, principalId, accountType) {
-      const rec = await connectorRecord(host, principalId, accountType);
-      if (!rec) return null;
-      const accessToken = await connectorTokenForRecord(rec);
-      if (accessToken === null) return null;
-      const fresh = (await connectorRecord(host, principalId, accountType)) ?? rec;
-      const token = await tryDecrypt(fresh, recToOAuthToken);
-      if (!token) return null;
-      return {
-        accessToken: token.accessToken,
-        ...(token.idToken ? { idToken: token.idToken } : {}),
-        ...(token.accountId ? { accountId: token.accountId } : {}),
-        ...(token.expiresAt !== undefined ? { expiresAt: token.expiresAt } : {}),
-      };
+      const login = await connectorLogin(host, principalId, accountType);
+      return login === "reconnect" ? null : login;
     },
 
     async listConnectorsByOwners(ownerIds) {

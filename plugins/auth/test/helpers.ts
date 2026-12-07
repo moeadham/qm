@@ -1,7 +1,8 @@
 import type { RememberedSessions, RememberedSession } from "../src/sessions.ts";
 import { createServer, type Server } from "node:http";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
-import { emailConfigured, readConfig, type AuthConfig } from "../src/config.ts";
+import { readConfig, type AuthConfig } from "../src/config.ts";
+import { emailConfigured } from "../../chassis/src/email-config.ts";
 import type { ClaimStore } from "../../chassis/src/claims.ts";
 import type { Mailer, OutgoingEmail } from "../../chassis/src/resend.ts";
 import { loadSigningKey } from "../src/keys.ts";

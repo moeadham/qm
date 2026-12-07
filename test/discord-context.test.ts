@@ -111,3 +111,16 @@ test("reading the conversation leaves out Discord system events like a thread re
     ["can you check CI", "thanks"],
   );
 });
+
+test("each message read back carries the time Discord created it, from its id", async () => {
+  const id = "1568200583100243969";
+  const { ask } = setup([msg(id, "status update")]);
+  const out = await ask({ conversationTarget: "thread-1" });
+  const created = new Date(Number((BigInt(id) >> 22n) + 1420070400000n));
+  const messages = out.result?.messages as Array<{ ts: string; time?: string }> | undefined;
+  assert.ok(messages);
+  assert.deepEqual(
+    messages.map((m) => [m.ts, m.time]),
+    [[id, `${created.toISOString().slice(0, 16).replace("T", " ")}Z`]],
+  );
+});

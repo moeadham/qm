@@ -128,7 +128,7 @@ import type {
 import type { Cron, Monitor, Webhook } from "./triggers/types.ts";
 import type { Loop, LoopItem, LoopOutput, ShipGrant } from "./loops/types.ts";
 import type { SurfaceContextRequest } from "./reach/reach.ts";
-import { personalScope, scopeId } from "./types.ts";
+import { actsAsScope, personalScope, scopeId } from "./types.ts";
 import { createPostgresAuditLog } from "./admin/postgres-audit-log.ts";
 import { createPostgresAppPageViewLog, type AppPageViewLog } from "./deploy/page-views.ts";
 import type { BudgetTracker } from "./ratelimit/budget.ts";
@@ -155,6 +155,7 @@ import { withWebTranscriptDeliveries } from "./delivery/web-transcript-delivery.
 import { createDeliveryRelay } from "./delivery/relay.ts";
 import { signInMembers, withSignInMembers } from "./directory/sign-in-members.ts";
 import { withOffChatRecipients } from "./delivery/off-chat-delivery.ts";
+import { linkedDiscordId } from "./identity/discord-link.ts";
 import { createPostgresDirectoryStore } from "./directory/postgres-directory-store.ts";
 import { createPostgresEnvironmentStore } from "./environments/environment-store.ts";
 import { createIdempotencyStore, type IdempotencyRecord } from "./idempotency/idempotency-store.ts";
@@ -318,6 +319,7 @@ import {
 } from "./model/model-credential-store.ts";
 import { refreshChatGPTTokens, refreshClaudeTokens } from "./model/subscription-oauth.ts";
 import { createUserModelCredentialStore } from "./model/user-model-credential-store.ts";
+import { createOrgSubscription } from "./model/org-subscription.ts";
 import {
   type ModelGatewayTransportConfig,
   type ModelProvider,
@@ -434,7 +436,7 @@ import { createGenericChatTurns } from "./surfaces/generic-chat/turns.ts";
 import { createGenericChatApprovals, genericChatApprovalCardRoute } from "./surfaces/generic-chat/approvals.ts";
 import { createGenericChatNotices, genericChatRunNotice } from "./surfaces/generic-chat/notices.ts";
 import { GENERIC_CHAT, genericChatOrganizationBearer } from "./surfaces/generic-chat/protocol.ts";
-import { type probeModel, type ProviderKeys } from "./model/model-runtime.ts";
+import { type probeModel } from "./model/model-runtime.ts";
 
 export interface Runtime {
   start(services?: BackgroundServices): void;
@@ -683,8 +685,8 @@ export function buildApp(
       const direct = await directModelCredentials.availability();
       return {
         ...direct,
-        ...((await orgLogin("openai")) ? { codexOAuth: true } : {}),
-        ...((await orgLogin("anthropic")) ? { anthropic: true } : {}),
+        ...((await orgSubscription.connected("openai")) ? { codexOAuth: true } : {}),
+        ...((await orgSubscription.connected("anthropic")) ? { anthropic: true } : {}),
         modelIds: new Set(Object.keys(gatewayTransport?.models ?? {})),
       };
     },
@@ -1330,29 +1332,12 @@ export function buildApp(
     ...(fresh.expiresAt !== undefined ? { expiresAt: fresh.expiresAt } : {}),
   });
   const userModelCredentials = createUserModelCredentialStore({ keychain: credentialStore });
-  const orgModelAccount = scopeId("org", config.orgId);
-  const orgLogin = (provider: ModelProvider): Promise<boolean> =>
-    userModelCredentials
-      .subscription(orgModelAccount, provider)
-      .then((status) => status !== undefined)
-      .catch(swallowAs(`model: org ${provider} login lookup`, false));
-  const companySubscription = async (): Promise<ModelProvider | undefined> => {
-    const configured = companySubscriptionAuth(config);
-    if (configured) return configured;
-    if (await orgLogin("anthropic")) return "anthropic";
-    return (await orgLogin("openai")) ? "openai" : undefined;
-  };
-  const orgSubscriptionKeys = async (provider: ModelProvider, key: string): Promise<ProviderKeys> => {
-    try {
-      const token = (await userModelCredentials.derivedOAuth(orgModelAccount, provider))?.accessToken;
-      if (token) return { [key]: token };
-    } catch (e) {
-      console.error(`[model] company ${provider} login unreadable: ${errMessage(e)}`);
-    }
-    if (!(await orgLogin(provider))) return {};
-    console.error(`[model] company ${provider} login has no usable token; reconnect it in Settings → Models`);
-    return { [key]: "" };
-  };
+  const runtimeOrgScope = scopeId("org", config.orgId);
+  const orgSubscription = createOrgSubscription({
+    credentials: userModelCredentials,
+    orgScope: runtimeOrgScope,
+    ...(companySubscriptionAuth(config) ? { configured: companySubscriptionAuth(config) } : {}),
+  });
   const keychain: Keychain | undefined = keychainKeyMaterial ? credentialStore : undefined;
   const serviceCreds = withDeploymentCredentials(
     credentialStore,
@@ -1484,17 +1469,6 @@ export function buildApp(
       ...customKeys,
     };
   };
-  const resolveCompanySubscriptionKeys = () => orgSubscriptionKeys("openai", CODEX_SUBSCRIPTION_PROVIDER);
-  const resolveCompanyClaudeKeys = () => orgSubscriptionKeys("anthropic", "anthropic");
-  const resolveCompanyProviderKeys = async (): Promise<ProviderKeys> => {
-    const [metered, claude, chatgpt] = await Promise.all([
-      resolveModelProviderKeys(),
-      resolveCompanyClaudeKeys(),
-      resolveCompanySubscriptionKeys(),
-    ]);
-    return { ...metered, ...claude, ...chatgpt };
-  };
-  const runtimeOrgScope = scopeId("org", config.orgId);
   const orgBaseModelId = (): string | undefined =>
     configStore.getRuntimeSelection(runtimeOrgScope)?.modelId ?? configStore.getBaseModel(runtimeOrgScope) ?? undefined;
   const deploymentDefaultModel = () =>
@@ -1509,11 +1483,14 @@ export function buildApp(
   const modelRoutes = createModelRoutes({
     resolveBaseModelId: () => orgBaseModelId() ?? deploymentDefaultModel(),
     ...(configDefault ? { defaultModelId: configDefault } : {}),
-    resolveProviderKeys: resolveCompanyProviderKeys,
+    resolveProviderKeys: resolveModelProviderKeys,
+    resolveLogins: orgSubscription.logins,
     ownProviders: ownModelProviders,
     ...(gatewayTransport ? { modelGateway: gatewayTransport } : {}),
-    companyModelId: (id: string, keys: ProviderKeys) =>
-      companyModelId(id, { codexOAuth: CODEX_SUBSCRIPTION_PROVIDER in keys }),
+    companyModelId: (id, company) =>
+      companyModelId(id, {
+        codexOAuth: CODEX_SUBSCRIPTION_PROVIDER in company.keys || CODEX_SUBSCRIPTION_PROVIDER in company.logins,
+      }),
     resolveFallbackRuntime: () => configStore.getPurposeRuntime("fallback"),
   });
   const baseAgent =
@@ -1845,15 +1822,17 @@ export function buildApp(
     type: "internal" as const,
   }));
   const signInSources = { identity, sessions, users, ...(emailAuthMembers?.length ? { emailAuthMembers } : {}) };
+  const discordConfigured = Boolean(config.discordGuildIds?.length);
   const discordChannels = createDiscordChannels(
     artifactMap<DiscordChannelRecord>("discord_channels"),
     new Set(config.discordGuildIds ?? []),
   );
-  const directory = withDiscordChannels(
-    withSignInMembers(createPostgresDirectoryStore(databaseUrl), signInSources),
-    discordChannels,
-    (principalId) => identity.isInternal(identity.classify(principalId)),
-  );
+  const signInDirectory = withSignInMembers(createPostgresDirectoryStore(databaseUrl), signInSources);
+  const directory = discordConfigured
+    ? withDiscordChannels(signInDirectory, discordChannels, (principalId) =>
+        identity.isInternal(identity.classify(principalId)),
+      )
+    : signInDirectory;
   const admin = createAdminService(adminGrantStore, {
     trustedOidcAdminIssuer: config.trustedOidcAdminIssuer,
     ...(config.trustedOidcAdminRole ? { trustedOidcAdminRole: config.trustedOidcAdminRole } : {}),
@@ -1954,6 +1933,9 @@ export function buildApp(
       directory,
       sessions,
       signInMembers: () => signInMembers({ identity, ...(emailAuthMembers?.length ? { emailAuthMembers } : {}) }),
+      ...(discordConfigured
+        ? { reachableOnChat: (principalId: string) => linkedDiscordId(principalId) !== undefined }
+        : {}),
     },
   );
 
@@ -2077,7 +2059,7 @@ export function buildApp(
     {
       slack: slackApprovalCardRoute,
       [GENERIC_CHAT]: genericChatApprovalCardRoute,
-      [DISCORD]: discordApprovalCardRoute,
+      ...(discordConfigured ? { [DISCORD]: discordApprovalCardRoute } : {}),
     },
     sessions,
     async (request, sessionId) => {
@@ -2086,7 +2068,7 @@ export function buildApp(
       if (request.origin?.kind === "automation" && request.origin.destination?.type === "web") return undefined;
       const session = await sessions.get(sessionId);
       if (session?.surface === "web" || session?.surface === "swarm") return undefined;
-      if (session?.surface === DISCORD) return discordApprovalCardRoute(request);
+      if (discordConfigured && session?.surface === DISCORD) return discordApprovalCardRoute(request);
       return slackApprovalCard({ personas, errors }, request, session);
     },
   );
@@ -2148,6 +2130,7 @@ export function buildApp(
     modelCredentials,
     modelCredentialFetch: overrides.modelCredentialFetch,
     refreshModels,
+    userModelCredentials,
   };
   const sessionMailbox = createSessionMailbox(artifactMap<SessionMessage>("session_mailbox", ["recipientId", "wake"]));
   const sessionSyscalls = createSessionSyscalls({
@@ -2202,7 +2185,7 @@ export function buildApp(
   const surfaces = createSurfaceRegistry({
     surfaces: [
       createSlackSurface({ deliveries, surfaceCache: cachedMessages }),
-      createDiscordSurface({ deliveries }),
+      ...(discordConfigured ? [createDiscordSurface({ deliveries })] : []),
       ...(config.genericChat
         ? [
             createGenericChatSurface({
@@ -2296,7 +2279,7 @@ export function buildApp(
     projects,
     personas,
     ...(config.surfaceDebugFooter ? { surfaceDebugFooter: true } : {}),
-    ...(config.discordTrustServerMembers
+    ...(discordConfigured && config.discordTrustServerMembers
       ? {
           trustedChatRoom: async (surface: string, channelRef: string) =>
             surface === "discord" && (await discordChannels.has(channelRef)),
@@ -2553,7 +2536,6 @@ export function buildApp(
   const transcribe = config.transcribeModel ? createTranscriber(customProviders, config.transcribeModel) : undefined;
   const discordCore = createDiscordCoreClient({
     app,
-    blobTransfer,
     deliveries,
     errors,
     runs,
@@ -2886,7 +2868,14 @@ export function buildApp(
     skipFire: async (cron) =>
       (await memoryTidy.skipFire(cron)) ?? (await suggestedActivities.skipFire(cron)) ?? todos.skipFire(cron),
     notebookOnlyMemory: (cron) => memoryTidy.manages(cron),
-    runtimeError: (scope, runtime) => availableRuntimeError({ deps: runtimeDeps }, scope, runtime, "cron"),
+    runtimeError: (scope, runtime, ownerId) =>
+      availableRuntimeError(
+        { deps: runtimeDeps },
+        scope,
+        runtime,
+        "cron",
+        actsAsScope(ownerId, scope) ? undefined : ownerId,
+      ),
     deleteCron: (id) => app.deleteCron(id, { actorId: "system" }),
     cronOrigin: (cron) => app.cronOrigin(cron),
     advisoryLock,
@@ -3304,7 +3293,7 @@ export function buildApp(
     loops,
     webhookReceiver,
     skillSync: skillSyncEngine,
-    companySubscriptionAuth: companySubscription,
+    companySubscriptionAuth: orgSubscription.provider,
     connectionWake,
     ...(genericChatInbound ? { genericChatEvents: genericChatInbound.handle } : {}),
     loopIngress,

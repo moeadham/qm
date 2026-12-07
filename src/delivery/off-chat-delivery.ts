@@ -11,6 +11,7 @@ export function withOffChatRecipients<T extends DeliveryStore>(
     directory: Pick<DirectoryStore, "getMany">;
     sessions: Pick<SessionStore, "ensureWebHomes">;
     signInMembers: () => Promise<DirectoryMember[]>;
+    reachableOnChat?: (principalId: string) => boolean;
   },
 ): T {
   const enqueueMany: DeliveryStore["enqueueMany"] = async (inputs) => {
@@ -48,12 +49,14 @@ export function withOffChatRecipients<T extends DeliveryStore>(
         continue;
       }
       const card = destination.webHome === true;
-      const member = chatMember(destination.target);
-      if (member) {
+      const chatTarget =
+        chatMember(destination.target)?.principalId ??
+        (deps.reachableOnChat?.(destination.target) ? destination.target : undefined);
+      if (chatTarget) {
         if (card) webHomeRecipients.add(destination.target);
         planned.push({
           kind: "member",
-          input: { ...input, destination: { ...destination, target: member.principalId } },
+          input: { ...input, destination: { ...destination, target: chatTarget } },
           ...(card ? { cardRecipient: destination.target } : {}),
         });
         continue;

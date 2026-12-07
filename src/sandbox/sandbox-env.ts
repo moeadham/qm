@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import type { SandboxHandle } from "./sandbox.ts";
+import { SandboxRecoveredError, type ExecResult, type SandboxHandle } from "./sandbox.ts";
 import { shq } from "../util/shell.ts";
 export const NONINTERACTIVE_ENV: ReadonlyArray<readonly [string, string]> = [
   ["PAGER", "cat"],
@@ -21,17 +21,28 @@ export const PREFERRED_SHELL = `"$(command -v bash || echo sh)"`;
 
 export const LINK_DEV_FD_IF_MISSING = "; [ -e /dev/fd/0 ] || ln -sfn /proc/self/fd /dev/fd 2>/dev/null || true";
 
-export function inPreferredShell(command: string): string {
+function inPreferredShell(command: string): string {
   const id = randomUUID().replaceAll("-", "");
   const file = `/tmp/.qm-cmd-${id}`;
   return `(umask 077; cat > ${file} <<'QM_CMD_${id}'\n${command}\nQM_CMD_${id}\n) && ${PREFERRED_SHELL} ${file}; __qm_rc=$?; rm -f ${file}; (exit $__qm_rc)`;
 }
 
+const WORKSPACE_MISSING = "__QM_WORKSPACE_MISSING__";
+const WORKSPACE_MISSING_CODE = 197;
+
 export function commandScript(handle: Pick<SandboxHandle, "rootDir" | "env">, command: string): string {
   const exports = Object.entries(handle.env ?? {})
     .map(([k, v]) => `export ${k}=${shq(v)}`)
     .join("; ");
-  return `${nonInteractiveShellPrefix()}${exports ? exports + "; " : ""}cd ${handle.rootDir} 2>/dev/null; ${inPreferredShell(command)}`;
+  return `${nonInteractiveShellPrefix()}${exports ? exports + "; " : ""}cd ${shq(handle.rootDir)} 2>/dev/null || { echo ${WORKSPACE_MISSING} >&2; exit ${WORKSPACE_MISSING_CODE}; }; ${inPreferredShell(command)}`;
+}
+
+export function workspacePresent(result: ExecResult): ExecResult {
+  if (result.code === WORKSPACE_MISSING_CODE && result.stderr.trim().endsWith(WORKSPACE_MISSING))
+    throw new SandboxRecoveredError(
+      "QM: this computer's workspace is missing, either because the computer was reset since this turn set it up or because the folder was deleted. Nothing from the command ran; run it again and QM will set the workspace up afresh.",
+    );
+  return result;
 }
 
 export const DROPPED_PROXY_ENV = new Set([

@@ -274,7 +274,7 @@ test("missing email credentials disable email without failing deployment checks"
   }
 });
 
-test("email preflight resolves mail aliases and direct settings while rejecting workload conflicts", async () => {
+test("email preflight rejects conflicting aliases and resolves settings supplied directly in config", async () => {
   const aliased = {
     ...CONFIG,
     env: { auth: { AUTH_EMAIL_TRANSPORT: "resend" } },
@@ -286,15 +286,8 @@ test("email preflight resolves mail aliases and direct settings while rejecting 
     ["AUTH_SENDER", "noreply@example.com"],
     ["MAIL_KEY", "re_configured"],
   ]);
-  assert.equal(emailTransportConfigured(aliased, secrets), true);
-  await assert.doesNotReject(emailTransportPreflight(aliased, secrets));
-  const conflict: QmConfig = {
-    ...aliased,
-    services: ["core", "auth", "portal"],
-    secretEnv: { ...aliased.secretEnv, portal: { AUTH_EMAIL_FROM: "OTHER_SENDER" } },
-  };
-  assert.throws(() => emailTransportConfigured(conflict, secrets), /would receive env AUTH_EMAIL_FROM from both/);
-  await assert.rejects(emailTransportPreflight(conflict, secrets), /would receive env AUTH_EMAIL_FROM from both/);
+  assert.throws(() => emailTransportConfigured(aliased, secrets), /would receive env AUTH_EMAIL_FROM from both/);
+  await assert.rejects(emailTransportPreflight(aliased, secrets), /would receive env AUTH_EMAIL_FROM from both/);
   const direct = {
     ...CONFIG,
     env: { auth: { AUTH_EMAIL_TRANSPORT: "resend", AUTH_EMAIL_FROM: "noreply@example.com" } },

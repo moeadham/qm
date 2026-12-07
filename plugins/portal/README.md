@@ -100,8 +100,7 @@ next sign-in retries, so the provisioner must answer repeated calls for a tenant
 same key. A self-served workspace carries `deploymentModelKey: false`, so it never falls
 back to the deployment's model key: without a key of its own its model calls fail. Core
 refuses to start with `WORKSPACE_PROVISIONER_URL` alongside deployment-wide model provider
-credentials (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`,
-`CLAUDE_AUTH_CREDENTIAL`, `CODEX_AUTH_CREDENTIAL`).
+credentials (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`).
 
 When `PORTAL_TRUSTED_OIDC_LABEL` is explicitly set, successful trusted sign-in
 makes the portal remember the configured issuer in a

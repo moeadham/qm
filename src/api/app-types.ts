@@ -669,7 +669,7 @@ export interface App {
   pendingContextRequests(source: string): Promise<SurfaceContextRequest[]>;
   fulfillContextRequest(id: string, outcome: { result?: SurfaceContextResult; error?: string }): Promise<boolean>;
   onContextRequestCreated(listener: (request: SurfaceContextRequest) => void): () => void;
-  surfaceMirrored(kind: string): boolean;
+  surfaceServesContext(kind: string): boolean;
   chatSurfaces(): { kind: string; label: string; mark?: string }[];
   holdSurfaceRoom(container: string, source: SurfaceSource, left?: string): Promise<void>;
   ingestSurfaceEvents(

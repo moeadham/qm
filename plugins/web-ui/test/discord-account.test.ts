@@ -29,7 +29,7 @@ test("Settings shows the linked Discord account after the OAuth return and can u
               configured: true,
               linked: true,
               discordId: "123456789012345678",
-              username: "moe",
+              username: "alice",
               linkedAt: Date.UTC(2026, 10, 4),
             }
           : { configured: true, linked: false },
@@ -41,7 +41,7 @@ test("Settings shows the linked Discord account after the OAuth return and can u
     await h.boot();
     await waitFor(() => /Your Discord account is linked/.test(card()?.textContent ?? ""));
     const status = card()!.querySelector<HTMLElement>(".slack-connected[role=status]");
-    assert.match(status?.textContent ?? "", /Your Discord account is linked · @moe · linked .*2026/);
+    assert.match(status?.textContent ?? "", /Your Discord account is linked · @alice · linked .*2026/);
     assert.match(card()!.textContent ?? "", /The QM bot now accepts your messages/);
     assert.equal(new URL(location.href).searchParams.get("discord"), null);
 

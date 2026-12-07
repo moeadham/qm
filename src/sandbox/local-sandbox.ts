@@ -7,7 +7,7 @@ import { readdir, readFile as fsReadFile } from "node:fs/promises";
 import { createKeyedQueue, sleep } from "../util/async.ts";
 import { swallowAs, errMessage } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
-import { commandScript } from "./sandbox-env.ts";
+import { commandScript, workspacePresent } from "./sandbox-env.ts";
 import { createExecProcessSessions, type ExecProcessIo } from "./exec-process-session.ts";
 import { createExecExport, createExecFileOps, posixJoin } from "./exec-file-ops.ts";
 import { dockerContainerNetworks, ensureDockerNetwork, spawnDockerExec, type DockerExec } from "./docker-exec.ts";
@@ -477,12 +477,14 @@ export function createLocalSandbox(opts: LocalSandboxOptions = {}): Sandbox {
       const timeoutSec = execOpts?.timeoutMs ? Math.ceil(execOpts.timeoutMs / 1000) : defaultTimeoutSec;
       await ensureRunning(handle.id);
       const script = commandScript(handle, command);
-      return runAbortable(
-        execOpts?.signal,
-        script,
-        (s) => execRaw(handle.id, s, timeoutSec, execOpts?.signal),
-        (s) => execRaw(handle.id, s, 15),
-        "local-sandbox",
+      return workspacePresent(
+        await runAbortable(
+          execOpts?.signal,
+          script,
+          (s) => execRaw(handle.id, s, timeoutSec, execOpts?.signal),
+          (s) => execRaw(handle.id, s, 15),
+          "local-sandbox",
+        ),
       );
     },
 

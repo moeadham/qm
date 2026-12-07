@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { bootProblems, readConfig, senderAddress } from "../src/config.ts";
+import { bootProblems, readConfig } from "../src/config.ts";
+import { senderAddress } from "../../chassis/src/email-config.ts";
 import { testEnv } from "./helpers.ts";
 
 const problemsFor = (over: Record<string, string | undefined>, isProd = true): string =>

@@ -25,6 +25,7 @@ import type { StagedEnvelope } from "../src/slack/envelope-staging.ts";
 import type { Delivery, TurnRequest, TurnResult } from "../src/types.ts";
 import type { SurfaceContextRequest, SurfaceContextResult } from "../src/reach/reach.ts";
 import type { RunHooks, StoredApprovalView, ToolCallView } from "../src/surfaces/surface-core-client.ts";
+import { APPROVAL_EXPIRED, APPROVAL_REQUESTER_ONLY } from "../src/surfaces/approval-cards.ts";
 import type { KeychainApprovalView } from "../src/credentials/keychain-approval.ts";
 import type { RuntimeDeps } from "../src/api/runtime-config.ts";
 import { buildApp } from "./support/build-app.ts";
@@ -278,7 +279,6 @@ function harness(opts: {
   const prompted = new Set<string>();
   const real = createDiscordCoreClient({
     app: {} as never,
-    blobTransfer: {} as never,
     deliveries: {
       onEnqueue: (listener: () => void) => {
         enqueued.add(listener);
@@ -507,6 +507,26 @@ test("in servers the bot answers mentions in a new thread and ignores unmentione
   assert.equal(turn.deliveryTarget, "800000000000000003");
   assert.equal(turn.text, "@qm summarize this");
   assert.deepEqual(turn.origin, { kind: "human", messageTs: "800000000000000003" });
+});
+
+test("a thread with more history than the turn shows says so in its header", async () => {
+  const h = harness({ result: () => ({ status: "silent" }) });
+  const api = new FakeDiscord();
+  const thread = "800000000000000009";
+  api.channels.set(thread, { id: thread, type: 11, parentId: CHANNEL, ownerId: BOT, guildId: GUILD });
+  api.history.set(
+    thread,
+    Array.from({ length: 20 }, (_, i) => ({
+      ...dm(ALICE, `note ${i}`, String(800000000000000100n + BigInt(i))),
+      channel_id: thread,
+    })),
+  );
+  const { handlers, plugin } = await boot(h, api);
+  handlers.onMessage({ ...dm(ALICE, "and now?"), channel_id: thread, guild_id: GUILD, id: "800000000000000200" });
+  await until(() => h.turns.length === 1, "ambient turn");
+  await new Promise((r) => setTimeout(r, 20));
+  await plugin.stop();
+  assert.match(h.turns[0]!.conversationHeader ?? "", /Discord history is truncated; older messages may be absent\./);
 });
 
 test("a reply in a thread the bot owns is heard without a mention as an ambient turn", async () => {
@@ -1998,7 +2018,7 @@ test("a pending command approval reaches the requester as buttons and only their
 
     handlers.onInteraction(click(`qm:cmd:once:${REQUEST_ID}`, MALLORY, card.channelId, card.id));
     await until(() => api.ephemeral.length === 1, "refusal note");
-    assert.equal(api.ephemeral[0], "Only the person who asked can approve or deny this.");
+    assert.equal(api.ephemeral[0], APPROVAL_REQUESTER_ONLY);
     assert.equal(h.turns.length, 1);
 
     handlers.onInteraction(click(`qm:cmd:once:${REQUEST_ID}`, ALICE, card.channelId, card.id));
@@ -2111,6 +2131,40 @@ test("credential and app access requests arrive as buttons that record the owner
   );
 });
 
+test("a command too long to show in one Discord message offers only Deny and links to the web conversation", async () => {
+  linkBoth();
+  const command = `printf '${"x".repeat(2_100)}'`;
+  const h = harness({
+    approvals: { [REQUEST_ID]: { ...storedApproval(`discord:dm:${DM}`), command, sessionId: "sess-1" } },
+  });
+  h.queue.push(
+    queued(
+      "approval-row",
+      { type: "principal", target: "alice@example.com", commandApprovalId: REQUEST_ID },
+      "Approval needed",
+      `command-approval:${REQUEST_ID}:5`,
+    ),
+  );
+  const api = new FakeDiscord();
+  try {
+    const { plugin } = await boot(h, api);
+    await until(() => h.deliveriesAcked.length === 1, "approval card");
+    await plugin.stop();
+  } finally {
+    installPrincipalLinks(null);
+  }
+  const card = api.sent.find((m) => m.buttons?.length)!;
+  assert.deepEqual(
+    card.buttons!.map((b) => b.id),
+    [`qm:cmd:deny:${REQUEST_ID}`],
+  );
+  assert.ok(card.content.length <= 2_000);
+  assert.match(
+    card.content,
+    /too long to show in Discord\. Open \[this conversation in QM\]\(<https:\/\/qm\.example\.com\/s\/sess-1>\)/,
+  );
+});
+
 function storedApproval(threadRef: string): StoredApprovalView {
   return {
     requestId: REQUEST_ID,
@@ -2193,7 +2247,7 @@ test("Allow and Deny clicked together decide once; the second click is told it w
 
   assert.equal(h.turns.length, 1);
   assert.deepEqual(h.turns[0]!.approval, { requestId: REQUEST_ID, approved: true, scope: "once" });
-  assert.deepEqual(api.ephemeral, ["That approval was already decided or has expired."]);
+  assert.deepEqual(api.ephemeral, [APPROVAL_EXPIRED]);
 });
 
 function modelCommand(user: string, channelId: string, name?: string, autocomplete = false): APIInteraction {
@@ -2223,7 +2277,7 @@ async function subscribedApp(provider: "openai" | "anthropic") {
     refreshToken: "synthetic-refresh",
     expiresAt: Date.now() + 3_600_000,
   });
-  await built.config.setPersonalModelAuth("alice@example.com", true, provider);
+  await built.config.setPersonalModelAuth("alice@example.com", true);
   const runtime: RuntimeDeps = {
     config: built.config,
     userModelCredentials: built.userModelCredentials,
@@ -2266,7 +2320,10 @@ test("/qm model in a DM sets only this conversation's session, from the user's C
     assert.equal((await built.sessions.getByThread(threadRef))?.runtime?.modelId, "codex/gpt-5.6-sol");
     assert.equal(await built.config.getRuntimeSelectionDurable("personal:alice@example.com" as never), null);
     assert.match(await answer("claude-sonnet-5"), /I don't have a model called "claude-sonnet-5" for you here/);
-    assert.match(await answer("default"), /uses the default model again/);
+    const pinned = await answer("default");
+    const pinnedModel = (await built.sessions.getByThread(threadRef))?.runtime?.modelId;
+    assert.match(pinned, /, the current default\. It keeps \*\*.+\*\* if the default changes later\.$/);
+    assert.notEqual(pinnedModel, undefined);
     assert.notEqual((await built.sessions.getByThread(threadRef))?.runtime?.modelId, "codex/gpt-5.6-sol");
     assert.equal(
       await answer("codex/gpt-5.6-sol", "500000000000000009"),
@@ -2438,7 +2495,7 @@ test("/qm model with no name walks provider and model dropdowns and saves the pi
       api.replies.at(-1)!.buttons?.map((b) => b.id),
       ["qm:model:default", "qm:model:cancel"],
     );
-    assert.match((await pickerClick("qm:model:default")).content, /uses the default model again/);
+    assert.match((await pickerClick("qm:model:default")).content, /the current default\. It keeps/);
     assert.notEqual((await built.sessions.getByThread(threadRef))?.runtime?.modelId, "codex/gpt-5.6-sol");
     assert.equal((await pickerClick("qm:model:cancel")).content, "No change.");
   } finally {
@@ -2525,7 +2582,8 @@ test("the watcher waits for a fresh run's starter to record its status message, 
     runs: {
       onTerminal: () => {},
       activeSessionIds: async () => [...runs.keys(), "slack:C1"],
-      activeForThread: async (id: string) => runs.get(id) ?? null,
+      activeForThreads: async (ids: string[]) =>
+        new Map(ids.flatMap((id) => (runs.has(id) ? [[id, runs.get(id)]] : []))),
     },
   } as never);
 

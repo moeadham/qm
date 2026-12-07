@@ -28,7 +28,7 @@ export async function moveGatewayDefaultsToProvider(
   const uniqueIds = [...new Set([baseId, ...purposes.flatMap((selection) => (selection ? [selection.modelId] : []))])];
   const onGatewayFlags = await Promise.all(
     uniqueIds.map(async (id) => {
-      const model = resolveModel(routes.servedId(id));
+      const model = resolveModel(await routes.servedId(id));
       return !!model && !!(await routes.companyGateway(model))?.models[model.id];
     }),
   );

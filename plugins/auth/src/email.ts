@@ -1,40 +1,5 @@
-import { createTransport } from "nodemailer";
 import { escapeHtml } from "../../chassis/src/http.ts";
-import { resendMailer, type Mailer, type OutgoingEmail } from "../../chassis/src/resend.ts";
-import { emailConfigured, type EmailConfig } from "../../chassis/src/email-config.ts";
-
-const SMTP_TIMEOUT_MS = 15_000;
-
-function smtpMailer(cfg: EmailConfig): Mailer {
-  const { host, port, username, password, tls } = cfg.smtp;
-  const transport = createTransport({
-    host,
-    port,
-    secure: tls === "implicit",
-    requireTLS: tls === "starttls",
-    ignoreTLS: tls === "none",
-    auth: { user: username, pass: password },
-    connectionTimeout: SMTP_TIMEOUT_MS,
-    greetingTimeout: SMTP_TIMEOUT_MS,
-    socketTimeout: SMTP_TIMEOUT_MS,
-  });
-  return {
-    async send(message) {
-      const info = await transport.sendMail({
-        from: cfg.emailFrom,
-        ...message,
-        textEncoding: "base64",
-        headers: { "Auto-Submitted": "auto-generated" },
-      });
-      return info.response;
-    },
-  };
-}
-
-export function mailerFor(cfg: EmailConfig): Mailer | null {
-  if (!emailConfigured(cfg)) return null;
-  return cfg.transport === "smtp" ? smtpMailer(cfg) : resendMailer(cfg.resendApiKey, cfg.emailFrom);
-}
+import type { OutgoingEmail } from "../../chassis/src/resend.ts";
 
 export function renderSignInEmail(args: {
   to: string;

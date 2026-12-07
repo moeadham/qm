@@ -20,6 +20,8 @@ import { reconcileProcesses } from "../../processes/reconcile.ts";
 import { leaseLapsed } from "../../runs/run-store.ts";
 import { finishProcessCredentials } from "../../credentials/execute-files.ts";
 import type { SkillResolution } from "../../skills/skill-store.ts";
+import type { Item } from "../../sessions/items.ts";
+import { firedByPoll } from "../../triggers/run-trigger.ts";
 import { createTurnSkills } from "../../skills/turn-skills.ts";
 import { errMessage, swallow, swallowAs } from "../../util/errors.ts";
 import { sleep } from "../../util/async.ts";
@@ -57,6 +59,7 @@ export interface TurnSandboxContext {
   transferId: string;
   swarmSandboxId: string | undefined;
   turnSessionKey: string;
+  strictReadOnly: boolean;
   connectorEnv: Record<string, string>;
   egressTokenForTurn: string | undefined;
   egressTokenForPolicy: (policy: Resolution["egress"]) => Promise<string | undefined>;
@@ -347,6 +350,7 @@ export function createTurnSandboxes(ctx: TurnSandboxContext) {
     transferId,
     swarmSandboxId,
     turnSessionKey,
+    strictReadOnly,
     connectorEnv,
     egressTokenForTurn,
     openResourceAccess,
@@ -450,6 +454,21 @@ export function createTurnSandboxes(ctx: TurnSandboxContext) {
     if (opening) await assertDefaultUsable(handle.resourceId ?? boundSandboxId);
     return handle;
   };
+  let earlyWake: Promise<void> | undefined;
+  const wakeComputerEarly = (items: Item[]): Promise<void> => {
+    if (earlyWake || strictReadOnly || session.ephemeral || firedByPoll(input)) return earlyWake ?? Promise.resolve();
+    if (
+      !items.some(
+        (e) => e.kind === "ToolCall" && e.tool !== "skill" && !(e.tool === "skills" && e.body.action === "read"),
+      )
+    )
+      return Promise.resolve();
+    earlyWake = (async () => {
+      if (boundSandboxId || (await deps.sandboxResources?.resolve(memoryScopeId)) !== null)
+        void provision(true).catch(swallowAs("orchestrator: eager provision", undefined));
+    })();
+    return earlyWake;
+  };
   const writableScopeId = resolution.writableScopeId;
   const { accessResource, usableResources, jobComputerPlan } = createTurnSandboxAccess({
     deps,
@@ -528,6 +547,7 @@ export function createTurnSandboxes(ctx: TurnSandboxContext) {
     turnDefault,
     workdir: isolation?.workdir,
     provision,
+    wakeComputerEarly,
     provisionScratch,
     provisionJobComputer,
     provisionJobSandbox,

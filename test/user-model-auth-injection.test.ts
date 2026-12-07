@@ -57,12 +57,14 @@ test("user model credential store round-trips api key and oauth per user+provide
   const oai = await store.get("u1", "openai");
   assert.equal(oai?.kind, "oauth");
 
-  const derived = await store.derivedOAuth("u1", "openai");
-  assert.equal(derived?.accessToken, "acc");
-  assert.equal(derived?.idToken, fakeIdToken("acct_1"));
-  assert.equal(derived?.accountId, "acct_1");
-  assert.ok(!("refreshToken" in (derived ?? {})));
-  assert.equal(await store.derivedOAuth("stranger", "openai"), null);
+  const derived = await store.login("u1", "openai");
+  assert.ok(typeof derived === "object");
+  assert.equal(derived.accessToken, "acc");
+  assert.equal(derived.idToken, fakeIdToken("acct_1"));
+  assert.equal(derived.accountId, "acct_1");
+  assert.equal(derived.refreshable, true);
+  assert.ok(!("refreshToken" in derived));
+  assert.equal(await store.login("stranger", "openai"), undefined);
 
   assert.deepEqual(await store.connections("u1"), [
     { provider: "anthropic", kind: "apikey" },
@@ -81,7 +83,7 @@ test("user model credential store round-trips api key and oauth per user+provide
 
   await store.setApiKey("u1", "openai", "sk-oai-xyz");
   assert.equal((await store.get("u1", "openai"))?.kind, "apikey");
-  assert.equal(await store.derivedOAuth("u1", "openai"), null);
+  assert.equal(await store.login("u1", "openai"), undefined);
   await store.setOAuth("u1", "openai", { accessToken: "acc2", idToken: fakeIdToken("acct_1") });
   assert.equal((await store.get("u1", "openai"))?.kind, "oauth");
 
@@ -128,13 +130,14 @@ test("stale subscription tokens refresh once (single-flight) inside the keychain
     accountId: "acct_1",
     expiresAt: Date.now() - 1_000,
   });
-  const [a, b] = await Promise.all([store.derivedOAuth("u1", "openai"), store.derivedOAuth("u1", "openai")]);
+  const [a, b] = await Promise.all([store.login("u1", "openai"), store.login("u1", "openai")]);
   assert.equal(refreshCalls, 1);
-  assert.equal(a?.accessToken, "acc-1");
-  assert.equal(b?.accessToken, "acc-1");
-  assert.equal(a?.idToken, fakeIdToken("acct_1"));
-  assert.equal(a?.accountId, "acct_1");
-  assert.equal((await store.derivedOAuth("u1", "openai"))?.accessToken, "acc-1");
+  assert.ok(typeof a === "object" && typeof b === "object");
+  assert.equal(a.accessToken, "acc-1");
+  assert.equal(b.accessToken, "acc-1");
+  assert.equal(a.idToken, fakeIdToken("acct_1"));
+  assert.equal(a.accountId, "acct_1");
+  assert.deepEqual(await store.login("u1", "openai"), a);
   assert.equal(refreshCalls, 1);
 });
 
@@ -193,15 +196,19 @@ test("routing: Astra uses the connected Codex subscription and cannot fall back 
   assert.equal(resolveIndividualAuthRouting(oauth("anthropic"), null, "gpt-6-astra"), null);
 });
 
-test("a subscription login that cannot refresh fails the turn as retryable instead of as a disconnect", async () => {
+test("a subscription login the store says needs reconnecting fails the turn without spending retries", async () => {
   for (const provider of ["anthropic", "openai"] as const) {
     const credentials = {
       get: async (_userId: string, wanted: string) => (wanted === provider ? oauth(provider) : null),
-      derivedOAuth: async () => null,
+      login: async () => "reconnect",
     } as unknown as UserModelCredentialStore;
     await assert.rejects(
-      loadPersonalModelAuth(credentials, "U1", provider, undefined),
-      (error: unknown) => error instanceof ProviderTurnError && error.code === "auth" && error.retryable,
+      loadPersonalModelAuth(credentials, "U1", undefined),
+      (error: unknown) =>
+        error instanceof ProviderTurnError &&
+        error.code === "auth" &&
+        !error.retryable &&
+        /needs reconnecting/.test(error.message),
     );
   }
 });

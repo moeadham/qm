@@ -5,6 +5,7 @@ import { icon } from "./icons";
 import "./slack-account.css";
 import "./discord-account.css";
 import { withBase } from "./core-bridge";
+import { reportHandledError } from "./browser-errors";
 
 interface DiscordLinkStatus {
   configured: boolean;
@@ -89,10 +90,10 @@ export class DiscordAccount extends LitElement {
         cache: "no-store",
         signal: AbortSignal.timeout(10_000),
       });
-      if (!response.ok) return;
+      if (!response.ok) throw new Error(`Discord link status unavailable (HTTP ${response.status})`);
       this.status = (await response.json()) as DiscordLinkStatus;
-    } catch {
-      return;
+    } catch (error) {
+      reportHandledError("discord_account_status", error);
     }
   }
 
@@ -143,7 +144,7 @@ export class DiscordAccount extends LitElement {
           ? html`<div class="slack-connected" role="status">
               ${icon(Check, 14)}<span>Your Discord account is linked${detail ? ` · ${detail}` : ""}</span>
               <button
-                class="btn mc-quiet-danger"
+                class="kc-text-action danger"
                 type="button"
                 ?disabled=${this.busy}
                 @click=${() => void this.unlink()}

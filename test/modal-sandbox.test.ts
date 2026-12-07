@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { createModalSandbox, type StoredModalSandbox } from "../src/sandbox/modal-sandbox.ts";
 import { sandboxScopeName } from "../src/sandbox/exec-sandbox-base.ts";
 import { instrumentedSnapshotStore } from "./support/snapshot-stores.ts";
-import { supportsBlobStaging, supportsProcessSessions } from "../src/sandbox/sandbox.ts";
+import { SandboxRecoveredError, supportsBlobStaging, supportsProcessSessions } from "../src/sandbox/sandbox.ts";
 import { type DurableMap } from "../src/persistence/durable-map.ts";
 import { createMemoryBlobTransferStore } from "../src/persistence/blob-transfer.ts";
 import { scopeId } from "../src/types.ts";
@@ -425,7 +425,9 @@ test("computerStatus never provisions a sandbox", async () => {
 test("a scratch sandbox that dies mid-turn is revived as scratch, not as a durable scope sandbox", async () => {
   const h = await sandbox.provision(scope, { scratch: { key: "job-revive" } });
   fake.terminateAllRunning();
-  const r = await sandbox.run(h, "echo scratch-back");
+  await assert.rejects(sandbox.run(h, "echo scratch-back"), SandboxRecoveredError);
+  const again = await sandbox.provision(scope, { scratch: { key: "job-revive" } });
+  const r = await sandbox.run(again, "echo scratch-back");
   assert.equal(r.stdout.trim(), "scratch-back");
   assert.equal(fake.createdCount(scopeName()), 0, "the revived box must not claim the scope name");
   assert.equal(fake.totalCreated(), 2);
@@ -1228,10 +1230,12 @@ test("a computer's memory size reaches every Modal create, and a resize restart 
   });
   const h = await s.provision(scope, { memoryGb: 4 });
   fake.terminate(h.id);
-  assert.equal((await s.run(h, "true")).code, 0);
+  await assert.rejects(s.run(h, "true"), SandboxRecoveredError);
+  const again = await s.provision(scope, { memoryGb: 4 });
+  assert.equal((await s.run(again, "true")).code, 0);
   await s.restartComputer!(scope, 8);
   await assert.rejects(s.restartComputer!(scope, 999), /largest worker/);
-  assert.equal((await s.run(h, "true")).code, 0);
+  assert.equal((await s.run(again, "true")).code, 0);
   assert.deepEqual(sizes, [4, 4, 8, 999, 8]);
   assert.equal(s.profile.sizesMemory, true);
 });

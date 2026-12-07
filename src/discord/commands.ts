@@ -164,10 +164,12 @@ async function modelAnswer(
   if (!found) return MODEL_AFTER_FIRST_MESSAGE;
   const { menu } = found;
   const result = await core.setModel(principal, threadRef, query.trim());
-  if (result.ok)
-    return result.choice
-      ? `Done. This conversation now uses **${plainLabel(menu, result.choice.modelId)}**.`
-      : "Done. This conversation uses the default model again.";
+  if (result.ok) {
+    const label = plainLabel(menu, result.choice.modelId);
+    return result.isDefault
+      ? `Done. This conversation now uses **${label}**, the current default. It keeps **${label}** if the default changes later.`
+      : `Done. This conversation now uses **${label}**.`;
+  }
   if (result.error === "model_unavailable")
     return `I don't have a model called "${safeClip(query, 80)}" for you here. Start typing in \`/qm model name:\` to see your options.`;
   if (result.error === "model_ambiguous")

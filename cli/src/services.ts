@@ -20,17 +20,6 @@ export function serviceHost(name: string): string {
 export const runnableServices = (names: readonly DeclaredServiceName[]): ServiceName[] =>
   [...new Set(names.map(serviceHost))].filter(isServiceName);
 
-export const EMAIL_ENV_NAMES = [
-  "AUTH_EMAIL_TRANSPORT",
-  "AUTH_EMAIL_FROM",
-  "RESEND_API_KEY",
-  "SMTP_HOST",
-  "SMTP_PORT",
-  "SMTP_TLS",
-  "SMTP_USERNAME",
-  "SMTP_PASSWORD",
-] as const;
-
 export function hostedServiceEnv(
   services: readonly DeclaredServiceName[],
   env: Partial<Record<DeclaredServiceName, Record<string, string>>>,
@@ -55,6 +44,15 @@ export function virtualServiceEnv(
   env: Partial<Record<DeclaredServiceName, Record<string, string>>>,
 ): Record<string, string> {
   return Object.assign({}, ...services.filter(isVirtualService).map((s) => env[s] ?? {}));
+}
+
+export function runtimeServiceEnv(
+  services: readonly DeclaredServiceName[],
+  env: Partial<Record<DeclaredServiceName, Record<string, string>>>,
+  host: string,
+): Record<string, string> {
+  const hosted = hostedServiceEnv(services, env, host);
+  return host === "core" ? { ...virtualServiceEnv(services, env), ...hosted } : hosted;
 }
 
 const RESERVED_CONTAINER_NAMES: readonly string[] = [...SERVICE_NAMES, ...VIRTUAL_SERVICE_NAMES, "pg", "sandbox"];

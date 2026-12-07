@@ -69,15 +69,16 @@ export async function startQm(
   const tenant = await bindBootTenant(() => readBootTenant(config.databaseUrl!));
   const slackConfig = slackPluginConfigFromEnv(env);
   const discordConfig = discordConfigFromEnv(env);
-  assertOneChatPlatform(
-    discordConfig,
-    Boolean(
-      slackConfig ||
-      env.QM_SLACK_SERVICE_URL ||
-      slackAccountConfigsFromEnv(env).length ||
-      (await inBootTenant(tenant, () => built.slackInstallation.get())),
-    ),
-  );
+  if (discordConfig && tenant)
+    assertOneChatPlatform(
+      discordConfig,
+      Boolean(
+        slackConfig ||
+        env.QM_SLACK_SERVICE_URL ||
+        slackAccountConfigsFromEnv(env).length ||
+        (await inBootTenant(tenant, () => built.slackInstallation.get())),
+      ),
+    );
   let slackEnvironmentState: "absent" | "configured" | "partial" =
     env.SLACK_BOT_TOKEN || env.SLACK_APP_TOKEN ? "partial" : "absent";
   if (slackConfig) slackEnvironmentState = "configured";

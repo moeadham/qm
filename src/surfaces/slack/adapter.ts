@@ -71,6 +71,7 @@ export function createSlackSurface(deps: {
     label: "Slack",
     capabilities: {
       mirrored: true,
+      servesContext: true,
       liveReplies: true,
       nativeActor: true,
       externalParticipants: true,

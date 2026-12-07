@@ -47,6 +47,7 @@ export function createGenericChatSurface(deps: {
     ...(deps.mark ? { mark: deps.mark } : {}),
     capabilities: {
       mirrored: true,
+      servesContext: true,
       liveReplies: false,
       nativeActor: true,
       externalParticipants: false,

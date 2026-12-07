@@ -478,12 +478,27 @@ test("a one-off dropped connection is retried without touching the sandbox", asy
   assert.deepEqual(events, []);
 });
 
-test("gateway refusals and deleted sandboxes are never treated as stuck", async () => {
+test("a sandbox whose exec channel keeps refusing connections is rebooted before the command runs", async () => {
   const { events, s } = recording();
   const h = await s.provision(scope);
   fake.fail502(h.id);
-  await assert.rejects(s.run(h, "echo ignored"), /non-101/);
 
+  await assert.rejects(s.run(h, ledger), (e: Error) => {
+    assert.ok(e instanceof SandboxRecoveredError);
+    assert.match(e.message, /QM rebooted it/);
+    return true;
+  });
+  assert.equal(await s.readFile(h, "ledger"), null);
+  assert.deepEqual(fake.restarts(), [h.id]);
+  assert.deepEqual(
+    events.map((e) => e.code),
+    ["sandbox_rebooted"],
+  );
+});
+
+test("a deleted sandbox is never recreated or recovered", async () => {
+  const { events, s } = recording();
+  const h = await s.provision(scope);
   await s.destroyScope!(scope);
   await assert.rejects(s.run(h, "echo ignored"), /script not submitted/);
   assert.ok(!fake.names().includes(h.id), "a deleted sandbox is not recreated");
@@ -498,6 +513,7 @@ test("a sandbox still stuck after a reboot is rolled back to its checkpoint", as
   await s.teardown(h);
   await s.writeFile(h, "keep.txt", "after\n");
   fake.wedge(h.id, "restore");
+  fake.unhealthy(h.id, "disk unreachable");
 
   await assert.rejects(
     s.run(h, "cat keep.txt"),
@@ -518,6 +534,7 @@ for (const checkpointed of [false, true]) {
     await s.writeFile(h, "keep.txt", "lost\n");
     if (checkpointed) await s.teardown(h);
     fake.wedge(h.id);
+    fake.unhealthy(h.id, "disk unreachable");
 
     await assert.rejects(s.run(h, "echo ignored"), /replaced it with a fresh computer; its files were lost/);
     assert.deepEqual(
@@ -526,7 +543,9 @@ for (const checkpointed of [false, true]) {
     );
     assert.match(
       events[0]!.message,
-      checkpointed ? /still failing after restoring checkpoint v1/ : /no checkpoint to restore/,
+      checkpointed
+        ? /still failing after restoring checkpoint v1 \(.*no test command succeeded within 1ms\)/
+        : /no checkpoint to restore/,
     );
     const fresh = await s.provision(scope);
     assert.equal(await s.readFile(fresh, "keep.txt"), null);
@@ -540,8 +559,15 @@ test("a sandbox that sticks again soon after a recovery is not recovered in a lo
   fake.wedge(h.id, "restart");
   await assert.rejects(s.run(h, "echo first"), /rebooted it/);
   fake.wedge(h.id, "restart");
-  await assert.rejects(s.run(h, "echo second"), /\(script not submitted\): WebSocket error: TypeError$/);
+  await assert.rejects(s.run(h, "echo second"), (e: Error) => {
+    assert.ok(!(e instanceof SandboxRecoveredError));
+    assert.match(e.message, /\(script not submitted\): WebSocket error: TypeError\. /);
+    assert.match(e.message, /skipped automatic recovery .* in the last 10 minutes; restart the computer/);
+    return true;
+  });
   assert.deepEqual(fake.restarts(), [h.id]);
+  assert.match((await s.restartComputer!(scope)) ?? "", /rebooted it/);
+  assert.deepEqual(fake.restarts(), [h.id, h.id]);
 });
 
 test("concurrent commands that hit a stuck sandbox reboot it once", async () => {
@@ -566,10 +592,47 @@ test("a requested restart reboots the sprite and says so without recording a fau
   assert.equal((await s.run(h, "echo back")).stdout.trim(), "back");
 });
 
-test("a requested restart that cannot bring a wedged sandbox back replaces it", async () => {
+test("a requested restart whose reboot succeeds returns without rolling back or replacing", async () => {
+  const { events, s } = recording();
+  const h = await s.provision(scope);
+  await s.writeFile(h, "keep.txt", "kept\n");
+  await s.teardown(h);
+  fake.wedge(h.id);
+  fake.unhealthy(h.id, "disk unreachable");
+  const note = await s.restartComputer!(scope, 4);
+  assert.match(note ?? "", /^QM rebooted it/);
+  assert.deepEqual(fake.restarts(), [h.id]);
+  assert.deepEqual(fake.checkpoints(h.id), ["v1"]);
+  assert.deepEqual(fake.resources(h.id), { limitMB: 4096 });
+  assert.deepEqual(events, []);
+  assert.ok(fake.names().includes(h.id));
+});
+
+test("a stuck sandbox whose health check reports no fault is rebooted but never rolled back or replaced", async () => {
+  const { events, s } = recording();
+  const h = await s.provision(scope);
+  await s.writeFile(h, "keep.txt", "kept\n");
+  await s.teardown(h);
+  fake.wedge(h.id);
+  await assert.rejects(
+    s.run(h, "echo ignored"),
+    /still failing after a reboot.*the health check reports healthy, not unhealthy, so nothing was rolled back or replaced/s,
+  );
+  assert.deepEqual(fake.restarts(), [h.id]);
+  assert.deepEqual(fake.checkpoints(h.id), ["v1"]);
+  assert.ok(fake.names().includes(h.id));
+  assert.deepEqual(
+    events.map((e) => e.code),
+    ["recovery_failed"],
+  );
+});
+
+test("a requested restart that the provider refuses on a faulted sandbox replaces it", async () => {
   const { events, s } = recording();
   const h = await s.provision(scope);
   fake.wedge(h.id);
+  fake.refuseRestart(h.id);
+  fake.unhealthy(h.id, "disk unreachable");
   const note = await s.restartComputer!(scope);
   assert.match(note ?? "", /replaced it with a fresh computer/);
   assert.deepEqual(
@@ -585,6 +648,7 @@ test("another turn's handle to a replaced sandbox fails as reset instead of runn
   const turnA = await s.provision(scope);
   const turnB = await s.provision(scope);
   fake.wedge(turnA.id);
+  fake.unhealthy(turnA.id, "disk unreachable");
   await assert.rejects(s.run(turnA, "echo a"), SandboxRecoveredError);
 
   await assert.rejects(s.run(turnB, "echo b"), (e: Error) => {
@@ -613,6 +677,8 @@ test("a replaced sprite comes back live and egress-bound for another core that a
   const before = await coreB.provision(scope, { egressToken });
   await coreB.teardown(before);
   fake.wedge(before.id);
+  fake.refuseRestart(before.id);
+  fake.unhealthy(before.id, "disk unreachable");
 
   await coreA.restartComputer!(scope);
   assert.deepEqual(fake.policy(before.id), [{ domain: "proxy.example.com", action: "allow" }]);
@@ -644,6 +710,7 @@ test("a recovery whose replacement also fails names every step and records the f
   const { events, s } = recording();
   const h = await s.provision(scope);
   fake.wedge(h.id);
+  fake.unhealthy(h.id, "disk unreachable");
   for (let i = 0; i < 6; i++) fake.failNext(500, { match: (c) => c.method === "DELETE" });
   await assert.rejects(
     s.run(h, "echo ignored"),

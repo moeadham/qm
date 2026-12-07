@@ -629,7 +629,7 @@ test("company runtime reads exclude personal-only models without changing the re
   const srv = start({ anthropicApiKey: undefined, openaiApiKey: undefined });
   try {
     await srv.built.userModelCredentials.setApiKey("alice", "openai", "synthetic-openai");
-    await srv.built.config.setPersonalModelAuth("alice", true, "openai");
+    await srv.built.config.setPersonalModelAuth("alice", true);
     const url = `${srv.base}/v1/runtime-config?principalId=alice&scopeId=personal%3Aalice`;
     const personal = (await (await fetch(url)).json()) as { models: string[] };
     assert.ok(personal.models.includes("gpt-5.6-terra"));

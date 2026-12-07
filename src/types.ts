@@ -425,6 +425,7 @@ export type TurnOrigin =
       screenData?: string;
       destination?: Destination;
       fire?: true;
+      resumesOwnersTask?: true;
     }
   | { kind: "direct"; id?: string };
 

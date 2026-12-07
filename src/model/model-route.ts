@@ -8,16 +8,21 @@ import {
   defaultModel,
   getRequiredModel,
   modelDisplayName,
-  CODEX_SUBSCRIPTION_PROVIDER,
   personalModelId,
   resolveModel,
 } from "./pi-models.ts";
-import { isClaudeSubscriptionToken } from "./claude-subscription.ts";
 import type { RuntimeChoice } from "../agent/agent.ts";
 import { baseModelProviders, configuredModel, type Config } from "../config.ts";
 import { swallow } from "../util/errors.ts";
+import { ProviderTurnError } from "../core/turn-error.ts";
 
 export type ModelBilling = "model_gateway" | "org_key" | "personal_account";
+export type LoginState = "refreshable" | "static" | "reconnect";
+
+export interface ProviderLogins {
+  keys: ProviderKeys;
+  logins: Record<string, LoginState>;
+}
 
 export interface ModelRoute {
   modelId: string;
@@ -25,6 +30,7 @@ export interface ModelRoute {
   keys: ProviderKeys;
   gateway?: ModelGatewayTransportConfig;
   billing: ModelBilling;
+  login?: LoginState;
 }
 
 const BILLING_LABELS: Record<ModelBilling, string> = {
@@ -42,12 +48,6 @@ export function routeLabel(route: Pick<ModelRoute, "modelId" | "billing">): stri
   return `${modelDisplayName(route.modelId)} (billed to ${BILLING_LABELS[route.billing]})`;
 }
 
-export function servesRefreshableLogin(route: Pick<ModelRoute, "model" | "keys" | "billing">): boolean {
-  const provider = String(route.model.provider);
-  const key = route.billing === "model_gateway" ? undefined : route.keys[provider];
-  return provider === CODEX_SUBSCRIPTION_PROVIDER ? !!key : provider === "anthropic" && isClaudeSubscriptionToken(key);
-}
-
 export function resolveConfiguredModelId(configured: string | undefined, defaultModelId?: string): string {
   for (const candidate of [configured, defaultModelId]) {
     if (!candidate) continue;
@@ -62,12 +62,13 @@ export interface ModelRouteOptions {
   defaultModelId?: string;
   resolveBaseModelId?: () => string | undefined;
   resolveFallbackRuntime?: () => RuntimeChoice | undefined;
-  companyModelId?: (id: string, keys: ProviderKeys) => string;
+  companyModelId?: (id: string, company: ProviderLogins) => string;
   apiKey?: string;
   openaiApiKey?: string;
   openrouterApiKey?: string;
   modelGateway?: ModelGatewayTransportConfig;
   resolveProviderKeys?: () => Promise<ProviderKeys>;
+  resolveLogins?: () => Promise<ProviderLogins>;
   ownProviders?: () => Promise<ReadonlySet<string>>;
 }
 
@@ -87,11 +88,15 @@ export interface ModelRoutes {
   readonly gateway?: ModelGatewayTransportConfig;
   baseModelId(): string;
   utilityModelId(override?: string): string;
-  servedId(id: string, personalKeys?: ProviderKeys): string;
-  route(modelId: string, personalKeys?: ProviderKeys): Promise<ModelRoute>;
+  servedId(id: string, personalKeys?: ProviderKeys): Promise<string>;
+  route(modelId: string, personalKeys?: ProviderKeys, personalLogin?: LoginState): Promise<ModelRoute>;
   companyGateway(model: { id: string; provider: unknown }): Promise<ModelGatewayTransportConfig | undefined>;
   servable(route: ModelRoute): ModelRoute | undefined;
-  session(session: { runtime?: { modelId?: string }; providerKeys?: ProviderKeys }): Promise<ModelRoute>;
+  session(session: {
+    runtime?: { modelId?: string };
+    providerKeys?: ProviderKeys;
+    providerLogin?: LoginState;
+  }): Promise<ModelRoute>;
   utility(modelId?: string): Promise<ModelRoute | undefined>;
   fallback(
     fromModelIds: ReadonlySet<string>,
@@ -108,33 +113,58 @@ export function createModelRoutes(opts: ModelRouteOptions = {}): ModelRoutes {
         ...(opts.openaiApiKey ? { openai: opts.openaiApiKey } : {}),
         ...(opts.openrouterApiKey ? { openrouter: opts.openrouterApiKey } : {}),
       };
-  const companyKeys = async (): Promise<ProviderKeys> => ({
-    ...staticKeys,
-    ...(await opts.resolveProviderKeys?.()),
-  });
-  const companyServedId = (id: string, keys: ProviderKeys = {}) =>
-    opts.companyModelId ? opts.companyModelId(id, keys) : id;
-  const servedId = (id: string, personalKeys?: ProviderKeys) =>
-    personalKeys ? personalModelId(id, personalKeys) : companyServedId(id);
+  const companyKeys = async (): Promise<ProviderLogins> => {
+    const [provided, resolved] = await Promise.all([opts.resolveProviderKeys?.(), opts.resolveLogins?.()]);
+    const logins = resolved?.logins ?? {};
+    const keys: ProviderKeys = { ...staticKeys, ...provided, ...resolved?.keys };
+    for (const provider of Object.keys(logins)) if (logins[provider] === "reconnect") delete keys[provider];
+    return { keys, logins };
+  };
+  const companyServedId = (id: string, company: ProviderLogins) =>
+    opts.companyModelId ? opts.companyModelId(id, company) : id;
+  const servedId = async (id: string, personalKeys?: ProviderKeys) =>
+    personalKeys ? personalModelId(id, personalKeys) : companyServedId(id, await companyKeys());
   const companyGateway = async (model: { id: string; provider: unknown }) => {
     if (!opts.modelGateway?.models[model.id] || isGatewayModelId(model.id)) return opts.modelGateway;
     return (await opts.ownProviders?.())?.has(String(model.provider)) ? undefined : opts.modelGateway;
   };
-  const route = async (requestedId: string, personalKeys?: ProviderKeys): Promise<ModelRoute> => {
+  const resolve = async (
+    requestedId: string,
+    personalKeys?: ProviderKeys,
+    personalLogin?: LoginState,
+  ): Promise<ModelRoute> => {
     const modelId = personalKeys ? personalModelId(requestedId, personalKeys) : requestedId;
-    const keys = personalKeys ?? (await companyKeys());
-    const model = getRequiredModel(personalKeys ? modelId : companyServedId(modelId, keys), !personalKeys);
+    const company = personalKeys ? undefined : await companyKeys();
+    const keys = personalKeys ?? company!.keys;
+    const model = getRequiredModel(personalKeys ? modelId : companyServedId(modelId, company!), !personalKeys);
     const gateway = personalKeys ? undefined : await companyGateway(model);
+    const viaGateway = !!modelGatewayRequest(gateway, model);
+    let login = personalLogin;
+    if (!personalKeys) login = viaGateway ? undefined : company!.logins[String(model.provider)];
     return {
       modelId,
       model,
       keys,
       ...(gateway ? { gateway } : {}),
-      billing: modelBilling(!!modelGatewayRequest(gateway, model), !!personalKeys),
+      billing: modelBilling(viaGateway, !!personalKeys),
+      ...(login ? { login } : {}),
     };
   };
+  const route = async (
+    requestedId: string,
+    personalKeys?: ProviderKeys,
+    personalLogin?: LoginState,
+  ): Promise<ModelRoute> => {
+    const resolved = await resolve(requestedId, personalKeys, personalLogin);
+    if (resolved.login !== "reconnect") return resolved;
+    const name = resolved.model.provider === "anthropic" ? "Claude" : "ChatGPT";
+    throw new ProviderTurnError(
+      `The organization's ${name} login needs reconnecting. An admin can reconnect it in Settings → Models.`,
+      { code: "auth", retryable: false, raw: `company ${String(resolved.model.provider)} login has no usable token` },
+    );
+  };
   const servable = (r: ModelRoute): ModelRoute | undefined =>
-    r.billing === "model_gateway" || r.keys[String(r.model.provider)] ? r : undefined;
+    r.login !== "reconnect" && (r.billing === "model_gateway" || r.keys[String(r.model.provider)]) ? r : undefined;
   const utilityModelId = (override?: string) => override ?? auxiliaryModelFor(baseModelId());
   return {
     ...(opts.modelGateway ? { gateway: opts.modelGateway } : {}),
@@ -144,15 +174,15 @@ export function createModelRoutes(opts: ModelRouteOptions = {}): ModelRoutes {
     route,
     companyGateway,
     servable,
-    session: (session) => route(session.runtime?.modelId ?? baseModelId(), session.providerKeys),
-    utility: async (modelId) => servable(await route(utilityModelId(modelId))),
+    session: (session) => route(session.runtime?.modelId ?? baseModelId(), session.providerKeys, session.providerLogin),
+    utility: async (modelId) => servable(await resolve(utilityModelId(modelId))),
     async fallback(fromModelIds, providerKeys) {
       const runtime = opts.resolveFallbackRuntime?.();
       if (!runtime) return undefined;
-      const served = servedId(runtime.modelId, providerKeys);
+      const served = await servedId(runtime.modelId, providerKeys);
       if (fromModelIds.has(runtime.modelId) || fromModelIds.has(served) || !resolveModel(served, !providerKeys))
         return undefined;
-      const r = servable(await route(runtime.modelId, providerKeys));
+      const r = servable(await resolve(runtime.modelId, providerKeys));
       return r && { ...r, runtime };
     },
   };

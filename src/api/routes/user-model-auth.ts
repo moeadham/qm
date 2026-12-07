@@ -107,15 +107,13 @@ function disconnect(accountOf: AccountOf, settle: (ctx: ApiCtx, owner: string) =
 
 async function settlePersonal(ctx: ApiCtx, principal: string): Promise<void> {
   const status = await modelAuthStatus(ctx.deps, principal);
-  const usable = status.connections.some((c) => status.account === "personal" || status.account === c.provider);
-  const personalAccounts = status.connections.length > 0 || status.mode === "required";
-  if (status.account === "company" || usable || (personalAccounts && status.account === "personal"))
+  if (status.account === "company" || status.connections.length > 0 || status.mode === "required")
     return sendJson(ctx.res, 200, status);
-  await ctx.deps.config.setPersonalModelAuth(principal, personalAccounts);
+  await ctx.deps.config.setPersonalModelAuth(principal, false);
   audit(ctx, {
     principalId: principal,
     action: "user-model-auth.account",
-    resource: personalAccounts ? "personal" : "company",
+    resource: "company",
     scopeLabel: principal,
   });
   return getStatus(ctx);

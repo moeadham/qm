@@ -77,7 +77,7 @@ export function createDiscordDeliveryPoller(deps: {
         d.idempotencyKey !== approvalDeliveryKey(commandApprovalId, approval)
       )
         return "skip";
-      return commandApprovalCard(approval);
+      return commandApprovalCard(approval, { originUrl: core.conversationUrl(approval.sessionId) });
     }
     if (deploymentAccess) return deployAccessCard(d.text, d.id);
     return undefined;

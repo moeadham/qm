@@ -97,3 +97,14 @@ test("invitation SMTP refuses cleartext production authentication and invalid po
   assert.equal(readEmailConfig({ SMTP_PORT: "465" }).smtp.tls, "implicit");
   assert.equal(readEmailConfig({}).smtp.tls, "starttls");
 });
+
+test("invitation mail refuses the same sender and credential mistakes the sign-in broker refuses", () => {
+  assert.throws(
+    () => createInviteMailer(readEmailConfig({ AUTH_EMAIL_FROM: "replace-me", RESEND_API_KEY: "re_configured" })),
+    /AUTH_EMAIL_FROM must be a verified sender address/,
+  );
+  assert.throws(
+    () => createInviteMailer(readEmailConfig({ AUTH_EMAIL_FROM: "sender@example.test", RESEND_API_KEY: "changeme" })),
+    /RESEND_API_KEY is required/,
+  );
+});

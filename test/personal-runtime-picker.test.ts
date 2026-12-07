@@ -40,7 +40,7 @@ test("personal API-key picker works without company keys and saves model, effort
   const s = await setup();
   try {
     await s.built.userModelCredentials.setApiKey("U1", "openai", "synthetic-openai");
-    await s.built.config.setPersonalModelAuth("U1", true, "openai");
+    await s.built.config.setPersonalModelAuth("U1", true);
     const before = await s.get();
     assert.ok(before.models.includes("gpt-5.6-terra"));
     assert.ok(before.models.every((id: string) => resolveModel(id)?.provider === "openai"));
@@ -70,7 +70,7 @@ for (const provider of ["anthropic", "openai"] as const) {
         refreshToken: "synthetic-refresh",
         expiresAt: Date.now() + 3_600_000,
       });
-      await s.built.config.setPersonalModelAuth("U1", true, provider);
+      await s.built.config.setPersonalModelAuth("U1", true);
       const config = await s.get();
       if (provider === "anthropic") {
         assert.ok(config.models.includes("claude-sonnet-5"));
@@ -91,8 +91,8 @@ test("personal picker keeps org restrictions and shared-scope caller isolation",
   try {
     await s.built.userModelCredentials.setApiKey("U1", "openai", "synthetic-openai");
     await s.built.userModelCredentials.setApiKey("U2", "anthropic", "synthetic-anthropic");
-    await s.built.config.setPersonalModelAuth("U1", true, "openai");
-    await s.built.config.setPersonalModelAuth("U2", true, "anthropic");
+    await s.built.config.setPersonalModelAuth("U1", true);
+    await s.built.config.setPersonalModelAuth("U2", true);
     await s.built.directory.replaceGroups([
       { groupId: "room", principalId: "U1" },
       { groupId: "room", principalId: "U2" },
@@ -120,7 +120,7 @@ test("personal picker keeps org restrictions and shared-scope caller isolation",
   }
 });
 
-test("a session's model is saved for its participants only, validated against their account, and cleared with null", async () => {
+test("a session's model is saved for its participants only, validated against their account, and reset to the account's default with null", async () => {
   const s = await setup();
   try {
     await s.built.userModelCredentials.setOAuth("U1", "openai", {
@@ -128,8 +128,8 @@ test("a session's model is saved for its participants only, validated against th
       refreshToken: "synthetic-refresh",
       expiresAt: Date.now() + 3_600_000,
     });
-    await s.built.config.setPersonalModelAuth("U1", true, "openai");
-    const session = await s.built.sessions.getOrCreateByThread("web:U1:chat", "dm", "personal:U1" as never);
+    await s.built.config.setPersonalModelAuth("U1", true);
+    const session = await s.built.sessions.getOrCreateByThread("web:U1:chat", "dm", personalScope("U1"));
     await s.built.sessions.addParticipant(session.id, "U1");
     const put = (principalId: string, runtime: object | null) =>
       fetch(`${s.base}/v1/sessions/${session.id}`, {
@@ -148,10 +148,14 @@ test("a session's model is saved for its participants only, validated against th
       sol.modelId,
     );
     assert.equal((await s.built.sessions.getByThread("web:U1:chat"))?.runtime?.modelId, sol.modelId);
-    assert.equal(await s.built.config.getRuntimeSelectionDurable("personal:U1" as never), null);
+    assert.equal(await s.built.config.getRuntimeSelectionDurable(personalScope("U1")), null);
     assert.equal((await put("U1", {})).status, 400);
-    assert.equal((await put("U1", null)).status, 200);
-    assert.equal((await s.built.sessions.getByThread("web:U1:chat"))?.runtime, undefined);
+    const reset = await put("U1", null);
+    assert.equal(reset.status, 200);
+    const defaultModel = ((await reset.json()) as { session: { runtime?: { modelId?: string } } }).session.runtime
+      ?.modelId;
+    assert.ok(defaultModel && defaultModel !== sol.modelId);
+    assert.equal((await s.built.sessions.getByThread("web:U1:chat"))?.runtime?.modelId, defaultModel);
   } finally {
     await s.close();
   }

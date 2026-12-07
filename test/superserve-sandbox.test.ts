@@ -1,6 +1,6 @@
 import { test, afterEach, beforeEach } from "node:test";
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import {
   createConfigEpochResolver,
@@ -10,7 +10,7 @@ import {
   type StoredSuperserveSandbox,
 } from "../src/sandbox/superserve-sandbox.ts";
 import { sandboxScopeName } from "../src/sandbox/exec-sandbox-base.ts";
-import { supportsProcessSessions, computerVerdict } from "../src/sandbox/sandbox.ts";
+import { supportsProcessSessions, computerVerdict, SandboxRecoveredError } from "../src/sandbox/sandbox.ts";
 import { type DurableMap } from "../src/persistence/durable-map.ts";
 import { scopeId } from "../src/types.ts";
 import { shq } from "../src/util/shell.ts";
@@ -959,12 +959,15 @@ test("a sandbox is not cached when its durable record cannot be written", async 
   assert.equal((await sandbox.run(h, "echo ok")).stdout.trim(), "ok");
 });
 
-test("run refuses to execute when its workspace directory is missing", async () => {
+test("run refuses to execute when its workspace directory is missing and says the computer was reset", async () => {
   const handle = await sandbox.provision(scope);
   rmSync(join(fake.homeDir(scopeName()), "workspace"), { recursive: true });
-  const result = await sandbox.run(handle, "echo should-not-run");
-  assert.notEqual(result.code, 0);
-  assert.equal(result.stdout, "");
+  await assert.rejects(sandbox.run(handle, "touch ran-anyway"), (e: Error) => {
+    assert.ok(e instanceof SandboxRecoveredError);
+    assert.match(e.message, /workspace is missing.*Nothing from the command ran/);
+    return true;
+  });
+  assert.ok(!existsSync(join(fake.homeDir(scopeName()), "ran-anyway")));
 });
 
 test("a computer's chosen image is its template, and a later core keeps it rather than replacing it", async () => {

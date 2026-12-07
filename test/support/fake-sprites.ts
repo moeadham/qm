@@ -267,6 +267,8 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
     for (const cp of checkpoints.get(name) ?? []) rmSync(cp.dir, { recursive: true, force: true });
     sprites.delete(name);
     wedged.delete(name);
+    unhealthy.delete(name);
+    health.delete(name);
     policies.delete(name);
     resources.delete(name);
     checkpoints.delete(name);

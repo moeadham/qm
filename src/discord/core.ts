@@ -18,6 +18,7 @@ import type { RuntimeChoice } from "../agent/agent.ts";
 import type { Destination, Session, TurnOrigin } from "../types.ts";
 import { resumesOwnersTask } from "../core/turn-origin.ts";
 import { deliversRunResult } from "../delivery/run-result-delivery.ts";
+import { conversationWebUrl } from "../util/conversation-links.ts";
 import {
   createSurfaceCoreClient,
   type SurfaceCoreClient,
@@ -37,6 +38,7 @@ export interface DiscordCoreClient extends SurfaceCoreClient {
   watchableRuns(): Promise<WatchableRun[]>;
   linkedPrincipal(discordId: string): Promise<string | undefined>;
   linkUrl(discordId: string): Promise<string | undefined>;
+  conversationUrl(sessionId?: string): string | undefined;
   allowLinkPrompt(discordId: string): Promise<boolean>;
   unlink(discordId: string): Promise<boolean>;
   deploymentAccessRequest(deliveryId: string): Promise<DeploymentAccessRequest | undefined>;
@@ -59,7 +61,8 @@ interface SessionModels {
   skipped?: RuntimeChoice;
 }
 
-type SetModelResult = { ok: true; choice: RuntimeChoice | null } | { ok: false; error: string; candidates?: string[] };
+type SetModelResult =
+  { ok: true; choice: RuntimeChoice; isDefault: boolean } | { ok: false; error: string; candidates?: string[] };
 
 export interface DiscordCoreClientDeps extends SurfaceCoreClientDeps {
   principalLinks: Pick<PrincipalLinkService, "unlink">;
@@ -107,10 +110,10 @@ export function createDiscordCoreClient(deps: DiscordCoreClientDeps): DiscordCor
     ...createSurfaceCoreClient("discord", deps),
     async watchableRuns() {
       const watchable: WatchableRun[] = [];
-      for (const threadRef of await deps.runs.activeSessionIds()) {
-        if (!threadRef.startsWith("discord:")) continue;
-        const run = await deps.runs.activeForThread(threadRef);
-        if (!run || !deliversRunResult(run)) continue;
+      const threadRefs = (await deps.runs.activeSessionIds()).filter((ref) => ref.startsWith("discord:"));
+      if (!threadRefs.length) return watchable;
+      for (const [threadRef, run] of await deps.runs.activeForThreads(threadRefs)) {
+        if (!deliversRunResult(run)) continue;
         const placeholder = run.deliveryState?.editRef ? undefined : run.deliveryState?.replyRef;
         if (!placeholder && Date.now() - run.createdAt < STATUS_ADOPT_WAIT_MS) continue;
         const seen = { runId: run.id, threadRef, ...(placeholder ? { placeholder } : {}) };
@@ -157,7 +160,8 @@ export function createDiscordCoreClient(deps: DiscordCoreClientDeps): DiscordCor
         principalId,
         choice,
       );
-      return out.ok ? { ok: true, choice } : { ok: false, error: out.error };
+      if (!out.ok) return { ok: false, error: out.error };
+      return { ok: true, choice: { modelId: out.session.runtime!.modelId }, isDefault: choice === null };
     },
 
     linkedPrincipal,
@@ -168,6 +172,8 @@ export function createDiscordCoreClient(deps: DiscordCoreClientDeps): DiscordCor
       const ticket = await mintDiscordLinkTicket(discordId, deps.orgId, deps.signingSecret);
       return `${base}/connect/discord?${new URLSearchParams({ t: ticket }).toString()}`;
     },
+
+    conversationUrl: (sessionId) => (sessionId ? conversationWebUrl(deps.portalUrl, sessionId) : undefined),
 
     allowLinkPrompt(discordId) {
       return deps.linkPrompts.claim(`discord-link-prompt:${discordId}`, Date.now() + LINK_PROMPT_INTERVAL_MS);

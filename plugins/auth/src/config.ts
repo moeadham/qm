@@ -1,9 +1,7 @@
 import { isMissingOrPlaceholder } from "../../chassis/src/env.ts";
-import { emailConfigured, readEmailConfig, senderAddress, type EmailConfig } from "../../chassis/src/email-config.ts";
+import { emailConfigProblems, readEmailConfig, validEmail, type EmailConfig } from "../../chassis/src/email-config.ts";
 import { isSecureOrLoopbackUrl } from "../../chassis/src/http.ts";
 import { parsePasswordHash } from "./password.ts";
-
-export { emailConfigured, senderAddress } from "../../chassis/src/email-config.ts";
 
 export interface AuthConfig extends EmailConfig {
   issuer: string;
@@ -112,10 +110,6 @@ function validEmailDomain(value: string): boolean {
     );
 }
 
-export function validEmail(value: string): boolean {
-  return value.length <= 254 && /^[^@\s,;<>"]+@[^@\s,;<>"]+\.[^@\s,;<>"]+$/.test(value);
-}
-
 export function parsePasswordUsers(raw: string | undefined): { users: Map<string, string>; problems: string[] } {
   const users = new Map<string, string>();
   const problems: string[] = [];
@@ -196,28 +190,7 @@ export function bootProblems(cfg: AuthConfig, isProd: boolean): string[] {
     problems.push("AUTH_ALLOWED_EMAIL_DOMAIN must be a valid, non-placeholder email domain when set");
   }
 
-  if (emailConfigured(cfg)) {
-    if (isMissingOrPlaceholder(cfg.emailFrom) || !validEmail(senderAddress(cfg.emailFrom))) {
-      problems.push('AUTH_EMAIL_FROM must be a verified sender address, optionally as "Name <sender@example.com>"');
-    }
-    if (cfg.transport === "resend") {
-      if (isMissingOrPlaceholder(cfg.resendApiKey))
-        problems.push("RESEND_API_KEY is required when AUTH_EMAIL_TRANSPORT is resend");
-    } else {
-      if (isMissingOrPlaceholder(cfg.smtp.host))
-        problems.push("SMTP_HOST is required when AUTH_EMAIL_TRANSPORT is smtp");
-      if (isMissingOrPlaceholder(cfg.smtp.username))
-        problems.push("SMTP_USERNAME is required when AUTH_EMAIL_TRANSPORT is smtp");
-      if (isMissingOrPlaceholder(cfg.smtp.password))
-        problems.push("SMTP_PASSWORD is required when AUTH_EMAIL_TRANSPORT is smtp");
-      if (!Number.isInteger(cfg.smtp.port) || cfg.smtp.port < 1 || cfg.smtp.port > 65535)
-        problems.push("SMTP_PORT must be a TCP port number");
-      if (isProd && cfg.smtp.tls === "none")
-        problems.push(
-          "SMTP_TLS=none may not be used in production — SMTP credentials would cross the network in cleartext",
-        );
-    }
-  }
+  problems.push(...emailConfigProblems(cfg, isProd));
 
   problems.push(...cfg.passwordUserProblems);
   for (const [name, limit] of [

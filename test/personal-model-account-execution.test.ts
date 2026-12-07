@@ -6,6 +6,8 @@ import * as mockAgent from "./support/mock-agent.ts";
 import type { AgentTurnInput } from "../src/agent/agent.ts";
 import { resolveModel } from "../src/model/pi-models.ts";
 import { testConfig } from "./support/test-config.ts";
+import { runNowSettled } from "./support/settle.ts";
+import { personalScope, scopeActor, scopeId } from "../src/types.ts";
 
 const turns: AgentTurnInput[] = [];
 let piOptions: Parameters<typeof agentRun.createAgent>[0];
@@ -32,9 +34,8 @@ for (const provider of ["anthropic", "openai"] as const) {
   test(`queued personal ${provider} turns use only that provider's credentials after switching to company`, async () => {
     turns.length = 0;
     const built = buildApp(testConfig({ anthropicApiKey: "company-anthropic", openaiApiKey: "company-openai" }));
-    await built.userModelCredentials.setApiKey("U1", "anthropic", "personal-anthropic");
-    await built.userModelCredentials.setApiKey("U1", "openai", "personal-openai");
-    await built.config.setPersonalModelAuth("U1", true, provider);
+    await built.userModelCredentials.setApiKey("U1", provider, `personal-${provider}`);
+    await built.config.setPersonalModelAuth("U1", true);
     const submitted = await built.app.turn({
       surface: "slack",
       actor: { externalId: "U1" },
@@ -57,12 +58,11 @@ for (const provider of ["anthropic", "openai"] as const) {
   });
 }
 
-test("disconnecting a queued personal account fails without invoking any main agent or another connected provider", async () => {
+test("disconnecting a queued personal account fails without invoking any main agent or company access", async () => {
   turns.length = 0;
   const built = buildApp(testConfig({ anthropicApiKey: "company-anthropic", openaiApiKey: "company-openai" }));
-  await built.userModelCredentials.setApiKey("U1", "anthropic", "personal-anthropic");
   await built.userModelCredentials.setApiKey("U1", "openai", "personal-openai");
-  await built.config.setPersonalModelAuth("U1", true, "openai");
+  await built.config.setPersonalModelAuth("U1", true);
   const submitted = await built.app.turn({
     surface: "slack",
     actor: { externalId: "U1" },
@@ -89,7 +89,7 @@ for (const connected of [true, false]) {
     turns.length = 0;
     const built = buildApp(testConfig({ anthropicApiKey: "company-anthropic", openaiApiKey: "company-openai" }));
     if (connected) await built.userModelCredentials.setApiKey("U1", "openai", "personal-openai");
-    await built.config.setPersonalModelAuth("U1", true, "openai");
+    await built.config.setPersonalModelAuth("U1", true);
     const submitted = await built.app.turn({
       surface: "cron",
       actor: { externalId: "U1" },
@@ -115,18 +115,99 @@ for (const connected of [true, false]) {
   });
 }
 
-for (const account of ["personal", "openai", "anthropic"] as const) {
-  test(`web ${account} account honors the chosen model, effort and fast mode`, async () => {
+test("a person's cron and monitor fires run on their personal account while their webhook and keychain resumes stay on company access", async () => {
+  turns.length = 0;
+  const built = buildApp(testConfig({ openaiApiKey: "company-openai" }));
+  await built.userModelCredentials.setApiKey("U1", "openai", "personal-openai");
+  await built.config.setPersonalModelAuth("U1", true);
+  const surfaces = ["cron", "monitor", "webhook", "keychain-ask", "connection"] as const;
+  const fired = [];
+  for (const surface of surfaces)
+    fired.push(
+      await built.app.turn({
+        surface,
+        actor: { externalId: "U1" },
+        conversation: { kind: "dm", threadRef: `${surface}:owner-account:fire` },
+        text: "report",
+        origin: { kind: "automation", fire: true },
+        async: true,
+      }),
+    );
+  built.runtime.start();
+  try {
+    const accounts: Record<string, unknown> = {};
+    for (const [i, submitted] of fired.entries()) {
+      const finished = await built.runs.waitFor(submitted.runId!, 5_000);
+      assert.equal(finished.status, "done", JSON.stringify(finished.result));
+      accounts[surfaces[i]!] = [
+        finished.request.modelAccount,
+        turns.find((turn) => turn.runId === finished.id)?.providerKeys,
+      ];
+    }
+    assert.deepEqual(accounts, {
+      cron: ["personal", { openai: "personal-openai" }],
+      monitor: ["personal", { openai: "personal-openai" }],
+      webhook: ["company", undefined],
+      "keychain-ask": ["company", undefined],
+      connection: ["company", undefined],
+    });
+  } finally {
+    await built.runtime.stop();
+  }
+});
+
+for (const actsAsChannel of [false, true]) {
+  test(`a cron pinned to a model only its owner's ChatGPT login serves ${actsAsChannel ? "drops it when the cron acts as its channel" : "keeps that model when it fires"}`, async () => {
     turns.length = 0;
-    const provider = account === "anthropic" ? "anthropic" : "openai";
+    const built = buildApp(testConfig({ openaiApiKey: "company-openai" }));
+    await built.userModelCredentials.setOAuth("U1", "openai", {
+      accessToken: "personal-oauth",
+      expiresAt: Date.now() + 3_600_000,
+    });
+    await built.config.setPersonalModelAuth("U1", true);
+    const ownerScopeId = actsAsChannel ? scopeId("channel", "C1") : personalScope("U1");
+    const owner = actsAsChannel ? scopeActor(ownerScopeId) : "U1";
+    const cron = await built.crons.create({
+      owner,
+      createdBy: owner,
+      ownerScopeId,
+      schedule: { everyMs: 3_600_000 },
+      action: "daily report",
+      runtime: { modelId: "codex/gpt-5.6-terra" },
+    });
+    built.runtime.start();
+    try {
+      await runNowSettled(built.scheduler, cron.id);
+      const [run] = await built.runs.list({ threadRef: (await built.crons.listFires(cron.id)).runs.at(-1)!.threadRef });
+      const finished = await built.runs.waitFor(run!.id, 5_000);
+      assert.equal(finished.status, "done", JSON.stringify(finished.result));
+      if (actsAsChannel) {
+        assert.equal(finished.request.model, undefined);
+        assert.match(finished.request.text, /runs on the default model because the cron's own model can't run/);
+        assert.equal(turns[0]?.providerKeys, undefined);
+      } else {
+        assert.doesNotMatch(finished.request.text, /default model/);
+        assert.equal(finished.request.model, "codex/gpt-5.6-terra");
+        assert.deepEqual(turns[0]?.providerKeys, { "openai-codex": "personal-oauth" });
+        assert.equal(turns[0]?.runtime?.modelId, "codex/gpt-5.6-terra");
+      }
+    } finally {
+      await built.runtime.stop();
+    }
+  });
+}
+
+for (const provider of ["openai", "anthropic"] as const) {
+  test(`web personal ${provider} account honors the chosen model, effort and fast mode`, async () => {
+    turns.length = 0;
     const model = provider === "anthropic" ? "claude-sonnet-5" : "gpt-5.6-terra";
     const built = buildApp(testConfig({ openaiApiKey: "company-openai" }));
     await built.userModelCredentials.setApiKey("U1", provider, `personal-${provider}`);
-    await built.config.setPersonalModelAuth("U1", true, account === "personal" ? undefined : account);
+    await built.config.setPersonalModelAuth("U1", true);
     const submitted = await built.app.turn({
       surface: "web",
       actor: { externalId: "U1" },
-      conversation: { kind: "dm", threadRef: `web:U1:picker-${account}` },
+      conversation: { kind: "dm", threadRef: `web:U1:picker-${provider}` },
       text: "hello",
       origin: { kind: "human" },
       async: true,
@@ -158,7 +239,7 @@ test("personal web selections reject wrong providers, policy exclusions and disc
   const built = buildApp(testConfig({ openaiApiKey: "company-openai", anthropicApiKey: "company-anthropic" }));
   t.after(() => built.runtime.stop());
   await built.userModelCredentials.setApiKey("U1", "openai", "personal-openai");
-  await built.config.setPersonalModelAuth("U1", true, "openai");
+  await built.config.setPersonalModelAuth("U1", true);
   const submit = (model: string) =>
     built.app.turn({
       surface: "web",
@@ -215,7 +296,7 @@ test("web subscription selections use the namespaced model and personal OAuth on
     accessToken: "personal-oauth",
     expiresAt: Date.now() + 3_600_000,
   });
-  await built.config.setPersonalModelAuth("U1", true, "openai");
+  await built.config.setPersonalModelAuth("U1", true);
   const submitted = await built.app.turn({
     surface: "web",
     actor: { externalId: "U1" },
@@ -264,7 +345,7 @@ test("a company ChatGPT login feeds pi's subscription provider while personal Ch
     accessToken: "personal-oauth",
     expiresAt: Date.now() + 3_600_000,
   });
-  await built.config.setPersonalModelAuth("U1", true, "openai");
+  await built.config.setPersonalModelAuth("U1", true);
   const submitted = await built.app.turn({
     surface: "slack",
     actor: { externalId: "U1" },
@@ -283,4 +364,23 @@ test("a company ChatGPT login feeds pi's subscription provider while personal Ch
   } finally {
     await built.runtime.stop();
   }
+});
+
+test("a company ChatGPT login maps company OpenAI ids to its served id, and fails closed once it needs reconnecting", async (t) => {
+  const config = testConfig({ openaiApiKey: "company-openai" });
+  const built = buildApp(config);
+  t.after(() => built.runtime.stop());
+  const routes = piOptions!.routes!;
+  const orgLogin = (accessToken: string, expiresAt: number, refreshToken?: string) =>
+    built.userModelCredentials.setOAuth(`org:${config.orgId}`, "openai", {
+      accessToken,
+      expiresAt,
+      ...(refreshToken ? { refreshToken } : {}),
+    });
+  await orgLogin("org-chatgpt", Date.now() + 3_600_000, "r");
+  assert.equal(await routes.servedId("gpt-5.6-sol"), "codex/gpt-5.6-sol");
+  assert.equal((await routes.route("gpt-5.6-sol")).login, "refreshable");
+  await orgLogin("org-chatgpt-expired", Date.now() - 60_000);
+  await assert.rejects(routes.route("gpt-5.6-sol"), /organization's ChatGPT login needs reconnecting/);
+  assert.equal(await routes.utility("gpt-5.6-sol"), undefined);
 });

@@ -5,7 +5,18 @@ export type SpeechState = "idle" | "starting" | "recording" | "transcribing";
 export interface SpeechConnection {
   apiKey: string;
   model: string;
-  language?: string;
+  url: string;
+}
+
+type Detail = Record<string, string | number | undefined>;
+
+function bounded(value: unknown, secret = ""): string | undefined {
+  if (typeof value !== "string" || !value) return undefined;
+  return (secret ? value.replaceAll(secret, "[redacted]") : value).slice(0, 200);
+}
+
+function errorDetail(error: unknown): Detail {
+  return error instanceof Error ? { error: error.name, message: bounded(error.message) } : {};
 }
 
 export interface SpeechMicrophone {
@@ -82,7 +93,8 @@ export class SpeechInput {
         })
         .map((device, index) => ({ deviceId: device.deviceId, label: device.label || `Microphone ${index + 1}` }));
       this.callbacks.changed?.();
-    } catch {
+    } catch (error) {
+      this.diagnostic("microphones_unavailable", errorDetail(error));
       if (requestAccess && version === this.deviceVersion)
         this.callbacks.error("Could not list microphones. Allow microphone access in your browser settings.");
     } finally {
@@ -114,7 +126,8 @@ export class SpeechInput {
         this.watchTracks(stream, version);
       }
       this.rememberMicrophone(deviceId);
-    } catch {
+    } catch (error) {
+      this.diagnostic("microphone_switch_failed", errorDetail(error));
       if (version === this.version) this.callbacks.error("Could not open that microphone. Select another input.");
     } finally {
       pendingStream?.getTracks().forEach((track) => track.stop());
@@ -152,11 +165,12 @@ export class SpeechInput {
       };
   }
 
-  private diagnostic(reason: string): void {
+  private diagnostic(reason: string, detail: Detail = {}): void {
     console.debug(
       "[qm-speech]",
       JSON.stringify({
         reason,
+        ...detail,
         packets: this.packets,
         bytes: this.bytes,
         receivedEvents: this.events,
@@ -171,8 +185,8 @@ export class SpeechInput {
     this.callbacks.state(state);
   }
 
-  private fail(message: string): void {
-    this.diagnostic(message);
+  private fail(message: string, detail?: Detail): void {
+    this.diagnostic(message, detail);
     this.keepPreview();
     this.cancel();
     this.callbacks.error(message);
@@ -277,13 +291,14 @@ export class SpeechInput {
       const denied = error instanceof DOMException && error.name === "NotAllowedError";
       const missing = error instanceof DOMException && ["NotFoundError", "OverconstrainedError"].includes(error.name);
       if (missing) {
-        this.fail("The selected microphone is unavailable. Choose another input.");
+        this.fail("The selected microphone is unavailable. Choose another input.", errorDetail(error));
         return;
       }
       this.fail(
         denied
           ? "Microphone access was denied. Allow it in your browser settings and try again."
-          : "Could not start speech input. Check the connection, API key and STT model.",
+          : "Could not start speech input. Check the connection and API key.",
+        errorDetail(error),
       );
     }
   }
@@ -291,7 +306,7 @@ export class SpeechInput {
   private connect(settings: SpeechConnection, version: number): Promise<void> {
     return new Promise((resolve, reject) => {
       this.rejectStart = reject;
-      const url = new URL("wss://api.allmodels.io/oai/realtime");
+      const url = new URL(settings.url);
       url.searchParams.set("intent", "transcription");
       url.searchParams.set("model", settings.model);
       const socket = new WebSocket(url, ["realtime", `openai-insecure-api-key.${settings.apiKey}`]);
@@ -305,7 +320,7 @@ export class SpeechInput {
             audio: {
               input: {
                 format: { type: "audio/pcm", rate: 24000 },
-                transcription: { model: settings.model, ...(settings.language ? { language: settings.language } : {}) },
+                transcription: { model: settings.model },
                 turn_detection: { type: "server_vad", silence_duration_ms: 700 },
               },
             },
@@ -314,26 +329,32 @@ export class SpeechInput {
       };
       socket.onmessage = (event) => {
         if (version !== this.version) return;
+        let frame: unknown;
         try {
-          const frame = JSON.parse(String(event.data));
-          if (frame.type === "session.updated") {
-            this.rejectStart = undefined;
-            resolve();
-          }
-          this.receive(frame);
-        } catch {
-          this.fail("AllModels returned an invalid speech response. Try again.");
+          frame = JSON.parse(String(event.data));
+        } catch (error) {
+          this.fail("AllModels returned an invalid speech response. Try again.", errorDetail(error));
+          return;
         }
+        if (!frame || typeof frame !== "object") {
+          this.fail("AllModels returned an invalid speech response. Try again.");
+          return;
+        }
+        const parsed = frame as Record<string, unknown>;
+        if (parsed.type === "session.updated") {
+          this.rejectStart = undefined;
+          resolve();
+        }
+        this.receive(parsed, settings.apiKey);
       };
       socket.onerror = () => {
         if (version === this.version) this.fail("Could not connect to AllModels speech input. Try again.");
       };
-      socket.onclose = () => {
-        if (version === this.version && this.state === "transcribing") {
-          this.finish();
-          return;
-        }
-        if (version === this.version) this.fail("Speech connection closed before transcription finished. Try again.");
+      socket.onclose = (event) => {
+        if (version !== this.version) return;
+        const closed = { closeCode: event.code, closeReason: bounded(event.reason, settings.apiKey) };
+        if (this.state === "transcribing") this.finish(closed);
+        else this.fail("Speech connection closed before transcription finished. Try again.", closed);
       };
     });
   }
@@ -354,7 +375,9 @@ export class SpeechInput {
     this.callbacks.changed?.();
     this.bytes += audio.byteLength;
     if ((this.socket?.bufferedAmount ?? 0) > 512 * 1024) {
-      this.fail("Speech connection cannot keep up. Try a shorter instruction.");
+      this.fail(
+        "Speech audio is backing up because the network connection is too slow. Check your connection and try again.",
+      );
       return;
     }
     const bytes = new Uint8Array(audio);
@@ -363,10 +386,22 @@ export class SpeechInput {
     this.send({ type: "input_audio_buffer.append", audio: btoa(binary) });
   }
 
-  private receive(frame: Record<string, unknown>): void {
+  private receive(frame: Record<string, unknown>, apiKey: string): void {
     this.events++;
     if (frame.type === "error" || frame.type === "conversation.item.input_audio_transcription.failed") {
-      this.fail("AllModels could not transcribe this audio. Check the API key, balance and STT model.");
+      const error = (frame.error && typeof frame.error === "object" ? frame.error : {}) as Record<string, unknown>;
+      const message = bounded(error.message, apiKey);
+      this.fail(
+        message
+          ? `AllModels could not transcribe this audio: ${message}`
+          : "AllModels could not transcribe this audio. Check the API key and balance.",
+        {
+          providerEvent: bounded(frame.type),
+          providerError: bounded(error.type),
+          providerCode: bounded(error.code),
+          providerMessage: message,
+        },
+      );
       return;
     }
     const item = typeof frame.item_id === "string" ? frame.item_id : undefined;
@@ -415,10 +450,10 @@ export class SpeechInput {
     }
   }
 
-  private finish(): void {
+  private finish(detail?: Detail): void {
     this.keepPreview();
     const heard = this.heardSpeech;
-    this.diagnostic("finished");
+    this.diagnostic("finished", detail);
     const resolve = this.resolveStop;
     this.resolveStop = undefined;
     this.cancel();
