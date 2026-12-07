@@ -17,7 +17,6 @@ import { snowflakeTime } from "./snowflake.ts";
 const PAGE = 100;
 const SCAN_PAGES_FOR_MATCH = 3;
 const DEFAULT_COUNT = 50;
-const CONTEXT_MESSAGE_CHARS = 600;
 
 export function createDiscordContextFulfiller(deps: {
   api: Pick<DiscordApi, "recentMessages" | "message">;
@@ -106,7 +105,6 @@ export function createDiscordContextFulfiller(deps: {
           scanHasMore: hasMore,
           renderText: (text) => resolveMentions(text, nameById),
           timeOf: snowflakeTime,
-          clipChars: CONTEXT_MESSAGE_CHARS,
         }),
       );
     } catch (error) {

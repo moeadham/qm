@@ -544,7 +544,7 @@ for (const checkpointed of [false, true]) {
     assert.match(
       events[0]!.message,
       checkpointed
-        ? /still failing after restoring checkpoint v1 \(.*no test command succeeded within 1ms\)/
+        ? /still failing after restoring checkpoint v1 \(.*no test command succeeded within 1ms\); check reports unhealthy/
         : /no checkpoint to restore/,
     );
     const fresh = await s.provision(scope);
@@ -552,6 +552,26 @@ for (const checkpointed of [false, true]) {
     assert.equal((await s.run(fresh, "echo back")).stdout.trim(), "back");
   });
 }
+
+test("a restored sandbox that still fails but no longer reports a fault is kept, not replaced", async () => {
+  const { events, s } = recording();
+  const h = await s.provision(scope);
+  await s.writeFile(h, "keep.txt", "checkpointed\n");
+  await s.teardown(h);
+  fake.wedge(h.id);
+  fake.unhealthy(h.id, "disk unreachable", "restore");
+
+  await assert.rejects(
+    s.run(h, "echo ignored"),
+    /still failing after restoring checkpoint v1 .*the health check reports healthy, not unhealthy, so it stays on checkpoint v1 and was not replaced/s,
+  );
+  assert.deepEqual(fake.names(), [h.id]);
+  assert.deepEqual(fake.checkpoints(h.id), ["v1"]);
+  assert.deepEqual(
+    events.map((e) => e.code),
+    ["recovery_failed"],
+  );
+});
 
 test("a sandbox that sticks again soon after a recovery is not recovered in a loop", async () => {
   const s = make();

@@ -242,6 +242,16 @@ test("provider error frames reach the user and the diagnostics without the key",
   );
 });
 
+test("a long provider error reaches the user whole, still without the key", async (t) => {
+  const f = fixture(t);
+  await f.input.start();
+  const detail = `${"quota detail ".repeat(30)}browser-test-key end`;
+  Socket.latest.receive({ type: "error", error: { message: detail } });
+  assert.deepEqual(f.errors, [
+    `AllModels could not transcribe this audio: ${detail.replace("browser-test-key", "[redacted]")}`,
+  ]);
+});
+
 test("an unexpected socket close logs its code and reason", async (t) => {
   const f = fixture(t);
   const logged = diagnostics(t);

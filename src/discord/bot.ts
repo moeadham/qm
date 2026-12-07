@@ -230,16 +230,18 @@ export function createDiscordBot(deps: {
 
   async function threadContext(place: Place, trigger: DiscordMessage): Promise<Partial<CoreTurnBody>> {
     let contextNote: string | undefined;
-    const raw = await (
+    const fetched = await (
       place.openedFrom
-        ? api.recentMessages(place.openedFrom, MAX_RECENT_MESSAGES, trigger.id)
-        : api.recentMessages(place.channelId, MAX_RECENT_MESSAGES)
+        ? api.recentMessages(place.openedFrom, MAX_RECENT_MESSAGES + 1, trigger.id)
+        : api.recentMessages(place.channelId, MAX_RECENT_MESSAGES + 1)
     ).catch((error: unknown) => {
       swallow("discord: thread history", error);
       contextNote = "Discord context could not be read; earlier messages may be missing.";
       return [] as DiscordMessage[];
     });
-    if (raw.length >= MAX_RECENT_MESSAGES) contextNote = "Discord history is truncated; older messages may be absent.";
+    if (fetched.length > MAX_RECENT_MESSAGES)
+      contextNote = "Discord history is truncated; older messages may be absent.";
+    const raw = fetched.slice(0, MAX_RECENT_MESSAGES);
     const nameById = new Map<string, string>([[self.id, self.username]]);
     for (const m of raw) nameById.set(m.author.id, discordDisplayName(m.author));
     const messages: RecentMessage[] = raw

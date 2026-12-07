@@ -443,6 +443,20 @@ function createBoundSpritesSandbox(opts: SpritesSandboxOptions, client: SpritesC
     }
   }
 
+  async function confirmUnhealthy(name: string, steps: string[], spared: string): Promise<void> {
+    const check = await retrySpritesControl(() => sprite(name).check()).catch((e: unknown) => {
+      throw new Error(
+        `sprites recovery ${name}: ${steps.join("; ")}; health check failed (${spritesErrorDetail(e)}), so ${spared}`,
+        { cause: e },
+      );
+    });
+    if (check.status !== "unhealthy")
+      throw new Error(
+        `sprites recovery ${name}: ${steps.join("; ")}; the health check reports ${describeCheck(check)}, not unhealthy, so ${spared}`,
+      );
+    steps.push(`check reports ${describeCheck(check)}`);
+  }
+
   async function recoverSprite(
     name: string,
     scope: string,
@@ -480,34 +494,23 @@ function createBoundSpritesSandbox(opts: SpritesSandboxOptions, client: SpritesC
     steps.push(
       restartFailure ? `restart failed (${restartFailure})` : `still failing after a reboot (${afterRestart})`,
     );
-    const check = await retrySpritesControl(() => sprite(name).check()).catch((e: unknown) => {
-      throw new Error(
-        `sprites recovery ${name}: ${steps.join("; ")}; health check failed (${spritesErrorDetail(e)}), so nothing was rolled back or replaced`,
-        { cause: e },
-      );
-    });
-    if (check.status !== "unhealthy")
-      throw new Error(
-        `sprites recovery ${name}: ${steps.join("; ")}; the health check reports ${describeCheck(check)}, not unhealthy, so nothing was rolled back or replaced`,
-      );
-    steps.push(`check reports ${describeCheck(check)}`);
+    await confirmUnhealthy(name, steps, "nothing was rolled back or replaced");
     const restored = await restoreLatestCheckpoint(name).then(
-      async (checkpoint) => {
-        if (!checkpoint) return "no checkpoint to restore";
-        const afterRestore = await probe(name);
-        return afterRestore
-          ? `still failing after restoring checkpoint ${checkpoint.id} (${afterRestore})`
-          : checkpoint;
-      },
+      (checkpoint) => checkpoint ?? "no checkpoint to restore",
       (e) => `checkpoint restore failed (${errMessage(e)})`,
     );
-    if (typeof restored !== "string")
-      return {
-        code: "checkpoint_restored",
-        notice: `rolled it back to its checkpoint from ${restored.createTime.toISOString()}; changes made after that were lost`,
-        detail: [...steps, `restored checkpoint ${restored.id}`].join("; "),
-      };
-    steps.push(restored);
+    if (typeof restored === "string") steps.push(restored);
+    else {
+      const afterRestore = await probe(name);
+      if (!afterRestore)
+        return {
+          code: "checkpoint_restored",
+          notice: `rolled it back to its checkpoint from ${restored.createTime.toISOString()}; changes made after that were lost`,
+          detail: [...steps, `restored checkpoint ${restored.id}`].join("; "),
+        };
+      steps.push(`still failing after restoring checkpoint ${restored.id} (${afterRestore})`);
+      await confirmUnhealthy(name, steps, `it stays on checkpoint ${restored.id} and was not replaced`);
+    }
     let hydrated: boolean;
     try {
       await deleteSprite(name);

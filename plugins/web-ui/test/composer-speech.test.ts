@@ -263,6 +263,17 @@ test("dictation locks typing and distinguishes partial words until finalization"
     active.finish();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(sent.length, 2);
+
+    SpeechInput.prototype.start = function (this: any) {
+      this.state = "starting";
+      this.callbacks.state("starting");
+    };
+    draw();
+    button(".composer-mic").click();
+    const connectingCancel = button(".speech-pending-toolbar [aria-label='Cancel dictation']");
+    assert.ok(connectingCancel.classList.contains("speech-recording-cancel"));
+    connectingCancel.dispatchEvent(new dom.window.Event("mouseenter"));
+    assert.equal(document.querySelector(".qm-tooltip.visible")?.textContent, "Cancel dictation");
   } finally {
     composer?.dispose();
     await vite.close();

@@ -9,8 +9,7 @@ export function xmlAttrEscape(s: string): string {
 export function isoFromTs(ts: string | undefined): string {
   if (!ts) return "";
   const n = Number.parseFloat(ts);
-  const at = new Date(n * 1000);
-  return Number.isFinite(n) && n > 0 && !Number.isNaN(at.getTime()) ? at.toISOString() : "";
+  return Number.isFinite(n) && n > 0 ? new Date(n * 1000).toISOString() : "";
 }
 
 export interface MessageTagAttrs {

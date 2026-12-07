@@ -8,7 +8,6 @@ import type { ReplayDedupe } from "../auth/replay-dedupe.ts";
 import {
   availableRuntimeError,
   matchRuntimeModel,
-  validateRuntimeChoice,
   userRuntimeConfigBody,
   type RuntimeDeps,
 } from "../api/runtime-config.ts";
@@ -152,7 +151,6 @@ export function createDiscordCoreClient(deps: DiscordCoreClientDeps): DiscordCor
         const match = matchRuntimeModel(menu, query);
         if (!match.ok) return match;
         choice = { modelId: match.modelId };
-        if (validateRuntimeChoice(choice)) return { ok: false, error: validateRuntimeChoice(choice)! };
       }
       const out = await setSessionRuntime(
         { sessions: deps.sessions, runtime, ...(deps.auditLog ? { auditLog: deps.auditLog } : {}) },

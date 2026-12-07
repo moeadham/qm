@@ -124,3 +124,11 @@ test("each message read back carries the time Discord created it, from its id", 
     [[id, `${created.toISOString().slice(0, 16).replace("T", " ")}Z`]],
   );
 });
+
+test("a long Discord message is read back whole", async () => {
+  const long = `start ${"word ".repeat(400)}end`;
+  const { ask } = setup([msg("900000000000000001", long)]);
+  const out = await ask({ conversationTarget: "thread-1" });
+  const messages = out.result!.messages as Array<{ text: string }>;
+  assert.equal(messages[0]!.text, long);
+});

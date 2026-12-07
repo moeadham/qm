@@ -107,10 +107,12 @@ export class DiscordAccount extends LitElement {
         method: "DELETE",
         signal: AbortSignal.timeout(15_000),
       });
-      if (!response.ok && response.status !== 404) throw Error("Could not unlink Discord. Try again.");
+      if (!response.ok && response.status !== 404)
+        throw new Error(`Could not unlink Discord (HTTP ${response.status}). Try again.`);
       this.status = { configured: this.status?.configured ?? true, linked: false };
       this.notice = { text: "Discord unlinked.", ok: true };
     } catch (error) {
+      reportHandledError("discord_account_unlink", error);
       this.notice = { text: error instanceof Error ? error.message : "Could not unlink Discord.", ok: false };
     } finally {
       this.busy = false;

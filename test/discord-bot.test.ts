@@ -157,13 +157,13 @@ class FakeDiscord implements DiscordApi {
   historyReads: Array<[string, string | undefined]> = [];
   historyErrors = new Set<string>();
   historyGates = new Map<string, Promise<void>>();
-  async recentMessages(channelId: string, _limit?: number, before?: string) {
+  async recentMessages(channelId: string, limit?: number, before?: string) {
     this.historyReads.push([channelId, before]);
     const gate = this.historyGates.get(channelId);
     this.historyGates.delete(channelId);
     await gate;
     if (this.historyErrors.has(channelId)) throw Object.assign(new Error("Missing Access"), { code: 50001 });
-    return this.history.get(channelId) ?? [];
+    return (this.history.get(channelId) ?? []).slice(0, limit);
   }
   reactions: Array<[string, string, string]> = [];
   pins: Array<[string, string, boolean]> = [];
@@ -509,25 +509,33 @@ test("in servers the bot answers mentions in a new thread and ignores unmentione
   assert.deepEqual(turn.origin, { kind: "human", messageTs: "800000000000000003" });
 });
 
-test("a thread with more history than the turn shows says so in its header", async () => {
-  const h = harness({ result: () => ({ status: "silent" }) });
-  const api = new FakeDiscord();
-  const thread = "800000000000000009";
-  api.channels.set(thread, { id: thread, type: 11, parentId: CHANNEL, ownerId: BOT, guildId: GUILD });
-  api.history.set(
-    thread,
-    Array.from({ length: 20 }, (_, i) => ({
-      ...dm(ALICE, `note ${i}`, String(800000000000000100n + BigInt(i))),
-      channel_id: thread,
-    })),
-  );
-  const { handlers, plugin } = await boot(h, api);
-  handlers.onMessage({ ...dm(ALICE, "and now?"), channel_id: thread, guild_id: GUILD, id: "800000000000000200" });
-  await until(() => h.turns.length === 1, "ambient turn");
-  await new Promise((r) => setTimeout(r, 20));
-  await plugin.stop();
-  assert.match(h.turns[0]!.conversationHeader ?? "", /Discord history is truncated; older messages may be absent\./);
-});
+for (const [length, truncated] of [
+  [21, true],
+  [20, false],
+] as const) {
+  test(`a thread with ${length} earlier messages ${truncated ? "says" : "does not say"} its history is truncated`, async () => {
+    const h = harness({ result: () => ({ status: "silent" }) });
+    const api = new FakeDiscord();
+    const thread = "800000000000000009";
+    api.channels.set(thread, { id: thread, type: 11, parentId: CHANNEL, ownerId: BOT, guildId: GUILD });
+    api.history.set(
+      thread,
+      Array.from({ length }, (_, i) => ({
+        ...dm(ALICE, `note ${i}`, String(800000000000000100n + BigInt(i))),
+        channel_id: thread,
+      })),
+    );
+    const { handlers, plugin } = await boot(h, api);
+    handlers.onMessage({ ...dm(ALICE, "and now?"), channel_id: thread, guild_id: GUILD, id: "800000000000000200" });
+    await until(() => h.turns.length === 1, "ambient turn");
+    await new Promise((r) => setTimeout(r, 20));
+    await plugin.stop();
+    assert.equal(
+      /Discord history is truncated; older messages may be absent\./.test(h.turns[0]!.conversationHeader ?? ""),
+      truncated,
+    );
+  });
+}
 
 test("a reply in a thread the bot owns is heard without a mention as an ambient turn", async () => {
   const h = harness({

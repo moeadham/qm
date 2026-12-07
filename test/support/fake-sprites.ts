@@ -45,7 +45,7 @@ export interface FakeSprites {
   wedge(name: string, clearedBy?: "restart" | "restore" | "replace"): void;
   failNext(status: number, opts?: InjectedFailure): void;
   refuseRestart(name: string): void;
-  unhealthy(name: string, reason: string): void;
+  unhealthy(name: string, reason: string, clearedBy?: "restore" | "replace"): void;
   failCheckpoints(name: string, reason?: string): void;
   health(name: string, status: string, reason: string): void;
   refuseDelete(status?: number): void;
@@ -182,7 +182,7 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
   const wedged = new Map<string, "restart" | "restore" | "replace">();
   const stallAfterRun = new Set<string>();
   const refusedRestart = new Set<string>();
-  const unhealthy = new Map<string, string>();
+  const unhealthy = new Map<string, { reason: string; clearedBy: "restore" | "replace" }>();
   const checkpointFailure = new Map<string, string>();
   const health = new Map<string, { status: string; reason: string }>();
   const brokenReadback = new Set<string>();
@@ -339,7 +339,7 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
     }
     if (!sprites.has(name)) return notFound("sprite");
     if (sub === "check") {
-      const reason = unhealthy.get(name);
+      const reason = unhealthy.get(name)?.reason;
       return Response.json({
         sprite_name: name,
         sprite_id: `id-${name}`,
@@ -406,7 +406,7 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
       cpSync(cp.dir, home, { recursive: true });
       gateway502.delete(name);
       if (wedged.get(name) !== "replace") wedged.delete(name);
-      unhealthy.delete(name);
+      if (unhealthy.get(name)?.clearedBy === "restore") unhealthy.delete(name);
       return ndjson([
         { type: "info", data: `restoring ${cp.id}` },
         { type: "complete", data: cp.id },
@@ -486,8 +486,8 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
     health: (name, status, reason) => {
       health.set(name, { status, reason });
     },
-    unhealthy: (name, reason) => {
-      unhealthy.set(name, reason);
+    unhealthy: (name, reason, clearedBy = "replace") => {
+      unhealthy.set(name, { reason, clearedBy });
     },
     failCheckpoints: (name, reason) => {
       if (reason) checkpointFailure.set(name, reason);

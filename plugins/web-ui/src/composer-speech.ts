@@ -143,17 +143,21 @@ export function createComposerSpeech(host: ComposerSpeechHost) {
     </div>`;
   }
 
+  function cancelButton(): TemplateResult {
+    return html`<button
+      type="button"
+      class="icon-btn speech-recording-cancel"
+      aria-label="Cancel dictation"
+      ${tip("Cancel dictation")}
+      @click=${() => speech.cancel()}
+    >
+      ${icon(X, 18)}
+    </button>`;
+  }
+
   function recordingToolbar(send: TemplateResult): TemplateResult {
     return html`<div class="composer-toolbar speech-recording-toolbar">
-      <button
-        type="button"
-        class="icon-btn speech-recording-cancel"
-        aria-label="Cancel dictation"
-        ${tip("Cancel dictation")}
-        @click=${() => speech.cancel()}
-      >
-        ${icon(X, 18)}
-      </button>
+      ${cancelButton()}
       <div
         class="speech-recording-track"
         role="img"
@@ -178,14 +182,7 @@ export function createComposerSpeech(host: ComposerSpeechHost) {
     const starting = speech.state === "starting";
     return html`<div class="composer-toolbar speech-pending-toolbar">
       <span role="status">${starting ? "Connecting microphone…" : "Finishing transcription…"}</span>
-      ${
-        starting
-          ? html`<button type="button" class="icon-btn" aria-label="Cancel dictation" @click=${() => speech.cancel()}>
-              ${icon(X, 18)}
-            </button>`
-          : nothing
-      }
-      ${send}
+      ${starting ? cancelButton() : nothing} ${send}
     </div>`;
   }
 

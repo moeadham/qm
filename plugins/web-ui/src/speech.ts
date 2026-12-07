@@ -10,13 +10,17 @@ export interface SpeechConnection {
 
 type Detail = Record<string, string | number | undefined>;
 
-function bounded(value: unknown, secret = ""): string | undefined {
+const SAMPLE_RATE = 24_000;
+const MAX_BACKLOG_SECONDS = 10;
+const MAX_BACKLOG_BYTES = SAMPLE_RATE * 2 * MAX_BACKLOG_SECONDS;
+
+function redacted(value: unknown, secret = ""): string | undefined {
   if (typeof value !== "string" || !value) return undefined;
-  return (secret ? value.replaceAll(secret, "[redacted]") : value).slice(0, 200);
+  return secret ? value.replaceAll(secret, "[redacted]") : value;
 }
 
 function errorDetail(error: unknown): Detail {
-  return error instanceof Error ? { error: error.name, message: bounded(error.message) } : {};
+  return error instanceof Error ? { error: error.name, message: redacted(error.message) } : {};
 }
 
 export interface SpeechMicrophone {
@@ -238,9 +242,9 @@ export class SpeechInput {
       this.stream = stream;
       this.watchTracks(stream, version);
       void this.refreshMicrophones();
-      const context = new AudioContext({ sampleRate: 24000 });
+      const context = new AudioContext({ sampleRate: SAMPLE_RATE });
       this.context = context;
-      if (context.sampleRate !== 24000 || !context.audioWorklet) {
+      if (context.sampleRate !== SAMPLE_RATE || !context.audioWorklet) {
         this.fail("This browser cannot stream the required microphone audio format.");
         return;
       }
@@ -319,7 +323,7 @@ export class SpeechInput {
             type: "transcription",
             audio: {
               input: {
-                format: { type: "audio/pcm", rate: 24000 },
+                format: { type: "audio/pcm", rate: SAMPLE_RATE },
                 transcription: { model: settings.model },
                 turn_detection: { type: "server_vad", silence_duration_ms: 700 },
               },
@@ -352,7 +356,7 @@ export class SpeechInput {
       };
       socket.onclose = (event) => {
         if (version !== this.version) return;
-        const closed = { closeCode: event.code, closeReason: bounded(event.reason, settings.apiKey) };
+        const closed = { closeCode: event.code, closeReason: redacted(event.reason, settings.apiKey) };
         if (this.state === "transcribing") this.finish(closed);
         else this.fail("Speech connection closed before transcription finished. Try again.", closed);
       };
@@ -374,7 +378,7 @@ export class SpeechInput {
     this.callbacks.amplitude?.(this.level);
     this.callbacks.changed?.();
     this.bytes += audio.byteLength;
-    if ((this.socket?.bufferedAmount ?? 0) > 512 * 1024) {
+    if ((this.socket?.bufferedAmount ?? 0) > MAX_BACKLOG_BYTES) {
       this.fail(
         "Speech audio is backing up because the network connection is too slow. Check your connection and try again.",
       );
@@ -390,15 +394,15 @@ export class SpeechInput {
     this.events++;
     if (frame.type === "error" || frame.type === "conversation.item.input_audio_transcription.failed") {
       const error = (frame.error && typeof frame.error === "object" ? frame.error : {}) as Record<string, unknown>;
-      const message = bounded(error.message, apiKey);
+      const message = redacted(error.message, apiKey);
       this.fail(
         message
           ? `AllModels could not transcribe this audio: ${message}`
           : "AllModels could not transcribe this audio. Check the API key and balance.",
         {
-          providerEvent: bounded(frame.type),
-          providerError: bounded(error.type),
-          providerCode: bounded(error.code),
+          providerEvent: redacted(frame.type),
+          providerError: redacted(error.type),
+          providerCode: redacted(error.code),
           providerMessage: message,
         },
       );

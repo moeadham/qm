@@ -12,6 +12,7 @@ import { readyTestMap, testDatabaseUrl } from "./support/test-database.ts";
 import { testConfig } from "./support/test-config.ts";
 import { testTenant } from "./support/test-tenant.ts";
 import { encodeRef, serviceCredRef } from "../src/acl/resource-ref.ts";
+import { currentSharedScopesOf } from "../src/resolution/scope-membership.ts";
 
 test("a Discord server channel the bot has seen works like a public channel for every linked person", async () => {
   const built = buildApp(testConfig({ seedSkills: false, discordGuildIds: ["700000000000000001"] }));
@@ -55,7 +56,7 @@ test("a channel from a server later removed from the allowed list stops counting
 });
 
 test("the Slack directory's answer wins over a Discord record, and deactivated people are not members", async () => {
-  const channels = { has: async () => true, remember: async () => {} };
+  const channels = { known: async (ids: readonly string[]) => new Set(ids) };
   const directoryStore = () => createPostgresDirectoryStore(testDatabaseUrl());
   const slack = {
     ...directoryStore(),
@@ -70,6 +71,21 @@ test("the Slack directory's answer wins over a Discord record, and deactivated p
   const unknownToSlack = withDiscordChannels(directoryStore(), channels, (id) => id === "alice@default-org");
   assert.equal(await unknownToSlack.channelMember("600000000000000007", "alice@default-org"), true);
   assert.equal(await unknownToSlack.channelMember("600000000000000007", "former@default-org"), false);
+});
+
+test("a membership snapshot counts remembered Discord channels for internal members only", async () => {
+  const channels = createDiscordChannels(await readyTestMap<DiscordChannelRecord>(), new Set(["700000000000000001"]));
+  await channels.remember("600000000000000011", "700000000000000001");
+  const directory = withDiscordChannels(
+    createPostgresDirectoryStore(testDatabaseUrl()),
+    channels,
+    (id) => id === "alice@default-org",
+  );
+  const scopes = ["channel:600000000000000011", "channel:600000000000000012"] as const;
+  assert.deepEqual(await currentSharedScopesOf({ directory }, "alice@default-org", scopes), [
+    "channel:600000000000000011",
+  ]);
+  assert.deepEqual(await currentSharedScopesOf({ directory }, "former@default-org", scopes), []);
 });
 
 test("with DISCORD_TRUST_SERVER_MEMBERS, an allowed Discord room admits live and scheduled org credentials", async () => {
