@@ -1775,9 +1775,14 @@ test("a failing cron posts one notice to its destination, then stays quiet until
 
 test("a cron whose model can't run fires on the default model and is told why", async () => {
   const unavailable = new Set(["claude-sonnet-5"]);
+  const checkedOwners: (string | undefined)[] = [];
   const { crons, calls, scheduler } = agent("standup posted", undefined, undefined, undefined, {
-    runtimeError: async (_scope, runtime) =>
-      unavailable.has(runtime.modelId) ? `${runtime.modelId} can't run here (runtime is no longer available).` : null,
+    runtimeError: async (_scope, runtime, ownerId) => {
+      checkedOwners.push(ownerId);
+      return unavailable.has(runtime.modelId)
+        ? `${runtime.modelId} can't run here (runtime is no longer available).`
+        : null;
+    },
   });
   const cron = await crons.create({
     schedule: { everyMs: 1000 },
@@ -1801,6 +1806,19 @@ test("a cron whose model can't run fires on the default model and is told why", 
   await runNowSettled(scheduler, cron.id);
   assert.equal(calls[1]?.model, "claude-sonnet-5", "the stored model is used again once it can run");
   assert.doesNotMatch(calls[1]?.text ?? "", /default model because/);
+
+  const botCron = await crons.create({
+    schedule: { everyMs: 1000 },
+    action: "post the bot standup",
+    owner: "U1",
+    createdBy: "U1",
+    botActor: true,
+    ownerScopeId: scopeId("channel", "C1"),
+    destination: { type: "slack", target: "C1", audienceScopeId: scopeId("channel", "C1") },
+    runtime: { modelId: "claude-sonnet-5" },
+  });
+  await runNowSettled(scheduler, botCron.id);
+  assert.deepEqual(checkedOwners, ["U1", "U1", undefined], "a bot-actor cron is checked against company access");
 });
 
 test("a fire is told when its previous output was refused by the cron's destination", async () => {

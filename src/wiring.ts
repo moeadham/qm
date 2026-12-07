@@ -682,11 +682,15 @@ export function buildApp(
     ...directModelCredentials,
     async availability() {
       await gatewayCatalog?.refresh();
-      const direct = await directModelCredentials.availability();
+      const [direct, codex, claude] = await Promise.all([
+        directModelCredentials.availability(),
+        orgSubscription.connected("openai"),
+        orgSubscription.connected("anthropic"),
+      ]);
       return {
         ...direct,
-        ...((await orgSubscription.connected("openai")) ? { codexOAuth: true } : {}),
-        ...((await orgSubscription.connected("anthropic")) ? { anthropic: true } : {}),
+        ...(codex ? { codexOAuth: true } : {}),
+        ...(claude ? { anthropic: true } : {}),
         modelIds: new Set(Object.keys(gatewayTransport?.models ?? {})),
       };
     },
@@ -2874,7 +2878,7 @@ export function buildApp(
         scope,
         runtime,
         "cron",
-        actsAsScope(ownerId, scope) ? undefined : ownerId,
+        ownerId && !actsAsScope(ownerId, scope) ? ownerId : undefined,
       ),
     deleteCron: (id) => app.deleteCron(id, { actorId: "system" }),
     cronOrigin: (cron) => app.cronOrigin(cron),

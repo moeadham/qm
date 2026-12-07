@@ -83,7 +83,7 @@ export async function delegatedAuthorization(
   request: OrchestratorInput,
   deps: { runs: Pick<RunStore, "get">; sessions: Pick<SessionStore, "get" | "getByThread"> },
   options: { allowReadOnly?: boolean } = {},
-): Promise<{ origin: OrchestratorInput["origin"] } | undefined> {
+): Promise<Pick<OrchestratorInput, "origin" | "surface"> | undefined> {
   const seen = new Set<string>();
   let current = request;
   for (let depth = 0; depth < 32; depth++) {
@@ -142,7 +142,7 @@ export async function delegatedAuthorization(
         isPersonFire(parent) ||
         (parent.origin.kind === "ambient" && parent.origin.live === true && parent.conversation.kind !== "dm"))
     )
-      return { origin: parent.origin };
+      return { origin: parent.origin, surface: parent.surface };
     current = parent;
   }
 }

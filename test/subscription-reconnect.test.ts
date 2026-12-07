@@ -11,7 +11,9 @@ import {
   createUserModelCredentialStore,
   type UserModelCredentialStore,
 } from "../src/model/user-model-credential-store.ts";
-import { testAdvisoryLock, testMap } from "./support/test-database.ts";
+import { createPostgresMapFactory } from "../src/persistence/durable-map.ts";
+import { migrateDatabase } from "../src/persistence/pg-pool.ts";
+import { testAdvisoryLock, testDatabaseUrl, testMap } from "./support/test-database.ts";
 
 function fixture(refreshConnector?: Parameters<typeof createKeychain>[0]["refreshConnector"]) {
   const creds = testMap<KeychainCredential>();
@@ -118,18 +120,49 @@ test("reconnection survives an in-flight refresh and never blocks the other prov
   assert.equal(await accessToken(a, "alice", "openai"), "codex");
 });
 
-test("legacy Codex logins without expiry refresh from their access-token JWT deadline", async () => {
+test("0029 makes legacy Codex logins without expiry refresh on next use", async () => {
+  const url = testDatabaseUrl();
+  await migrateDatabase(url);
+  const maps = createPostgresMapFactory(url);
+  const creds = maps.map<KeychainCredential>("keychain_credentials", ["ownerId"]);
+  const owner = `legacy-${crypto.randomUUID()}`;
   let calls = 0;
-  const { make } = fixture(async () => {
-    calls++;
-    return { accessToken: "fresh", refreshToken: "rotated", expiresAt: Date.now() + 3600000 };
-  });
+  const make = () =>
+    createKeychain({
+      creds,
+      grants: testMap<KeychainGrant>(),
+      asks: testMap<KeychainAsk>(),
+      key: deriveConnectorKey("subscription-reconnect-test-key-material"),
+      lock: testAdvisoryLock(),
+      refreshConnector: async () => {
+        calls++;
+        return { accessToken: "fresh", refreshToken: "rotated", expiresAt: Date.now() + 3600000 };
+      },
+    });
   const k = make();
-  const accessToken = "e30." + Buffer.from(JSON.stringify({ exp: 1 })).toString("base64url") + ".sig";
-  await k.setConnectorToken("auth.openai.com", "alice", { accessToken, refreshToken: "refresh" }, "individual-model");
-  assert.equal((await k.connectorTokenStatus("auth.openai.com", "alice", "individual-model")).expiresAt, 1000);
-  assert.equal((await k.connectorDerivedAuth("auth.openai.com", "alice", "individual-model"))?.accessToken, "fresh");
+  await k.setConnectorToken(
+    "auth.openai.com",
+    owner,
+    { accessToken: "legacy", refreshToken: "refresh" },
+    "individual-model",
+  );
+  await k.setConnectorToken("claude.ai", owner, { accessToken: "claude", refreshToken: "refresh" }, "individual-model");
+  const version = async () =>
+    Number((await maps.pool.q("SELECT v FROM durable_map_versions WHERE tbl = 'keychain_credentials'"))[0]?.v);
+  const before = await version();
+  await maps.pool.q("DELETE FROM qm_schema_migrations WHERE id = 'migrations/0029-chatgpt-login-expiry'");
+  const migratedAt = Date.now();
+  await migrateDatabase(url);
+  assert.equal(await version(), before + 1);
+  const status = await make().connectorTokenStatus("auth.openai.com", owner, "individual-model");
+  assert.ok(status.expiresAt !== undefined && status.expiresAt >= migratedAt - 1000 && status.expiresAt <= Date.now());
+  assert.equal((await make().connectorTokenStatus("claude.ai", owner, "individual-model")).expiresAt, undefined);
+  assert.equal((await make().connectorDerivedAuth("auth.openai.com", owner, "individual-model"))?.accessToken, "fresh");
   assert.equal(calls, 1);
+  assert.ok(
+    ((await make().connectorTokenStatus("auth.openai.com", owner, "individual-model")).expiresAt ?? 0) > Date.now(),
+  );
+  await maps.pool.close();
 });
 
 test("failed Claude refresh is visible as reconnect-required without disabling Codex", async () => {

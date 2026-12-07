@@ -5623,3 +5623,4 @@ INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0025-i
 INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0026-todo-profiles', '445d938fca30f0354267978ccc55783db17ed600adc9f222175546b11dcee5f6');
 INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0027-discord-channels', 'dee9eca42402eccb50985af1e1fba49b860cc900349c37f4b2286bea30fd7a9d');
 INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0028-model-account-company-or-personal', 'a6e6c5ca8f69679c8e771fe071405965648bcd9768be5188d9304eed13c33612');
+INSERT INTO public.qm_schema_migrations(id, checksum) VALUES ('migrations/0029-chatgpt-login-expiry', 'ad976e4481990a208151ad9d1879f7b81274bd03cd44afa400ad52dc2a1c7374');

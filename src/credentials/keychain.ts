@@ -1,5 +1,4 @@
 import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
-import { tokenExpiry } from "../model/chatgpt-auth-file.ts";
 import { orgId as configOrgId } from "../config.ts";
 import { randomBytes } from "node:crypto";
 import { actingScope, scopeId as toScopeId, parseScopeId, type Destination, type ScopeId } from "../types.ts";
@@ -876,8 +875,7 @@ export function createKeychain(deps: {
   ): Promise<KeychainCredential | null> {
     const ids = [...new Set([principalId, ...personIds(principalId)])].map((id) => oauthId(host, id, accountType));
     const recs = await deps.creds.getMany(ids);
-    const rec = ids.map((id) => recs.find((found) => found.id === id)).find((found) => found !== undefined);
-    return rec ? withInferredExpiry(rec) : null;
+    return ids.map((id) => recs.find((rec) => rec.id === id)).find((rec) => rec !== undefined) ?? null;
   }
 
   async function recToOAuthToken(rec: KeychainCredential): Promise<OAuthToken> {
@@ -910,22 +908,10 @@ export function createKeychain(deps: {
   const unexpiredAccessToken = async (rec: KeychainCredential) =>
     oauthExpired(rec, now(), oauthSkew) ? null : accessTokenOf(rec);
 
-  async function withInferredExpiry(rec: KeychainCredential): Promise<KeychainCredential> {
-    if (
-      rec.expiresAt !== undefined ||
-      rec.host !== "auth.openai.com" ||
-      rec.refresh?.accountType !== "individual-model"
-    )
-      return rec;
-    const expiresAt = tokenExpiry({ access_token: (await accessTokenOf(rec)) ?? undefined });
-    return expiresAt === undefined ? rec : { ...rec, expiresAt };
-  }
-
   async function refreshAndStore(id: string, host: string, refresh: OAuthRefresh): Promise<string | null> {
     return lock.withLock(`keychain-connector-refresh:${id}`, async () => {
-      const found = await deps.creds.get(id);
-      if (!found) return null;
-      const rec = await withInferredExpiry(found);
+      const rec = await deps.creds.get(id);
+      if (!rec) return null;
       if (!refreshDue(rec)) return accessTokenOf(rec);
       const stored = await tryDecrypt(rec, recToOAuthToken);
       if (!stored?.refreshToken) return unexpiredAccessToken(rec);
@@ -976,8 +962,7 @@ export function createKeychain(deps: {
     });
   }
 
-  async function connectorTokenForRecord(found: KeychainCredential): Promise<string | null> {
-    const rec = await withInferredExpiry(found);
+  async function connectorTokenForRecord(rec: KeychainCredential): Promise<string | null> {
     const refresh = deps.refreshConnector;
     if (refresh && rec.refresh?.refreshTokenEnc && rec.host && refreshDue(rec)) {
       const refreshKey = `${currentTenant()}\0${rec.id}`;

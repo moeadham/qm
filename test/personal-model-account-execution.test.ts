@@ -7,6 +7,7 @@ import type { AgentTurnInput } from "../src/agent/agent.ts";
 import { resolveModel } from "../src/model/pi-models.ts";
 import { testConfig } from "./support/test-config.ts";
 import { runNowSettled } from "./support/settle.ts";
+import { testCapability } from "./support/session-syscalls.ts";
 import { personalScope, scopeActor, scopeId } from "../src/types.ts";
 
 const turns: AgentTurnInput[] = [];
@@ -155,6 +156,47 @@ test("a person's cron and monitor fires run on their personal account while thei
     await built.runtime.stop();
   }
 });
+
+for (const [surface, account] of [
+  ["webhook", "company"],
+  ["cron", "personal"],
+] as const) {
+  test(`a subagent of a person's ${surface} fire runs on ${account} access`, async () => {
+    turns.length = 0;
+    const built = buildApp(testConfig({ openaiApiKey: "company-openai" }));
+    await built.userModelCredentials.setApiKey("U1", "openai", "personal-openai");
+    await built.config.setPersonalModelAuth("U1", true);
+    const threadRef = `${surface}:subagent-account:fire`;
+    const submitted = await built.app.turn({
+      surface,
+      actor: { externalId: "U1" },
+      conversation: { kind: "dm", threadRef },
+      text: "report",
+      origin: { kind: "automation", fire: true },
+      async: true,
+    });
+    built.runtime.start();
+    try {
+      const parent = await built.runs.waitFor(submitted.runId!, 5_000);
+      const session = (await built.sessions.getByThread(threadRef))!;
+      const binding = { session, scopeId: session.scopeId, request: { ...parent.request, runId: parent.id } };
+      const opened = await built.sessionSyscalls
+        .forTurn({ ...binding, capability: testCapability(binding) })
+        .open({ task: "dig into the report" });
+      assert.ok(opened.ok, JSON.stringify(opened));
+      const child = (await built.sessions.get(opened.sessionId))!;
+      const [queued] = await built.runs.list({ threadRef: child.threadRef, limit: 1 });
+      const finished = await built.runs.waitFor(queued!.id, 5_000);
+      assert.equal(finished.status, "done", JSON.stringify(finished.result));
+      assert.deepEqual(
+        turns.find((turn) => turn.runId === finished.id)?.providerKeys,
+        account === "personal" ? { openai: "personal-openai" } : undefined,
+      );
+    } finally {
+      await built.runtime.stop();
+    }
+  });
+}
 
 for (const actsAsChannel of [false, true]) {
   test(`a cron pinned to a model only its owner's ChatGPT login serves ${actsAsChannel ? "drops it when the cron acts as its channel" : "keeps that model when it fires"}`, async () => {

@@ -100,7 +100,7 @@ export interface SchedulerDeps {
     cronId: string,
     onClaimed?: () => Promise<void>,
   ) => Promise<{ status?: TurnResult["status"]; note?: string; inFlight?: boolean; duplicate?: boolean }>;
-  runtimeError?: (scope: ScopeId, runtime: RuntimeChoice, ownerId: string) => Promise<string | null>;
+  runtimeError?: (scope: ScopeId, runtime: RuntimeChoice, ownerId?: string) => Promise<string | null>;
 }
 
 function truncate(s: string, maxChars: number): string {
@@ -314,7 +314,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     let outcome: Awaited<ReturnType<typeof runTrigger>>;
     try {
       const runtimeProblem = cron.runtime
-        ? await deps.runtimeError?.(cron.ownerScopeId, cron.runtime, cron.owner)
+        ? await deps.runtimeError?.(cron.ownerScopeId, cron.runtime, cron.botActor ? undefined : cron.owner)
         : null;
       const { personaId, project, persona } = (await deps.cronOrigin?.(cron)) ?? {};
       const withProject = cron.destination && project ? { ...cron.destination, project } : cron.destination;

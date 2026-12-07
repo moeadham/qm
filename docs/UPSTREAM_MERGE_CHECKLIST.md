@@ -21,8 +21,6 @@ run its automated checks, and exercise the user-visible paths in staging.
 - [ ] Credential refresh/replacement/deletion is serialized across core
       instances. A stale refresh must not overwrite a newer token or revive a
       credential that was disconnected.
-- [ ] Legacy Codex records without explicit expiry metadata infer expiry from
-      the access-token JWT and refresh normally.
 - [ ] Provider refresh errors are visible and do not first delete a still-usable
       credential.
 - [ ] A temporary OAuth refresh failure is retried, and a synchronous web turn

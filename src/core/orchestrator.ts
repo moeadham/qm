@@ -1434,8 +1434,9 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         personalModelAuth:
           speakerTurn ||
           (personFireTurn && !sessionTurn && firesOnOwnersModel(input)) ||
-          !!delegated ||
-          !!readOnlyDelegation,
+          [delegated, readOnlyDelegation].some(
+            (parent) => !!parent && (parent.origin.kind !== "automation" || firesOnOwnersModel(parent)),
+          ),
         swarmBinding,
         connectorEnv,
       });
