@@ -1,5 +1,6 @@
 import { escapeHtml } from "../../plugins/chassis/src/http.ts";
-import { emailConfigProblems, mailerFor, type EmailConfig } from "../../plugins/chassis/src/email-config.ts";
+import { mailerFor } from "../../plugins/auth/src/email.ts";
+import { emailConfigProblems, type EmailConfig } from "../../plugins/chassis/src/email-config.ts";
 import type { Mailer } from "../../plugins/chassis/src/resend.ts";
 
 export const INVITE_EMAIL_NOT_CONFIGURED =

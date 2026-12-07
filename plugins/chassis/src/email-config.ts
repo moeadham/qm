@@ -1,8 +1,3 @@
-import { createTransport } from "nodemailer";
-import { resendMailer, type Mailer } from "./resend.ts";
-
-const SMTP_TIMEOUT_MS = 15_000;
-
 type EmailTransportKind = "resend" | "smtp";
 
 type SmtpTlsMode = "starttls" | "implicit" | "none";
@@ -87,35 +82,4 @@ export function emailConfigProblems(cfg: EmailConfig, production: boolean): stri
       "SMTP_TLS=none may not be used in production — SMTP credentials would cross the network in cleartext",
     );
   return problems;
-}
-
-function smtpMailer(cfg: EmailConfig): Mailer {
-  const { host, port, username, password, tls } = cfg.smtp;
-  const transport = createTransport({
-    host,
-    port,
-    secure: tls === "implicit",
-    requireTLS: tls === "starttls",
-    ignoreTLS: tls === "none",
-    auth: { user: username, pass: password },
-    connectionTimeout: SMTP_TIMEOUT_MS,
-    greetingTimeout: SMTP_TIMEOUT_MS,
-    socketTimeout: SMTP_TIMEOUT_MS,
-  });
-  return {
-    async send(message) {
-      const info = await transport.sendMail({
-        from: cfg.emailFrom,
-        ...message,
-        textEncoding: "base64",
-        headers: { "Auto-Submitted": "auto-generated" },
-      });
-      return info.response;
-    },
-  };
-}
-
-export function mailerFor(cfg: EmailConfig): Mailer | null {
-  if (!emailConfigured(cfg)) return null;
-  return cfg.transport === "smtp" ? smtpMailer(cfg) : resendMailer(cfg.resendApiKey, cfg.emailFrom);
 }
