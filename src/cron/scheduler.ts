@@ -1,4 +1,4 @@
-import { cronTriggerAuthority } from "./authority.ts";
+import { cronRuntimeActor, cronTriggerAuthority } from "./authority.ts";
 import { WorkAdmissionClosed, type AdmittedWork } from "../util/admitted-work.ts";
 import { randomUUID } from "node:crypto";
 import { wornOn, type ScopeId, type TurnRequest, type TurnResult } from "../types.ts";
@@ -314,7 +314,7 @@ export function createScheduler(deps: SchedulerDeps): Scheduler {
     let outcome: Awaited<ReturnType<typeof runTrigger>>;
     try {
       const runtimeProblem = cron.runtime
-        ? await deps.runtimeError?.(cron.ownerScopeId, cron.runtime, cron.botActor ? undefined : cron.owner)
+        ? await deps.runtimeError?.(cron.ownerScopeId, cron.runtime, cronRuntimeActor(cron))
         : null;
       const { personaId, project, persona } = (await deps.cronOrigin?.(cron)) ?? {};
       const withProject = cron.destination && project ? { ...cron.destination, project } : cron.destination;

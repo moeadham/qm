@@ -426,3 +426,25 @@ test("a company ChatGPT login maps company OpenAI ids to its served id, and fail
   await assert.rejects(routes.route("gpt-5.6-sol"), /organization's ChatGPT login needs reconnecting/);
   assert.equal(await routes.utility("gpt-5.6-sol"), undefined);
 });
+
+test("a bot cron cannot be saved on a model only its owner's personal login serves", async (t) => {
+  const built = buildApp(testConfig({ anthropicApiKey: "company-anthropic" }));
+  t.after(() => built.runtime.stop());
+  await built.userModelCredentials.setOAuth("U1", "openai", {
+    accessToken: "personal-oauth",
+    expiresAt: Date.now() + 3_600_000,
+  });
+  await built.config.setPersonalModelAuth("U1", true);
+  const create = (botActor: boolean) =>
+    built.app.createCron({
+      owner: "U1",
+      createdBy: "U1",
+      ownerScopeId: personalScope("U1"),
+      schedule: { everyMs: 3_600_000 },
+      action: "daily report",
+      runtime: { modelId: "codex/gpt-5.6-terra" },
+      ...(botActor ? { botActor: true } : {}),
+    });
+  assert.equal((await create(false)).runtime?.modelId, "codex/gpt-5.6-terra");
+  await assert.rejects(create(true));
+});

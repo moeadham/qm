@@ -128,7 +128,7 @@ import type {
 import type { Cron, Monitor, Webhook } from "./triggers/types.ts";
 import type { Loop, LoopItem, LoopOutput, ShipGrant } from "./loops/types.ts";
 import type { SurfaceContextRequest } from "./reach/reach.ts";
-import { actsAsScope, personalScope, scopeId } from "./types.ts";
+import { personalScope, scopeId } from "./types.ts";
 import { createPostgresAuditLog } from "./admin/postgres-audit-log.ts";
 import { createPostgresAppPageViewLog, type AppPageViewLog } from "./deploy/page-views.ts";
 import type { BudgetTracker } from "./ratelimit/budget.ts";
@@ -2873,13 +2873,7 @@ export function buildApp(
       (await memoryTidy.skipFire(cron)) ?? (await suggestedActivities.skipFire(cron)) ?? todos.skipFire(cron),
     notebookOnlyMemory: (cron) => memoryTidy.manages(cron),
     runtimeError: (scope, runtime, ownerId) =>
-      availableRuntimeError(
-        { deps: runtimeDeps },
-        scope,
-        runtime,
-        "cron",
-        ownerId && !actsAsScope(ownerId, scope) ? ownerId : undefined,
-      ),
+      availableRuntimeError({ deps: runtimeDeps }, scope, runtime, "cron", ownerId),
     deleteCron: (id) => app.deleteCron(id, { actorId: "system" }),
     cronOrigin: (cron) => app.cronOrigin(cron),
     advisoryLock,

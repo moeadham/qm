@@ -2,7 +2,7 @@ import { loopAdministration } from "./loop-administration.ts";
 import { cronAdministration } from "./cron-administration.ts";
 import type { ScopeId } from "../types.ts";
 import { orgId as orgIdOf } from "../config.ts";
-import { actsAsScope, parseScopeId, scopeId, slackAppOf, wornOn } from "../types.ts";
+import { parseScopeId, scopeId, slackAppOf, wornOn } from "../types.ts";
 import { personIds, personKey, personKeys, samePersonInDirectory, samePersonMatcher } from "../directory/person.ts";
 import type { DirectoryMember } from "../directory/directory-store.ts";
 import type { Destination } from "../types.ts";
@@ -27,6 +27,7 @@ import { signInMembers } from "../directory/sign-in-members.ts";
 import { hasRevisionEvents, recordMessageRevisions } from "../slack/message-revisions.ts";
 import { answerWebContextRequest } from "./web-context.ts";
 import { availableRuntime, validateRuntimeChoice } from "./runtime-config.ts";
+import { cronRuntimeActor } from "../cron/authority.ts";
 import { assertCronRuntime } from "../cron/runtime.ts";
 import type { Cron } from "../triggers/types.ts";
 import { linkedChanges, notifyLinkedCronPause, withSharing } from "./app-cron-share.ts";
@@ -184,19 +185,13 @@ export function createMessagingMethods(
   };
 
   const validateRuntime = async (
-    cron: Pick<Cron, "runtime" | "ownerScopeId" | "loopId" | "action" | "message" | "owner">,
+    cron: Pick<Cron, "runtime" | "ownerScopeId" | "loopId" | "action" | "message" | "owner" | "botActor">,
   ) => {
     assertCronRuntime(cron);
     if (!cron.runtime) return cron.runtime;
     const invalid = validateRuntimeChoice(cron.runtime);
     if (invalid) throw new Error(invalid);
-    const available = await availableRuntime(
-      { deps },
-      cron.ownerScopeId,
-      cron.runtime,
-      "cron",
-      actsAsScope(cron.owner, cron.ownerScopeId) ? undefined : cron.owner,
-    );
+    const available = await availableRuntime({ deps }, cron.ownerScopeId, cron.runtime, "cron", cronRuntimeActor(cron));
     if ("error" in available) throw new Error(available.error);
     return available.choice;
   };
