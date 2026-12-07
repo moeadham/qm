@@ -3,8 +3,8 @@ import type { Transcribe } from "../model/transcribe.ts";
 import type { AuditLog } from "../audit/audit-log.ts";
 import { discordAlias, mintDiscordLinkTicket, unlinkDiscordAccount } from "../identity/discord-link.ts";
 import type { PrincipalLinkService } from "../identity/principal-links.ts";
-import type { RateLimiter } from "../ratelimit/rate-limiter.ts";
-import type { DeploymentAccessRequest } from "../surfaces/deploy-access.ts";
+import type { DeliveryStore } from "../delivery/delivery-store.ts";
+import type { ReplayDedupe } from "../auth/replay-dedupe.ts";
 import {
   availableRuntimeError,
   matchRuntimeModel,
@@ -14,9 +14,9 @@ import {
 } from "../api/runtime-config.ts";
 import { setSessionRuntime } from "../api/session-runtime.ts";
 import type { SessionStore } from "../sessions/session-store.ts";
-import type { RuntimeChoice } from "../harness/harness.ts";
-import type { Session, SessionRuntime, TurnOrigin } from "../types.ts";
-import { resolveTurnOrigin, resumesOwnersTask } from "../core/turn-origin.ts";
+import type { RuntimeChoice } from "../agent/agent.ts";
+import type { Destination, Session, TurnOrigin } from "../types.ts";
+import { resumesOwnersTask } from "../core/turn-origin.ts";
 import { deliversRunResult } from "../delivery/run-result-delivery.ts";
 import {
   createSurfaceCoreClient,
@@ -25,6 +25,9 @@ import {
 } from "../surfaces/surface-core-client.ts";
 
 const STATUS_ADOPT_WAIT_MS = 5_000;
+const LINK_PROMPT_INTERVAL_MS = 6 * 3_600_000;
+
+type DeploymentAccessRequest = NonNullable<Destination["deploymentAccess"]>;
 
 export type WatchableRun = { runId: string; threadRef: string; placeholder?: string } & (
   { kind: "reply"; target: string; dm: boolean; origin: TurnOrigin } | { kind: "status" }
@@ -49,24 +52,23 @@ export interface DiscordCoreClient extends SurfaceCoreClient {
 
 export type ModelMenu = Awaited<ReturnType<typeof userRuntimeConfigBody>>;
 
-export interface SessionModels {
+interface SessionModels {
   session: Session;
   menu: ModelMenu;
-  current: SessionRuntime;
-  skipped?: SessionRuntime;
+  current: RuntimeChoice;
+  skipped?: RuntimeChoice;
 }
 
-export type SetModelResult =
-  | { ok: true; choice: RuntimeChoice | null }
-  | { ok: false; error: string; candidates?: Array<{ harnessId: string; modelId: string }> };
+type SetModelResult = { ok: true; choice: RuntimeChoice | null } | { ok: false; error: string; candidates?: string[] };
 
 export interface DiscordCoreClientDeps extends SurfaceCoreClientDeps {
   principalLinks: Pick<PrincipalLinkService, "unlink">;
-  linkPrompts: RateLimiter;
+  linkPrompts: Pick<ReplayDedupe, "claim">;
+  deliveries: Pick<DeliveryStore, "onEnqueue" | "get">;
   orgId: string;
   signingSecret?: string;
   portalUrl?: string;
-  auditLog?: Pick<AuditLog, "record">;
+  auditLog?: Pick<AuditLog, "record" | "recordMany">;
   runtime?: RuntimeDeps;
   sessions: Pick<SessionStore, "getByThread" | "getForParticipant" | "setRuntime">;
   discordChannels: Pick<DiscordChannels, "remember">;
@@ -90,7 +92,7 @@ export function createDiscordCoreClient(deps: DiscordCoreClientDeps): DiscordCor
     if (!session) return null;
     if (opts.refresh !== false) await deps.runtime.refreshModels?.();
     const menu = await userRuntimeConfigBody({ deps: deps.runtime }, session.scopeId, principalId);
-    const pinned = session.runtime;
+    const pinned = session.runtime ? { modelId: session.runtime.modelId } : undefined;
     if (!pinned || opts.refresh === false) return { session, menu, current: pinned ?? menu.effective };
     const problem = await availableRuntimeError(
       { deps: deps.runtime },
@@ -116,7 +118,7 @@ export function createDiscordCoreClient(deps: DiscordCoreClientDeps): DiscordCor
           watchable.push({ ...seen, kind: "status" });
           continue;
         }
-        const origin = resolveTurnOrigin(run.request);
+        const origin = run.request.origin;
         const target = run.request.deliveryTarget;
         if (run.request.surface !== "discord" || !target || origin.kind === "ambient") continue;
         watchable.push({
@@ -142,18 +144,12 @@ export function createDiscordCoreClient(deps: DiscordCoreClientDeps): DiscordCor
       if (!runtime || found === undefined) return { ok: false, error: "runtime_unavailable" };
       if (!found) return { ok: false, error: "no_session" };
       const { session, menu } = found;
-      const current = found.skipped ?? found.current;
       let choice: RuntimeChoice | null = null;
       if (query.toLowerCase() !== "default") {
-        const match = matchRuntimeModel(menu, query, menu.approvedHarnesses);
+        const match = matchRuntimeModel(menu, query);
         if (!match.ok) return match;
-        const kept = {
-          harnessId: match.harnessId,
-          modelId: match.modelId,
-          effortLevel: current.effortLevel ?? "auto",
-          fastMode: current.fastMode ?? false,
-        };
-        choice = validateRuntimeChoice(kept) ? { ...kept, effortLevel: "auto", fastMode: false } : kept;
+        choice = { modelId: match.modelId };
+        if (validateRuntimeChoice(choice)) return { ok: false, error: validateRuntimeChoice(choice)! };
       }
       const out = await setSessionRuntime(
         { sessions: deps.sessions, runtime, ...(deps.auditLog ? { auditLog: deps.auditLog } : {}) },
@@ -173,8 +169,8 @@ export function createDiscordCoreClient(deps: DiscordCoreClientDeps): DiscordCor
       return `${base}/connect/discord?${new URLSearchParams({ t: ticket }).toString()}`;
     },
 
-    async allowLinkPrompt(discordId) {
-      return (await deps.linkPrompts.check(`discord-link-prompt:${discordId}`)).allowed;
+    allowLinkPrompt(discordId) {
+      return deps.linkPrompts.claim(`discord-link-prompt:${discordId}`, Date.now() + LINK_PROMPT_INTERVAL_MS);
     },
 
     async deploymentAccessRequest(deliveryId) {

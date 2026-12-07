@@ -34,10 +34,13 @@ test("core invitation mail uses the configured SMTP transport without a Resend k
     assert.ok(server.transcript.includes("MAIL FROM:<no-reply@example.test>"));
     assert.ok(server.transcript.includes("RCPT TO:<guest@example.test>"));
     assert.equal(server.messages.length, 1);
-    assert.ok(
-      server.messages[0]!.includes(Buffer.from(invite.text.replace(/\n/g, "\r\n")).toString("base64").slice(0, 60)),
-    );
     assert.match(server.messages[0]!, /multipart\/alternative/);
+    const plain =
+      /Content-Type: text\/plain; charset=utf-8\nContent-Transfer-Encoding: base64\n\n([A-Za-z0-9+/=\n]+)/.exec(
+        server.messages[0]!,
+      );
+    assert.ok(plain);
+    assert.equal(Buffer.from(plain[1]!.replaceAll("\n", ""), "base64").toString("utf8"), invite.text);
   } finally {
     await server.close();
   }

@@ -18,7 +18,7 @@ The [patched version](https://github.com/moeadham/qm/tree/main) adds:
 
 <div align="center">
 
-**A multiplayer agent harness for work. In Slack and on the web.**<br>
+**A multiplayer agent harness for teams. In Slack and on the web.**<br>
 Run it in your own cloud, with your own models and keys.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/yc-software/qm/cicd.yml?branch=main&label=CI&style=flat-square)](https://github.com/yc-software/qm/actions/workflows/cicd.yml)
@@ -26,30 +26,37 @@ Run it in your own cloud, with your own models and keys.
 [![node](https://img.shields.io/badge/node-24.15%2B-3178c6?style=flat-square)](./package.json)
 [![npm](https://img.shields.io/npm/v/@yc-software/qm?label=npm&color=000&style=flat-square)](https://www.npmjs.com/package/@yc-software/qm)
 
-[Deploy](#deploy-it-for-your-org) · [How it works](#how-it-works) · [Security model](#security-and-secrets) · [Customize](#customize-your-instance) · [Contribute](#contributing) · [Documentation](#going-deeper)
+[Deploy](#deploy-it-for-your-org) · [How it works](#how-it-works) · [Security model](#security-and-secrets) · [Customize](#customize-your-instance) · [Contribute](#contributing) · [Documentation](https://labs.ycombinator.com/qm/)
 
 </div>
 
 ## Overview
 
 Most agents are designed like personal assistants. You can make one work for a whole
-company, but it quickly gets complex. QM is designed for startups. Employees each get
+team, but it quickly gets complex. QM is designed for teams. Everyone gets
 their own isolated workspace, and can also collaborate with the agent in channels, group messages, and projects.
 
 Each person and each room has its own scoped memory, files, keychain view, permissions,
 crons, web apps, and durable sandbox.
 
-It's built with open source in mind. Pick your own harness and model and switch between
-them. Pi and Claude Code both drive the same core, and Pi runs models from many
-providers, so a deployment isn't tied to any single vendor.
+Agents are always on. Each one has its own computer and memory, and keeps working on
+schedules and webhooks while you're away. Hosted always-on agents like ChatGPT Dots and
+Grok Bot run in the vendor's cloud on the vendor's models. QM runs in yours.
+
+It's built with open source in mind. Pick your own model and switch between models; Pi
+runs models from many providers, so a deployment isn't tied to any single vendor.
 
 ## Setup
 
 Tell your coding agent of choice `Let's deploy https://github.com/yc-software/qm`. From here, it should follow the deployment guide in this repo.
 
-You can also try out a 3rd-party hosted version of QM [here](https://www.agent37.com/qm).
+An easy way to run QM yourself is with [DigitalOcean](https://marketplace.digitalocean.com/apps/yc-qm), [E2B](https://e2b.dev/docs/agents/qm), [Render](https://render.com/docs/deploy-yc-qm), or [Superserve](https://docs.superserve.ai/integrations/agent-platforms/qm).
+
+If you'd rather a fully hosted option, you can try [Agent 37](https://www.agent37.com/qm).
 
 If you're an infra provider interested in offering a hosted version of QM, feel free to reach out.
+
+If you're at a bigger company and are interested in a hosted version of QM, let us know [here](https://docs.google.com/forms/d/e/1FAIpQLSfEAhWOYgGHSNHHm7Ae5rS0qH72tZgjA32jDvNmhfFMGsTfOg/viewform).
 
 ## Features
 
@@ -58,7 +65,7 @@ If you're an infra provider interested in offering a hosted version of QM, feel 
 - **Slack and web.** The same identity and configuration carries between Slack and the
   web app.
 - **Admin control.** Set org-level configuration, security and sharing postures. Choose which
-  harnesses and models are available.
+  models are available.
 - **Web apps.** Spin up custom internal apps and publish them to the right people.
 - **Shared skills.** Skills are scope-owned and shareable by grant, with admin-gated
   promotion to the whole org and skill packs imported from git repositories.
@@ -81,7 +88,7 @@ flowchart LR
 
   subgraph CORE["Headless core"]
     API["API · identity · policy · scheduler"]
-    LOOP["Agent loop<br/>(Pi, Claude Code)"]
+    LOOP["Agent loop<br/>(Pi)"]
     API <--> LOOP
   end
 
@@ -91,32 +98,33 @@ flowchart LR
   LOOP <--> SBX
 ```
 
-For durability, set `DATABASE_URL` and `SESSION_STORE=postgres` — without it, sessions
-live in process memory and vanish on restart. To exercise a branch against a real model and real Postgres, run
-`npm run dev-instance:web` for web/admin or `npm run dev-instance:slack` for Slack.
+Core requires Postgres: set `DATABASE_URL`. Tests need one too: `DATABASE_URL=<disposable Postgres> npm test` creates a
+throwaway database per test file and per test app. To exercise a branch against a real model and real Postgres, run
+`npm run dev-instance:web` for the web UI and settings or `npm run dev-instance:slack` for Slack.
 Use `npm run dev-instance:both` when testing both surfaces together. Bare
 `npm run dev-instance` defaults to web for new instances and preserves the surface
 on reload. Switch an existing instance with an explicit surface command.
 
 ## How it works
 
-Every turn runs through a central core, which can use a variety of models and harnesses
+Every turn runs through a central core, which can use a variety of models
 to generate the response. A Postgres persistence layer holds user data, session history,
 and other durable state. The agent has a small, fixed tool surface; one of those tools is
 `execute`, which runs commands in the scope's own isolated sandbox — its durable computer,
-where installed tools stay installed. The web UI and admin panel share one service; the portal and optional built-in
-auth broker share another. These modules communicate with core over its HTTP API.
-See [combined services](docs/combined-services.md) for configuration and migration;
+where installed tools stay installed. Core also serves the public front door: sign-in, the optional built-in
+auth broker, and the web UI, whose browser bundle ships as a static release that `qm ui publish` can update
+without restarting core. These modules communicate with core over its HTTP API.
+See [the core-hosted front door](docs/combined-services.md) for configuration and migration;
 Slack is an optional in-process plugin that core starts
 and supervises through a direct service client.
 
 The core runs TypeScript directly on Node and uses Fastify for HTTP. The Slack plugin
 uses Bolt; the web UI builds with Vite and renders with Lit.
 
-The core itself is generic. Everything specific to one company — org config, custom tools
+The core itself is generic. Everything specific to one team — org config, custom tools
 and skills, sandbox image, infrastructure — lives in a **deployment directory** that the
-[`qm` CLI](./cli/README.md) validates and deploys. Every substrate (harness, session
-store, sandbox, memory) sits behind an interface. Memory can also be routed by scope to
+[`qm` CLI](./cli/README.md) validates and deploys. Every substrate (session store,
+sandbox, memory) sits behind an interface. Memory can also be routed by scope to
 [external providers](./docs/memory-providers.md) while retaining the built-in notebook.
 
 ## Security and secrets
@@ -126,7 +134,7 @@ agent acts as the person it's working for, with their credentials and permission
 everything it does is audited. An org picks one security posture, which narrower scopes
 can only tighten:
 
-- **Strict** — every harness tool call pauses for human approval, except the two
+- **Strict** — every agent tool call pauses for human approval, except the two
   no-effect turn enders.
 - **Auto** (default) — blocks private-network access.
 - **Dangerous** — no tool approval gates, and content screening only observes.
@@ -138,14 +146,22 @@ posture. `observe` only records verdicts in the audit log. `enforce` quarantines
 flagged content pending release approval, except under Dangerous, which caps
 screening at `observe`.
 
-The predeclared command policy — approval rules and hard denials for things like
-recursive deletes or destructive SQL — applies in every posture, Dangerous included.
+Command policy ships with no rules. An administrator can add approval rules and hard
+denials, for example for recursive deletes or destructive SQL, in the admin Command policy
+card or with `PUT /v1/admin/scopes/<scopeId>/command-policy`. Configured rules apply in
+every posture, Dangerous included.
 
 Sharing posture is independent:
 
-- **Isolated** (default) — resources stay in their scope unless explicitly shared.
-- **Open** — on a live authenticated internal human turn, the speaker's opted-in personal
-  files, artifacts, skills, and memory may be read in an opted-in shared room.
+- **Isolated** — saving this posture for an organization, person or room prevents recall from that room in the person's DM. The deployment default alone does not.
+- **Open** — on an authenticated internal turn that carries a person's authority, that
+  person's opted-in personal files, artifacts, and skills may be read in an opted-in
+  shared room. Shared rooms cannot read personal memory.
+
+Ask QM in your own DM about a room you belong to. It can recall its notes from that
+room or project, and messages it saw in a Slack channel or group DM. It never searches
+another person's DM. Once QM's roster records that you left, new searches stop finding
+the room's content; earlier replies stay in the conversation.
 
 [`SECURITY.md`](./SECURITY.md) has the threat model, the operator assumptions, and the
 known limitations.
@@ -156,9 +172,11 @@ Create an organization-owned deployment repository that depends on `@yc-software
 
 ```bash
 npm exec --yes --package=@yc-software/qm@latest -- \
-  qm init . --org <slug> --target <fly-or-aws>
+  qm init . --org <slug> --target <aws|render|fly>
 npm install
 ```
+
+Render also needs `--repo` and `--branch`; see [`docs/getting-started.md`](./docs/getting-started.md).
 
 Initialization materializes a deployment skill for an agent and walks through
 infrastructure, web sign-in, connector credentials, optional Slack access, deployment,
@@ -250,6 +268,7 @@ upstream source history to merge.
 
 ## Going deeper
 
+- [labs.ycombinator.com/qm](https://labs.ycombinator.com/qm/) — the documentation site
 - [`docs/getting-started.md`](./docs/getting-started.md) — first run, end to end
 - [`cli/README.md`](./cli/README.md) — the `qm` CLI and the deployment directory contract
 - [`docs/deploy-directory.md`](./docs/deploy-directory.md) — the deployment directory in full
@@ -259,7 +278,8 @@ upstream source history to merge.
 - [`.env.example`](./.env.example) — every knob, documented in place
 - [`docs/swarms.md`](./docs/swarms.md) — durable agent pools, scoped messages, and blank Modal workers
 - [`docs/model-gateway.md`](./docs/model-gateway.md) — discover and route models through a gateway
-- [`plugins/`](./plugins) — the surfaces (Slack, web UI, admin, portal)
+- [`docs/ollama.md`](./docs/ollama.md) — run turns on local models with Ollama
+- [`plugins/`](./plugins) — the surfaces core hosts (web UI, portal, auth broker)
 
 ## License
 

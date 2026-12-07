@@ -1,4 +1,5 @@
-import { GmailReadError, getSentEmail, listSentEmails } from "../../connectors/gmail-sent.ts";
+import { getSentEmail, listSentEmails } from "../../connectors/gmail-sent.ts";
+import { GmailApiError } from "../../connectors/gmail-api.ts";
 import { orgId as configOrgId } from "../../config.ts";
 import {
   authorizeUrl,
@@ -6,25 +7,27 @@ import {
   openOAuthState,
   PROVIDERS,
   oauthProvider,
-  withPublicOAuthClients,
   sealOAuthState,
-  createSecretClientResolver,
   generateCodeVerifier,
   codeChallengeS256,
-  type OAuthClientResolver,
   type AccountType,
   type OAuthState,
+  ACCOUNT_TYPES,
+  isAccountType,
+  keychainRowPath,
+  oauthCallbackUrl,
 } from "../../connectors/oauth.ts";
-import { CONNECTOR_STATUS_ACCOUNT_TYPES, providerTokenStatuses } from "../../credentials/connector-status.ts";
+import { providerTokenStatuses } from "../../credentials/connector-status.ts";
 import type { ConnectorTokenStore, DerivedOAuthAuth, OAuthTokenStatus } from "../../credentials/keychain.ts";
-import { createEnvSecretSource } from "../../credentials/secret-source.ts";
 import type { ServerDeps } from "../deps.ts";
 import { personKey, samePerson } from "../../directory/person.ts";
-import { errMessage } from "../../util/errors.ts";
+import { errMessage, swallowAs } from "../../util/errors.ts";
 import { normalizeInboundExpiresAt } from "../expiry.ts";
 import { sendJson, sendRedirect } from "../http.ts";
-import { audit } from "./shared.ts";
+import { audit, isObj, requirePersonAuthority, resolveSelfRead } from "./shared.ts";
 import type { ApiCtx, BaseCtx, Route } from "./route.ts";
+import { forInboxLoopsPeople } from "./loops.ts";
+import { returnPathSession } from "../../connectors/connection-wake.ts";
 
 const OAUTH_STATE_MAX_AGE_MS = 10 * 60_000;
 function oauthStateSecret(deps: ServerDeps, signingSecret: string | undefined): string {
@@ -48,29 +51,19 @@ export async function resumeOAuthFlow(
   const state =
     (deps.oauthFlows ? await deps.oauthFlows.finish(param) : null) ??
     (await openOAuthState(param, { secret: oauthStateSecret(deps, secret), maxAgeMs: OAUTH_STATE_MAX_AGE_MS }));
-  if (
-    !deps.replayDedupe ||
-    !(await deps.replayDedupe.claim(`oauth:${state.nonce}`, state.issuedAt + OAUTH_STATE_MAX_AGE_MS))
-  ) {
+  if (!(await deps.replayDedupe.claim(`oauth:${state.nonce}`, state.issuedAt + OAUTH_STATE_MAX_AGE_MS))) {
     throw new Error("OAuth state was already used or replay protection is unavailable");
   }
   return state;
 }
 
-export function resolverFor(deps: ServerDeps): OAuthClientResolver {
-  return (
-    deps.resolveClient ??
-    withPublicOAuthClients(createSecretClientResolver(deps.oauthEnv ? createEnvSecretSource(deps.oauthEnv) : undefined))
-  );
-}
-
 function parseAccountType(v: string | null | undefined): AccountType {
-  return v === "personal" || v === "company" ? v : "default";
+  return isAccountType(v) ? v : "default";
 }
 
 async function providerConfigured(deps: ServerDeps, provider: string): Promise<boolean> {
   try {
-    await resolverFor(deps)(provider, {});
+    await deps.resolveClient(provider, {});
     return true;
   } catch {
     return false;
@@ -87,9 +80,38 @@ function parseOAuthRoute(pathname: string): { provider: string; action: "start" 
   return { provider: decodeURIComponent(provider), action };
 }
 
-function safeReturnTo(value: string | null): string | undefined {
-  if (!value || !value.startsWith("/") || value.startsWith("//")) return undefined;
-  return value;
+function safeReturnTo(value: unknown): string | undefined {
+  if (typeof value !== "string" || !value.startsWith("/")) return undefined;
+  const url = new URL(value, "http://x");
+  return url.host === "x" && !url.pathname.startsWith("//") ? value : undefined;
+}
+
+const APP_RETURN_CONTEXT = ["composioReturn", "slackReturn", "view", "session", "scope", "seq", "tab"];
+const APP_RETURN_OUTCOME = ["status", "error", "connectedAccountId", "connector"];
+
+export function appReturnPath(body: Record<string, unknown>, returnTo: string): string | null {
+  if (body.mobileReturn !== true) return returnTo;
+  if (typeof body.state !== "string" || !body.state) return null;
+  return `/api/app-return?${new URLSearchParams({ state: body.state, returnTo })}`;
+}
+
+function appReturn(ctx: BaseCtx): void {
+  ctx.res.setHeader("Cache-Control", "no-store");
+  ctx.res.setHeader("Referrer-Policy", "no-referrer");
+  const state = ctx.url.searchParams.get("state");
+  const returnTo = safeReturnTo(ctx.url.searchParams.get("returnTo"));
+  if (!state) return sendJson(ctx.res, 400, { error: "invalid_return_state" });
+  if (!returnTo) return sendJson(ctx.res, 400, { error: "invalid_return_url" });
+  const target = new URL(returnTo, "http://x");
+  const kept = [
+    ...[...target.searchParams].filter(([key]) => APP_RETURN_CONTEXT.includes(key)),
+    ...[...ctx.url.searchParams].filter(([key]) => APP_RETURN_OUTCOME.includes(key)),
+  ].map(([key, value]) => `${key}=${encodeURIComponent(value)}`);
+  const path = `${target.pathname}${kept.length ? `?${kept.join("&")}` : ""}`;
+  ctx.res.writeHead(303, {
+    location: `qm://connection/callback?state=${encodeURIComponent(state)}&returnTo=${encodeURIComponent(path)}`,
+  });
+  ctx.res.end();
 }
 
 function latestRefreshFailure(
@@ -139,10 +161,8 @@ async function connectorProviderStatus(
 }
 
 async function oauthCallback(ctx: BaseCtx): Promise<void> {
-  const { res, deps, secret, url, pathname } = ctx;
-  const oauthRoute = parseOAuthRoute(pathname)!;
-  if (!deps.connectorTokens)
-    return sendJson(res, 501, { error: "not_configured", message: "connector token store not wired" });
+  const { deps, secret, url, res } = ctx;
+  const provider = parseOAuthRoute(ctx.pathname)!.provider;
   const code = url.searchParams.get("code") ?? "";
   const stateParam = url.searchParams.get("state") ?? "";
   const providerError = url.searchParams.get("error");
@@ -151,13 +171,13 @@ async function oauthCallback(ctx: BaseCtx): Promise<void> {
   let state;
   try {
     state = await resumeOAuthFlow(deps, secret, stateParam);
-    if (state.provider !== oauthRoute.provider) throw new Error("OAuth provider mismatch");
+    if (state.provider !== provider) throw new Error("OAuth provider mismatch");
     if (state.orgId !== undefined && state.orgId !== configOrgId()) {
       throw new Error("OAuth state is for a different org");
     }
     const accountType = state.accountType ?? "default";
-    const client = await resolverFor(deps)(oauthRoute.provider, { accountType });
-    const { hosts, token } = await exchangeCode(oauthRoute.provider, code, state.redirectUri, {
+    const client = await deps.resolveClient(provider, { accountType });
+    const { hosts, token } = await exchangeCode(provider, code, state.redirectUri, {
       client,
       fetchImpl: deps.oauthFetch,
       accountType,
@@ -165,38 +185,51 @@ async function oauthCallback(ctx: BaseCtx): Promise<void> {
     });
     if (!token.accessToken) throw new Error("oauth exchange returned an empty access token");
     const stamped = { ...token, clientRef: client.clientRef, accountType, orgId: configOrgId() };
+    const linkedBefore = await principalHasProvider(deps, provider, state.principalId, (st) => st.connected);
     for (const host of hosts)
       await deps.connectorTokens.setConnectorToken(host, state.principalId, stamped, accountType);
-    audit(deps, {
+    audit(ctx, {
       principalId: state.principalId,
       action: "connector.oauth.connected",
-      resource: oauthRoute.provider,
+      resource: provider,
       scopeLabel: state.principalId,
     });
+    if (!linkedBefore)
+      deps.connectionWake({
+        principal: state.principalId,
+        connector: oauthProvider(provider)?.label ?? provider,
+        linkId: `oauth:${state.nonce}`,
+        sessionId: returnPathSession(state.returnTo),
+      });
     if (state.consentLinkId && deps.consentLinks) {
-      await deps.consentLinks.redeem(state.consentLinkId).catch(() => null);
+      await deps.consentLinks.redeem(state.consentLinkId).catch(swallowAs("connectors: redeem consent link", null));
     }
     if (state.returnTo) {
       const dest = new URL(state.returnTo, "http://localhost");
-      dest.searchParams.set("connector", oauthRoute.provider);
+      dest.searchParams.set("connector", provider);
       dest.searchParams.set("status", "connected");
       return sendRedirect(res, `${dest.pathname}${dest.search}${dest.hash}`);
     }
-    return sendJson(res, 200, { ok: true, provider: oauthRoute.provider, principalId: state.principalId, hosts });
+    return sendJson(res, 200, { ok: true, provider, principalId: state.principalId, hosts });
   } catch (e) {
     return sendJson(res, 400, { error: "oauth_callback_failed", message: errMessage(e) });
   }
 }
 
-async function principalHasProvider(deps: ServerDeps, provider: string, principalId: string): Promise<boolean> {
+async function principalHasProvider(
+  deps: ServerDeps,
+  provider: string,
+  principalId: string,
+  usable = (st: OAuthTokenStatus) => st.connected && !st.needsReconnect,
+): Promise<boolean> {
   const p = oauthProvider(provider);
-  if (!p || !deps.connectorTokens) return false;
+  if (!p) return false;
   for (const host of p.hosts) {
-    for (const at of CONNECTOR_STATUS_ACCOUNT_TYPES) {
+    for (const at of ACCOUNT_TYPES) {
       const st = await deps.connectorTokens
         .connectorTokenStatus(host, principalId, at)
-        .catch(() => ({ connected: false }) as OAuthTokenStatus);
-      if (st.connected && !st.needsReconnect) return true;
+        .catch(swallowAs("connectors: token status", { connected: false } as OAuthTokenStatus));
+      if (usable(st)) return true;
     }
   }
   return false;
@@ -204,8 +237,7 @@ async function principalHasProvider(deps: ServerDeps, provider: string, principa
 
 async function consentRedeem(ctx: ApiCtx): Promise<void> {
   const { res, deps, secret, url } = ctx;
-  if (!deps.consentLinks || !deps.connectorTokens) return sendJson(res, 404, { error: "not_found" });
-  const clicker = personKey(ctx.req.headers["x-consent-clicker"] as string | undefined);
+  const clicker = personKey(ctx.actor?.p);
   if (!clicker) return sendJson(res, 401, { error: "unauthorized", message: "sign in to complete this connection" });
   const linkId = decodeURIComponent(ctx.params.linkId ?? "");
   const peeked = await deps.consentLinks.peek(linkId);
@@ -217,7 +249,7 @@ async function consentRedeem(ctx: ApiCtx): Promise<void> {
   if (!oauthProvider(rec.provider)) return sendJson(res, 200, { status: "invalid" });
   if (!samePerson(clicker, rec.principalId)) {
     const clickerConnected = await principalHasProvider(deps, rec.provider, clicker);
-    audit(deps, {
+    audit(ctx, {
       principalId: clicker,
       action: "connector.oauth.consent.wrong_recipient",
       resource: rec.provider,
@@ -231,7 +263,7 @@ async function consentRedeem(ctx: ApiCtx): Promise<void> {
     });
   }
   try {
-    const client = await resolverFor(deps)(rec.provider, { accountType: rec.accountType });
+    const client = await deps.resolveClient(rec.provider, { accountType: rec.accountType });
     if (client.redirectAllowlist && !client.redirectAllowlist.includes(rec.redirectUri)) {
       return sendJson(res, 400, {
         error: "redirect_not_allowed",
@@ -258,7 +290,7 @@ async function consentRedeem(ctx: ApiCtx): Promise<void> {
       accountType: rec.accountType,
       ...(codeVerifier ? { codeChallenge: codeChallengeS256(codeVerifier) } : {}),
     });
-    audit(deps, {
+    audit(ctx, {
       principalId: rec.principalId,
       action: "connector.oauth.consent.redeem",
       resource: rec.provider,
@@ -272,9 +304,9 @@ async function consentRedeem(ctx: ApiCtx): Promise<void> {
 
 async function consentMint(ctx: ApiCtx): Promise<void> {
   const { res, deps, body, capability } = ctx;
-  if (!deps.consentLinks) return sendJson(res, 404, { error: "not_found" });
   if (!capability)
     return sendJson(res, 401, { error: "unauthorized", message: "oauth-consent capability token required" });
+  if (!requirePersonAuthority(ctx)) return;
   const b = body as {
     provider?: unknown;
     accountType?: unknown;
@@ -298,7 +330,7 @@ async function consentMint(ctx: ApiCtx): Promise<void> {
     });
   }
   let redirectUri = "";
-  if (base) redirectUri = `${base}/v1/connectors/oauth/${provider}/callback`;
+  if (base) redirectUri = oauthCallbackUrl(base, provider);
   else if (typeof b.redirectUri === "string") redirectUri = b.redirectUri;
   if (!redirectUri)
     return sendJson(res, 400, {
@@ -307,7 +339,7 @@ async function consentMint(ctx: ApiCtx): Promise<void> {
     });
   let client;
   try {
-    client = await resolverFor(deps)(provider, { accountType });
+    client = await deps.resolveClient(provider, { accountType });
   } catch (e) {
     return sendJson(res, 501, { error: "oauth_not_configured", message: errMessage(e) });
   }
@@ -325,7 +357,8 @@ async function consentMint(ctx: ApiCtx): Promise<void> {
     });
   }
   const returnTo =
-    safeReturnTo(typeof b.returnTo === "string" ? b.returnTo : null) ?? (deps.portalUrl ? "/connectors" : undefined);
+    safeReturnTo(typeof b.returnTo === "string" ? b.returnTo : null) ??
+    (deps.portalUrl ? keychainRowPath(provider) : undefined);
   const { linkId } = await deps.consentLinks.mint({
     principalId: capability.actorId,
     orgId: configOrgId(),
@@ -334,7 +367,7 @@ async function consentMint(ctx: ApiCtx): Promise<void> {
     redirectUri,
     ...(returnTo ? { returnTo } : {}),
   });
-  audit(deps, {
+  audit(ctx, {
     principalId: capability.actorId,
     action: "connector.oauth.consent.mint",
     resource: provider,
@@ -349,21 +382,54 @@ async function consentMint(ctx: ApiCtx): Promise<void> {
   });
 }
 
+interface OAuthStart {
+  provider: string;
+  principalId: string;
+  redirectUri: string;
+  returnTo: string | undefined;
+  accountType: AccountType;
+}
+
 async function oauthStart(ctx: ApiCtx): Promise<void> {
-  const { res, deps, secret, url, pathname } = ctx;
-  const oauthRoute = parseOAuthRoute(pathname)!;
-  if (!deps.connectorTokens)
-    return sendJson(res, 501, { error: "not_configured", message: "connector token store not wired" });
-  const provider = oauthProvider(oauthRoute.provider);
+  const { url, pathname, deps } = ctx;
+  const provider = parseOAuthRoute(pathname)!.provider;
+  return startOAuth(ctx, {
+    provider,
+    principalId: url.searchParams.get("principalId") ?? "",
+    redirectUri: url.searchParams.get("redirectUri") ?? "",
+    returnTo:
+      safeReturnTo(url.searchParams.get("returnTo")) ?? (deps.portalUrl ? keychainRowPath(provider) : undefined),
+    accountType: parseAccountType(url.searchParams.get("accountType")),
+  });
+}
+
+async function browserOAuthStart(ctx: ApiCtx): Promise<void> {
+  if (!ctx.actor || !ctx.deps.portalUrl)
+    return sendJson(ctx.res, 401, { error: "unauthorized", message: "portal identity required" });
+  const base = ctx.deps.portalUrl.replace(/\/$/, "");
+  const provider = ctx.params.provider!;
+  const body = isObj(ctx.body) ? ctx.body : {};
+  const returnTo = appReturnPath(body, safeReturnTo(body.returnTo) ?? keychainRowPath(provider));
+  if (!returnTo) return sendJson(ctx.res, 400, { error: "invalid_return_state" });
+  return startOAuth(ctx, {
+    provider,
+    principalId: ctx.actor.p,
+    redirectUri: `${base}/v1/connectors/oauth/${encodeURIComponent(provider)}/callback`,
+    returnTo,
+    accountType: "default",
+  });
+}
+
+async function startOAuth(ctx: ApiCtx, start: OAuthStart): Promise<void> {
+  const { res, deps, secret } = ctx;
+  const provider = oauthProvider(start.provider);
   if (!provider)
-    return sendJson(res, 404, { error: "not_found", message: `unknown OAuth provider: ${oauthRoute.provider}` });
-  const principalId = url.searchParams.get("principalId") ?? "";
-  const redirectUri = url.searchParams.get("redirectUri") ?? "";
+    return sendJson(res, 404, { error: "not_found", message: `unknown OAuth provider: ${start.provider}` });
+  const { principalId, redirectUri, accountType, returnTo } = start;
   if (!principalId || !redirectUri)
     return sendJson(res, 400, { error: "bad_request", message: "principalId and redirectUri required" });
-  const accountType = parseAccountType(url.searchParams.get("accountType"));
   try {
-    const client = await resolverFor(deps)(oauthRoute.provider, { accountType });
+    const client = await deps.resolveClient(start.provider, { accountType });
     if (client.redirectAllowlist && !client.redirectAllowlist.includes(redirectUri)) {
       return sendJson(res, 400, {
         error: "redirect_not_allowed",
@@ -372,32 +438,30 @@ async function oauthStart(ctx: ApiCtx): Promise<void> {
     }
     const codeVerifier = provider.pkce ? generateCodeVerifier() : undefined;
     const state = await beginOAuthFlow(deps, secret, {
-      provider: oauthRoute.provider,
+      provider: start.provider,
       principalId,
       redirectUri,
       orgId: configOrgId(),
       ...(accountType !== "default" ? { accountType } : {}),
       clientRef: client.clientRef,
-      ...(safeReturnTo(url.searchParams.get("returnTo"))
-        ? { returnTo: safeReturnTo(url.searchParams.get("returnTo")) }
-        : {}),
+      ...(returnTo ? { returnTo } : {}),
       ...(codeVerifier ? { codeVerifier } : {}),
     });
-    const consentUrl = authorizeUrl(oauthRoute.provider, {
+    const consentUrl = authorizeUrl(start.provider, {
       redirectUri,
       state,
       client,
       accountType,
       ...(codeVerifier ? { codeChallenge: codeChallengeS256(codeVerifier) } : {}),
     });
-    audit(deps, {
+    audit(ctx, {
       principalId,
       action: "connector.oauth.start",
-      resource: oauthRoute.provider,
+      resource: start.provider,
       scopeLabel: principalId,
     });
     return sendJson(res, 200, {
-      provider: oauthRoute.provider,
+      provider: start.provider,
       principalId,
       accountType,
       hosts: provider.hosts,
@@ -409,22 +473,23 @@ async function oauthStart(ctx: ApiCtx): Promise<void> {
 }
 
 async function oauthStatus(ctx: ApiCtx): Promise<void> {
-  const { res, deps, url } = ctx;
-  if (!deps.connectorTokens)
-    return sendJson(res, 501, { error: "not_configured", message: "connector token store not wired" });
-  const principalId = url.searchParams.get("principalId") ?? "";
-  if (!principalId) return sendJson(res, 400, { error: "bad_request", message: "principalId required" });
-  audit(deps, { principalId, action: "connector.oauth.status", resource: "connectors", scopeLabel: principalId });
+  const { res, deps } = ctx;
+  const access = resolveSelfRead(ctx, {
+    botMessage: "bot turns cannot read connector status",
+    privateOnlyMessage: "connector status is only available in your own private conversation",
+  });
+  if (!access) return;
+  const { principalId } = access;
+  audit(ctx, { principalId, action: "connector.oauth.status", resource: "connectors", scopeLabel: principalId });
   return sendJson(res, 200, {
     principalId,
     providers: await connectorProviderStatus(deps, deps.connectorTokens, principalId),
   });
 }
 
-export async function oauthRevoke(ctx: ApiCtx): Promise<void> {
+async function oauthRevoke(ctx: ApiCtx): Promise<void> {
   const { res, deps, body, capability } = ctx;
-  if (!deps.connectorTokens)
-    return sendJson(res, 501, { error: "not_configured", message: "connector token store not wired" });
+  if (!requirePersonAuthority(ctx)) return;
   const b = body as Record<string, unknown>;
   let principalId = typeof b.principalId === "string" ? b.principalId : "";
   if (capability) {
@@ -449,21 +514,27 @@ export async function oauthRevoke(ctx: ApiCtx): Promise<void> {
     if (!provider)
       return sendJson(res, 404, { error: "not_found", message: `unknown OAuth provider: ${providerName}` });
     for (const h of provider.hosts)
-      for (const at of CONNECTOR_STATUS_ACCOUNT_TYPES)
-        await deps.connectorTokens.deleteConnectorToken(h, principalId, at);
-    audit(deps, { principalId, action: "connector.oauth.revoked", resource: providerName, scopeLabel: principalId });
+      for (const at of ACCOUNT_TYPES) await deps.connectorTokens.deleteConnectorToken(h, principalId, at);
+    audit(ctx, {
+      principalId: capability?.actorId ?? principalId,
+      action: "connector.oauth.revoked",
+      resource: providerName,
+      scopeLabel: principalId,
+    });
     return sendJson(res, 200, { ok: true, principalId, provider: providerName, hosts: provider.hosts });
   }
-  for (const at of CONNECTOR_STATUS_ACCOUNT_TYPES)
-    await deps.connectorTokens.deleteConnectorToken(host, principalId, at);
-  audit(deps, { principalId, action: "connector.oauth.revoked", resource: host, scopeLabel: principalId });
+  for (const at of ACCOUNT_TYPES) await deps.connectorTokens.deleteConnectorToken(host, principalId, at);
+  audit(ctx, {
+    principalId: capability?.actorId ?? principalId,
+    action: "connector.oauth.revoked",
+    resource: host,
+    scopeLabel: principalId,
+  });
   return sendJson(res, 200, { ok: true, principalId, host });
 }
 
 async function setToken(ctx: ApiCtx): Promise<void> {
   const { res, deps, body } = ctx;
-  if (!deps.connectorTokens)
-    return sendJson(res, 501, { error: "not_configured", message: "connector token store not wired" });
   const b = body as Record<string, unknown>;
   const host = typeof b.host === "string" ? b.host : "";
   const principalId = typeof b.principalId === "string" ? b.principalId : "";
@@ -478,7 +549,7 @@ async function setToken(ctx: ApiCtx): Promise<void> {
     ...(typeof b.refreshToken === "string" ? { refreshToken: b.refreshToken } : {}),
     ...(expiresAt.value !== undefined ? { expiresAt: expiresAt.value } : {}),
   });
-  audit(deps, { principalId, action: "connector.token.set", resource: host, scopeLabel: principalId });
+  audit(ctx, { principalId, action: "connector.token.set", resource: host, scopeLabel: principalId });
   return sendJson(res, 200, { ok: true });
 }
 
@@ -498,8 +569,18 @@ async function catalog(ctx: ApiCtx): Promise<void> {
   return sendJson(res, 200, { catalog: entries });
 }
 
+export const OAUTH_FLOW_TENANT = {
+  by: "oauth_flow",
+  key: (_params: Record<string, string>, url: URL) => url.searchParams.get("state") ?? undefined,
+} as const;
+
 export const connectorRawRoutes: ReadonlyArray<Route<BaseCtx>> = [
-  { match: (m, p) => m === "GET" && parseOAuthRoute(p)?.action === "callback", auth: "public", handle: oauthCallback },
+  {
+    match: (m, p) => m === "GET" && parseOAuthRoute(p)?.action === "callback",
+    auth: "public",
+    tenant: OAUTH_FLOW_TENANT,
+    handle: oauthCallback,
+  },
 ];
 
 export async function gmailSent(ctx: ApiCtx): Promise<void> {
@@ -507,7 +588,7 @@ export async function gmailSent(ctx: ApiCtx): Promise<void> {
   ctx.res.setHeader("Cache-Control", "no-store");
   if (!principal) return sendJson(ctx.res, 403, { error: "forbidden", message: "Sign in to read sent mail." });
   const requestedAccountType = ctx.url.searchParams.get("accountType");
-  if (requestedAccountType !== null && !["default", "personal", "company"].includes(requestedAccountType))
+  if (requestedAccountType !== null && !isAccountType(requestedAccountType))
     return sendJson(ctx.res, 400, { error: "bad_request" });
   const pageToken = ctx.url.searchParams.get("pageToken") ?? undefined;
   if (pageToken && pageToken.length > 2048) return sendJson(ctx.res, 400, { error: "bad_request" });
@@ -515,11 +596,9 @@ export async function gmailSent(ctx: ApiCtx): Promise<void> {
     let accountType: AccountType | undefined;
     let auth: DerivedOAuthAuth | null | undefined;
     let authError: unknown;
-    for (const candidate of requestedAccountType
-      ? [requestedAccountType as AccountType]
-      : (["default", "personal", "company"] satisfies AccountType[])) {
+    for (const candidate of requestedAccountType ? [requestedAccountType] : ACCOUNT_TYPES) {
       try {
-        auth = await ctx.deps.connectorTokens?.connectorDerivedAuth("gmail.googleapis.com", principal, candidate);
+        auth = await ctx.deps.connectorTokens.connectorDerivedAuth("gmail.googleapis.com", principal, candidate);
         if (auth) {
           accountType = candidate;
           break;
@@ -541,26 +620,61 @@ export async function gmailSent(ctx: ApiCtx): Promise<void> {
       accountType,
     });
   } catch (error) {
-    let status = 502;
-    if (error instanceof GmailReadError) {
-      if ([401, 403].includes(error.status)) status = 409;
-      else if (error.status === 404) status = 404;
-    }
+    const upstream = error instanceof GmailApiError ? error.status : 0;
+    const reconnect = upstream === 401 || upstream === 403;
+    let status = upstream === 404 ? 404 : 502;
+    if (reconnect) status = 409;
     return sendJson(ctx.res, status, {
       error: "gmail_unavailable",
-      message: error instanceof GmailReadError ? error.message : "Couldn't load sent mail from Gmail. Try again.",
+      message: reconnect ? "Reconnect Google to read sent mail." : "Couldn't load sent mail from Gmail. Try again.",
     });
   }
 }
 
 export const connectorRoutes: ReadonlyArray<Route<ApiCtx>> = [
-  { method: "GET", path: "/v1/connectors/gmail/sent/:messageId", auth: "source", handle: gmailSent },
-  { method: "GET", path: "/v1/connectors/gmail/sent", auth: "source", handle: gmailSent },
+  ...forInboxLoopsPeople([
+    { method: "GET", path: "/v1/connectors/gmail/sent/:messageId", actor: "person", auth: "source", handle: gmailSent },
+    { method: "GET", path: "/v1/connectors/gmail/sent", actor: "person", auth: "source", handle: gmailSent },
+  ]),
   { method: "POST", path: "/v1/connectors/oauth/consent/mint", auth: { aud: "oauth-consent" }, handle: consentMint },
-  { method: "GET", path: "/v1/connectors/oauth/consent/redeem/:linkId", auth: "source", handle: consentRedeem },
-  { match: (m, p) => m === "GET" && parseOAuthRoute(p)?.action === "start", auth: "source", handle: oauthStart },
-  { method: "GET", path: "/v1/connectors/oauth/status", auth: "source", handle: oauthStatus },
-  { method: "POST", path: "/v1/connectors/oauth/revoke", auth: "either", handle: oauthRevoke },
-  { method: "POST", path: "/v1/connectors/token", auth: "source", handle: setToken },
-  { method: "GET", path: "/v1/connectors/catalog", auth: "source", handle: catalog },
+  {
+    method: "GET",
+    path: "/v1/connectors/oauth/consent/redeem/:linkId",
+    actor: "person",
+    auth: "source",
+    handle: consentRedeem,
+  },
+  {
+    method: "POST",
+    path: "/v1/connectors/oauth/:provider/start",
+    browser: "self",
+    actor: "person",
+    auth: "source",
+    handle: browserOAuthStart,
+  },
+  { method: "GET", path: "/v1/app-return", auth: "public", tenant: "none", handle: appReturn },
+  {
+    match: (m, p) => m === "GET" && parseOAuthRoute(p)?.action === "start",
+    actor: "query.principalId",
+    auth: "source",
+    handle: oauthStart,
+  },
+  {
+    method: "GET",
+    path: "/v1/connectors/oauth/status",
+    browser: true,
+    actor: "query.principalId",
+    auth: "either",
+    handle: oauthStatus,
+  },
+  {
+    method: "POST",
+    path: "/v1/connectors/oauth/revoke",
+    browser: "self",
+    actor: "body.principalId",
+    auth: "either",
+    handle: oauthRevoke,
+  },
+  { method: "POST", path: "/v1/connectors/token", actor: "body.principalId", auth: "source", handle: setToken },
+  { method: "GET", path: "/v1/connectors/catalog", browser: "self", actor: "person", auth: "either", handle: catalog },
 ];

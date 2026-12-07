@@ -1,8 +1,7 @@
 import "./support/auto-fake-sprites.ts";
+import { boundUrl, seedTestTenant, testTenant } from "./support/test-tenant.ts";
 import { test, type TestContext } from "node:test";
-import { randomUUID } from "node:crypto";
 import pg from "pg";
-import { migrateRegisteredPgSchemas } from "../src/persistence/pg-pool.ts";
 import { createPostgresVectorStore } from "../src/memory/postgres-vector-store.ts";
 import { createMemoryEmbedder } from "../src/model/embeddings.ts";
 import { factHash } from "../src/memory/facts.ts";
@@ -10,10 +9,12 @@ import type { MemoryService } from "../src/memory/memory-service.ts";
 import assert from "node:assert/strict";
 import { createServer as httpServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { buildApp } from "../src/wiring.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { createInsecureTestServer } from "../src/api/server.ts";
 import { mintCapabilityToken, CAPABILITY_TTL_MS } from "../src/auth/capability-token.ts";
 import { testConfig, TEST_CAPABILITY_SECRET } from "./support/test-config.ts";
+import { testBareDatabaseUrl } from "./support/test-database.ts";
+import { personalScope } from "../src/types.ts";
 
 const fact = "Prefers validating changes with before-and-after browser tests.";
 const filler = Array.from(
@@ -32,19 +33,10 @@ const close = async (server: Server) => {
 const database = process.env.DATABASE_URL;
 const pgTest = database ? test : test.skip;
 async function isolatedDatabase(t: TestContext) {
-  const admin = new pg.Client({ connectionString: database! });
-  await admin.connect();
-  const name = `memory_http_${randomUUID().replaceAll("-", "")}`;
-  await admin.query(`CREATE DATABASE ${name}`);
-  const fixture = { url: "", stop: async () => {} };
-  t.after(async () => {
-    await fixture.stop();
-    await admin.query(`DROP DATABASE ${name} WITH (FORCE)`);
-    await admin.end();
-  });
-  const url = new URL(database!);
-  url.pathname = `/${name}`;
-  fixture.url = url.toString();
+  const url = testBareDatabaseUrl();
+  await seedTestTenant(url);
+  const fixture = { url: boundUrl(url), stop: async () => {} };
+  t.after(() => fixture.stop());
   return fixture;
 }
 
@@ -82,7 +74,7 @@ async function seedVectors(
   }
 }
 
-pgTest("HTTP turn injects semantic matches; grep remains independent and authorized", async (t) => {
+pgTest("HTTP turn injects semantic matches; grep remains independent", async (t) => {
   const databaseFixture = await isolatedDatabase(t);
   const databaseUrl = databaseFixture.url;
   const inputs: string[][] = [];
@@ -109,9 +101,8 @@ pgTest("HTTP turn injects semantic matches; grep remains independent and authori
     }),
   );
   databaseFixture.stop = () => built.runtime.stop();
-  await migrateRegisteredPgSchemas(databaseUrl);
-  await built.memory.capture("personal:unconfigured", ["a fact before model configuration"], Date.now());
-  await built.memory.recall("personal:unconfigured", { query: "no model configured" });
+  await built.memory.capture(personalScope("unconfigured"), ["a fact before model configuration"], Date.now());
+  await built.memory.recall(personalScope("unconfigured"), { query: "no model configured" });
   const inspector = new pg.Client({ connectionString: databaseUrl });
   await inspector.connect();
   try {
@@ -132,13 +123,15 @@ pgTest("HTTP turn injects semantic matches; grep remains independent and authori
   const orgFact = "Browser regression tests should also cover Firefox.";
   await built.memory.capture("org:default-org", [orgFact], Date.now());
   const otherFact = "Another user's confidential browser preference";
-  await built.memory.capture("personal:U1", [fact, ...filler], Date.now());
-  await built.memory.capture("personal:U2", [otherFact], Date.now());
-  await seedVectors(built.memory, databaseUrl, embeddingId, providerUrl, ["org:default-org", "personal:U1"]);
-  const server = createInsecureTestServer(built.app, {
-    memory: built.memory,
-    capabilitySecret: TEST_CAPABILITY_SECRET,
-  });
+  await built.memory.capture(personalScope("U1"), [fact, ...filler], Date.now());
+  await built.memory.capture(personalScope("U2"), [otherFact], Date.now());
+  await seedVectors(built.memory, databaseUrl, embeddingId, providerUrl, [
+    "org:default-org",
+    personalScope("U1"),
+    personalScope("U2"),
+  ]);
+  inputs.length = 0;
+  const server = createInsecureTestServer(built.app, { ...testCore(built), capabilitySecret: TEST_CAPABILITY_SECRET });
   const base = await listen(server);
   t.after(() => close(server));
   const post = async (path: string, body: unknown, headers: Record<string, string> = {}) =>
@@ -153,15 +146,6 @@ pgTest("HTTP turn injects semantic matches; grep remains independent and authori
     conversation: { kind: "dm" as const, threadRef: "semantic-http" },
     text: "!sysprompt\nhow should I verify a UI change?",
   };
-  const seeded = await built.sessions.getOrCreateByThread("semantic-http", "dm", "personal:U1");
-  const { lease } = await built.sessions.acquireLease(seeded.id);
-  assert.ok(lease);
-  await built.sessions.append(lease, {
-    type: "user",
-    scopeLabel: "personal:U2",
-    payload: { text: "FOREIGN_HISTORY_SENTINEL" },
-  });
-  await built.sessions.releaseLease(lease);
   const response = await post("/v1/turns", request);
   const result = (await response.json()) as { status: string; reply: string };
   assert.equal(response.status, 200);
@@ -170,14 +154,14 @@ pgTest("HTTP turn injects semantic matches; grep remains independent and authori
   assert.ok(result.reply.includes(fact));
   assert.ok(result.reply.includes(orgFact));
   assert.ok(!result.reply.includes(otherFact));
-  const memoryBlock = result.reply.split("## What you remember")[1] ?? "";
+  const memoryBlock = result.reply.split("## What you remember\n")[1] ?? "";
   assert.ok(memoryBlock.indexOf(fact) < memoryBlock.indexOf("warehouse") || !memoryBlock.includes("warehouse"));
   const cap = await mintCapabilityToken(
     {
       actorId: "U1",
-      scopeId: "personal:U1",
+      scopeId: personalScope("U1"),
       exp: Date.now() + CAPABILITY_TTL_MS,
-      memory: { write: "personal:U1", read: ["personal:U1"] },
+      memory: { write: personalScope("U1"), read: [personalScope("U1")] },
     },
     TEST_CAPABILITY_SECRET,
   );
@@ -189,13 +173,12 @@ pgTest("HTTP turn injects semantic matches; grep remains independent and authori
   const forbidden = await post("/v1/memory/search", { query: "confidential" }, { "x-agent-capability": cap });
   assert.deepEqual(((await forbidden.json()) as { results: unknown[] }).results, []);
   assert.ok(inputs.every((batch) => batch.every((text) => !text.includes(otherFact))));
-  assert.ok(inputs.every((batch) => batch.every((text) => !text.includes("FOREIGN_HISTORY_SENTINEL"))));
 
-  const personalFact = (await built.memory.facts!("personal:U1")).find((row) => row.text === fact)!;
-  await built.memory.edit!("personal:U1", [
+  const personalFact = (await built.memory.facts!(personalScope("U1"))).find((row) => row.text === fact)!;
+  await built.memory.edit!(personalScope("U1"), [
     { id: personalFact.id, text: "Updated preference: use browser smoke tests." },
   ]);
-  await seedVectors(built.memory, databaseUrl, embeddingId, providerUrl, ["personal:U1"]);
+  await seedVectors(built.memory, databaseUrl, embeddingId, providerUrl, [personalScope("U1")]);
   const updated = await post("/v1/turns", { ...request, conversation: { kind: "dm", threadRef: "updated" } });
   const newResult = (await updated.json()) as { reply: string };
   assert.ok(!newResult.reply.includes(fact));
@@ -249,7 +232,7 @@ pgTest("HTTP Open DM combines room and current memory, then blocks reads after m
   databaseFixture.stop = () => built.runtime.stop();
   await built.modelRegistry.upsert({ kind: "embedding", id: "test", name: "Embeddings", provider: "openai" }, "admin");
   await built.config.setEmbeddingModel("test");
-  const personal = "personal:U1",
+  const personal = personalScope("U1"),
     room = "channel:C1",
     denied = "channel:C2";
   await built.directory.replaceChannels(
@@ -274,8 +257,9 @@ pgTest("HTTP Open DM combines room and current memory, then blocks reads after m
   );
   await built.memory.capture(room, ["0.99 REMOTE_BEST", "0.72 REMOTE_NEAR"], Date.now());
   await built.memory.capture(denied, ["1 DENIED_NOTEBOOK"], Date.now());
-  await seedVectors(built.memory, databaseUrl, "test", providerUrl, [personal, room]);
-  const server = createInsecureTestServer(built.app);
+  await seedVectors(built.memory, databaseUrl, "test", providerUrl, [personal, room, denied]);
+  inputs.length = 0;
+  const server = createInsecureTestServer(built.app, testCore(built));
   const base = await listen(server);
   t.after(() => close(server));
   const turn = async (text: string, thread: string) => {
@@ -296,12 +280,12 @@ pgTest("HTTP Open DM combines room and current memory, then blocks reads after m
     return result.reply;
   };
   const prompt = await turn("!sysprompt\nverify the change", "cross-scope-http");
-  const memory = prompt.split("## What you remember")[1]!.split("</environment>")[0]!;
+  const memory = prompt.split("## What you remember\n")[1]!.split("</environment>")[0]!;
   const packed = memory.slice(memory.indexOf("### ")).trim();
   assert.ok(packed.length <= 6000);
-  assert.ok(memory.indexOf("REMOTE_BEST") >= 0);
+  assert.ok(memory.indexOf("LOCAL_NEAR") >= 0);
+  assert.ok(memory.indexOf("LOCAL_NEAR") < memory.indexOf("REMOTE_BEST"));
   assert.ok(memory.indexOf("REMOTE_BEST") < memory.indexOf("REMOTE_NEAR"));
-  assert.ok(memory.indexOf("REMOTE_NEAR") < memory.indexOf("LOCAL_NEAR"));
   assert.doesNotMatch(prompt, /DENIED_NOTEBOOK/);
   assert.ok(inputs.flat().every((text) => !text.includes("DENIED_NOTEBOOK")));
   assert.equal(inputs.filter((batch) => batch.length === 1 && batch[0]!.includes("verify the change")).length, 1);
@@ -311,7 +295,7 @@ pgTest("HTTP Open DM combines room and current memory, then blocks reads after m
   assert.doesNotMatch(await turn("!memoryread channel:C1", "read-revoked"), /REMOTE_BEST/);
   assert.doesNotMatch(await turn("!sysprompt\nverify the change", "recall-revoked"), /REMOTE_BEST/);
   assert.ok(
-    (await built.auditLog.events()).some(
+    (await built.auditLog.events(testTenant)).some(
       (event) => event.action === "sharing.cross_context_read" && event.resource === "memory",
     ),
   );

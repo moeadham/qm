@@ -19,7 +19,7 @@ import {
 import { createHash } from "node:crypto";
 import { REST } from "@discordjs/rest";
 import { alignMarkdownTables } from "../slack/mrkdwn.ts";
-import { safeChunks } from "../surfaces/safe-cut.ts";
+import { safeChunks } from "../slack/safe-cut.ts";
 import { swallowAs } from "../util/errors.ts";
 import { sleep } from "../util/async.ts";
 import {

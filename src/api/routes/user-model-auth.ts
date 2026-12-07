@@ -1,10 +1,14 @@
-import type { ModelProvider } from "../../model/pi-models.ts";
-import { completeClaudeLogin, startClaudeLogin } from "../../model/subscription-oauth.ts";
-import { createCodexDeviceLogin } from "../../model/codex-device-login.ts";
+import type { ModelProvider } from "../../model/provider-endpoints.ts";
+import {
+  completeClaudeLogin,
+  pollChatGPTLogin,
+  startChatGPTLogin,
+  startClaudeLogin,
+} from "../../model/subscription-oauth.ts";
 import { errMessage } from "../../util/errors.ts";
 import { sendJson } from "../http.ts";
 import { validateProviderApiKey } from "./admin/model-providers.ts";
-import type { ApiCtx, Route } from "./route.ts";
+import { withActor, withAdmin, type ApiCtx, type Route } from "./route.ts";
 import { audit, authorizeAdmin, orgScope } from "./shared.ts";
 
 interface Account {
@@ -13,6 +17,7 @@ interface Account {
 }
 
 type AccountOf = (ctx: ApiCtx) => Promise<Account | null>;
+type Handler = (ctx: ApiCtx) => Promise<void>;
 
 function caller(ctx: ApiCtx): string | null {
   return ctx.actor?.p ?? null;
@@ -40,20 +45,30 @@ function connectProvider(raw: unknown): ModelProvider | null {
   return null;
 }
 
+export async function modelAuthStatus(deps: ApiCtx["deps"], principal: string) {
+  const [mode, connections, individualModelAuth, account] = await Promise.all([
+    deps.config.getIndividualModelAuthModeDurable(),
+    deps.userModelCredentials.connections(principal),
+    deps.config.getIndividualModelAuthDurable(principal),
+    deps.config.getModelAccountDurable(principal),
+  ]);
+  return {
+    mode: mode ?? "optional",
+    individualModelAuth: individualModelAuth ?? false,
+    account: account ?? "company",
+    connections: connections ?? [],
+  };
+}
+
 async function getStatus(ctx: ApiCtx): Promise<void> {
   const principal = caller(ctx);
   if (!principal) return sendJson(ctx.res, 401, { error: "unauthorized" });
-  const mode = (await ctx.deps.config?.getIndividualModelAuthModeDurable()) ?? "optional";
-  const connections = (await ctx.deps.userModelCredentials?.connections(principal)) ?? [];
-  const individualModelAuth = (await ctx.deps.config?.getIndividualModelAuthDurable(principal)) ?? false;
-  const account = (await ctx.deps.config?.getModelAccountDurable(principal)) ?? "company";
-  return sendJson(ctx.res, 200, { mode, individualModelAuth, account, connections });
+  return sendJson(ctx.res, 200, await modelAuthStatus(ctx.deps, principal));
 }
 
 async function setAccount(ctx: ApiCtx): Promise<void> {
   const principal = caller(ctx);
   if (!principal) return sendJson(ctx.res, 401, { error: "unauthorized" });
-  if (!ctx.deps.config || !ctx.deps.userModelCredentials) return sendJson(ctx.res, 404, { error: "not_found" });
   const account = bodyObj(ctx).account;
   if (account !== "personal" && account !== "company") return sendJson(ctx.res, 400, { error: "bad_request" });
   if (account === "company" && (await ctx.deps.config.getIndividualModelAuthModeDurable()) === "required") {
@@ -62,18 +77,8 @@ async function setAccount(ctx: ApiCtx): Promise<void> {
   if (account === "personal" && !(await ctx.deps.userModelCredentials.connections(principal)).length) {
     return sendJson(ctx.res, 409, { error: "Connect an AI account first." });
   }
-  const provider = bodyObj(ctx).provider;
-  if (provider !== undefined && provider !== "anthropic" && provider !== "openai")
-    return sendJson(ctx.res, 400, { error: "bad_request" });
-  if (
-    account === "personal" &&
-    provider &&
-    !(await ctx.deps.userModelCredentials.connections(principal)).some((c) => c.provider === provider)
-  ) {
-    return sendJson(ctx.res, 409, { error: "Connect this AI account first." });
-  }
   await ctx.deps.config.setPersonalModelAuth(principal, account === "personal");
-  audit(ctx.deps, {
+  audit(ctx, {
     principalId: principal,
     action: "user-model-auth.account",
     resource: account,
@@ -82,29 +87,47 @@ async function setAccount(ctx: ApiCtx): Promise<void> {
   return getStatus(ctx);
 }
 
-function disconnect(accountOf: AccountOf) {
-  return async (ctx: ApiCtx): Promise<void> => {
+function disconnect(accountOf: AccountOf, settle: (ctx: ApiCtx, owner: string) => Promise<void>): Handler {
+  return async (ctx) => {
     const account = await accountOf(ctx);
     if (!account) return;
-    if (!ctx.deps.userModelCredentials) return sendJson(ctx.res, 404, { error: "not_found" });
     const provider = connectProvider(bodyObj(ctx).provider);
     if (!provider)
       return sendJson(ctx.res, 400, { error: "bad_request", message: "provider must be claude or chatgpt" });
     await ctx.deps.userModelCredentials.delete(account.owner, provider);
-    audit(ctx.deps, {
+    audit(ctx, {
       principalId: account.actor,
       action: "user-model-auth.disconnect",
       resource: provider,
       scopeLabel: account.owner,
     });
-    return sendJson(ctx.res, 200, { ok: true });
+    return settle(ctx, account.owner);
   };
+}
+
+async function settlePersonal(ctx: ApiCtx, principal: string): Promise<void> {
+  const status = await modelAuthStatus(ctx.deps, principal);
+  const usable = status.connections.some((c) => status.account === "personal" || status.account === c.provider);
+  const personalAccounts = status.connections.length > 0 || status.mode === "required";
+  if (status.account === "company" || usable || (personalAccounts && status.account === "personal"))
+    return sendJson(ctx.res, 200, status);
+  await ctx.deps.config.setPersonalModelAuth(principal, personalAccounts);
+  audit(ctx, {
+    principalId: principal,
+    action: "user-model-auth.account",
+    resource: personalAccounts ? "personal" : "company",
+    scopeLabel: principal,
+  });
+  return getStatus(ctx);
+}
+
+async function settleOrganization(ctx: ApiCtx, owner: string): Promise<void> {
+  return sendJson(ctx.res, 200, { connections: await ctx.deps.userModelCredentials.connections(owner) });
 }
 
 async function putApiKey(ctx: ApiCtx): Promise<void> {
   const principal = caller(ctx);
   if (!principal) return sendJson(ctx.res, 401, { error: "unauthorized" });
-  if (!ctx.deps.userModelCredentials) return sendJson(ctx.res, 404, { error: "not_found" });
   const body = bodyObj(ctx);
   const provider = connectProvider(body.provider);
   const apiKey = typeof body.apiKey === "string" ? body.apiKey.trim() : "";
@@ -114,7 +137,7 @@ async function putApiKey(ctx: ApiCtx): Promise<void> {
     return sendJson(ctx.res, 400, { error: "invalid_api_key", message: `${provider} rejected this API key` });
   }
   await ctx.deps.userModelCredentials.setApiKey(principal, provider, apiKey);
-  audit(ctx.deps, {
+  audit(ctx, {
     principalId: principal,
     action: "user-model-auth.api-key",
     resource: provider,
@@ -123,32 +146,31 @@ async function putApiKey(ctx: ApiCtx): Promise<void> {
   return sendJson(ctx.res, 200, { ok: true });
 }
 
-const codexDeviceLogin = createCodexDeviceLogin();
-
-function chatgptStart(accountOf: AccountOf) {
-  return async (ctx: ApiCtx): Promise<void> => {
-    const account = await accountOf(ctx);
-    if (!account) return;
+function chatgptStart(accountOf: AccountOf): Handler {
+  return async (ctx) => {
+    if (!(await accountOf(ctx))) return;
     try {
-      return sendJson(ctx.res, 200, await codexDeviceLogin.start(account.owner));
+      return sendJson(ctx.res, 200, await startChatGPTLogin());
     } catch (e) {
+      console.warn(`[user-model-auth] chatgpt start failed: ${errMessage(e)}`);
       return sendJson(ctx.res, 502, { error: "oauth_start_failed", message: errMessage(e) });
     }
   };
 }
 
-function chatgptPoll(accountOf: AccountOf) {
-  return async (ctx: ApiCtx): Promise<void> => {
+function chatgptPoll(accountOf: AccountOf): Handler {
+  return async (ctx) => {
     const account = await accountOf(ctx);
     if (!account) return;
-    if (!ctx.deps.userModelCredentials) return sendJson(ctx.res, 404, { error: "not_found" });
-    const deviceAuthId = bodyObj(ctx).deviceAuthId;
-    if (typeof deviceAuthId !== "string" || !deviceAuthId) return sendJson(ctx.res, 400, { error: "bad_request" });
+    const body = bodyObj(ctx);
+    const deviceAuthId = typeof body.deviceAuthId === "string" ? body.deviceAuthId.trim() : "";
+    const userCode = typeof body.userCode === "string" ? body.userCode.trim() : "";
+    if (!deviceAuthId || !userCode) return sendJson(ctx.res, 400, { error: "bad_request" });
     try {
-      const result = await codexDeviceLogin.poll(deviceAuthId, account.owner);
+      const result = await pollChatGPTLogin(deviceAuthId, userCode);
       if (result === "pending") return sendJson(ctx.res, 200, { status: "pending" });
       await ctx.deps.userModelCredentials.setOAuth(account.owner, "openai", result);
-      audit(ctx.deps, {
+      audit(ctx, {
         principalId: account.actor,
         action: "user-model-auth.oauth",
         resource: "openai",
@@ -156,23 +178,23 @@ function chatgptPoll(accountOf: AccountOf) {
       });
       return sendJson(ctx.res, 200, { status: "connected" });
     } catch (e) {
+      console.warn(`[user-model-auth] chatgpt poll failed: ${errMessage(e)}`);
       return sendJson(ctx.res, 502, { error: "oauth_poll_failed", message: errMessage(e) });
     }
   };
 }
 
-function claudeStart(accountOf: AccountOf) {
-  return async (ctx: ApiCtx): Promise<void> => {
+function claudeStart(accountOf: AccountOf): Handler {
+  return async (ctx) => {
     if (!(await accountOf(ctx))) return;
     return sendJson(ctx.res, 200, startClaudeLogin());
   };
 }
 
-function claudeComplete(accountOf: AccountOf) {
-  return async (ctx: ApiCtx): Promise<void> => {
+function claudeComplete(accountOf: AccountOf): Handler {
+  return async (ctx) => {
     const account = await accountOf(ctx);
     if (!account) return;
-    if (!ctx.deps.userModelCredentials) return sendJson(ctx.res, 404, { error: "not_found" });
     const body = bodyObj(ctx);
     const code = typeof body.code === "string" ? body.code : "";
     const verifier = typeof body.verifier === "string" ? body.verifier : "";
@@ -180,7 +202,7 @@ function claudeComplete(accountOf: AccountOf) {
     try {
       const tokens = await completeClaudeLogin(code, verifier);
       await ctx.deps.userModelCredentials.setOAuth(account.owner, "anthropic", tokens);
-      audit(ctx.deps, {
+      audit(ctx, {
         principalId: account.actor,
         action: "user-model-auth.oauth",
         resource: "anthropic",
@@ -188,6 +210,7 @@ function claudeComplete(accountOf: AccountOf) {
       });
       return sendJson(ctx.res, 200, { ok: true });
     } catch (e) {
+      console.warn(`[user-model-auth] claude complete failed: ${errMessage(e)}`);
       return sendJson(ctx.res, 502, { error: "oauth_complete_failed", message: errMessage(e) });
     }
   };
@@ -196,13 +219,12 @@ function claudeComplete(accountOf: AccountOf) {
 async function getOrgStatus(ctx: ApiCtx): Promise<void> {
   const account = await organization(ctx);
   if (!account) return;
-  const connections = (await ctx.deps.userModelCredentials?.connections(account.owner)) ?? [];
-  return sendJson(ctx.res, 200, { connections });
+  return settleOrganization(ctx, account.owner);
 }
 
-function personalAccountsAllowed(handle: (ctx: ApiCtx) => Promise<void>): (ctx: ApiCtx) => Promise<void> {
+function personalAccountsAllowed(handle: Handler): Handler {
   return async (ctx) => {
-    if ((await ctx.deps.config?.getIndividualModelAuthModeDurable()) === "org-only")
+    if ((await ctx.deps.config.getIndividualModelAuthModeDurable()) === "org-only")
       return sendJson(ctx.res, 403, {
         error: "personal_accounts_disabled",
         message: "Your organization runs QM on its own AI accounts.",
@@ -211,49 +233,38 @@ function personalAccountsAllowed(handle: (ctx: ApiCtx) => Promise<void>): (ctx: 
   };
 }
 
+function personalRoute(method: string, path: string, handle: Handler): Route<ApiCtx> {
+  return { method, path, browser: "self", auth: "source", handle };
+}
+
+function organizationRoute(method: string, path: string, handle: Handler): Route<ApiCtx> {
+  return { method, path, browser: "self", auth: "either", admin: { owner: true }, handle };
+}
+
 export const userModelAuthRoutes: ReadonlyArray<Route<ApiCtx>> = [
-  { method: "POST", path: "/v1/user-model-auth/account", auth: "source", handle: personalAccountsAllowed(setAccount) },
-  { method: "GET", path: "/v1/user-model-auth/status", auth: "source", handle: getStatus },
-  { method: "POST", path: "/v1/user-model-auth/api-key", auth: "source", handle: personalAccountsAllowed(putApiKey) },
-  { method: "POST", path: "/v1/user-model-auth/disconnect", auth: "source", handle: disconnect(personal) },
   {
-    method: "POST",
-    path: "/v1/user-model-auth/chatgpt/start",
+    method: "GET",
+    path: "/v1/user-model-auth/status",
+    browser: true,
+    actor: "query.principalId",
     auth: "source",
-    handle: personalAccountsAllowed(chatgptStart(personal)),
+    handle: getStatus,
   },
-  {
-    method: "POST",
-    path: "/v1/user-model-auth/chatgpt/poll",
-    auth: "source",
-    handle: personalAccountsAllowed(chatgptPoll(personal)),
-  },
-  {
-    method: "POST",
-    path: "/v1/user-model-auth/claude/start",
-    auth: "source",
-    handle: personalAccountsAllowed(claudeStart(personal)),
-  },
-  {
-    method: "POST",
-    path: "/v1/user-model-auth/claude/complete",
-    auth: "source",
-    handle: personalAccountsAllowed(claudeComplete(personal)),
-  },
-  { method: "GET", path: "/v1/admin/model-accounts", auth: "either", handle: getOrgStatus },
-  { method: "POST", path: "/v1/admin/model-accounts/disconnect", auth: "either", handle: disconnect(organization) },
-  {
-    method: "POST",
-    path: "/v1/admin/model-accounts/chatgpt/start",
-    auth: "either",
-    handle: chatgptStart(organization),
-  },
-  { method: "POST", path: "/v1/admin/model-accounts/chatgpt/poll", auth: "either", handle: chatgptPoll(organization) },
-  { method: "POST", path: "/v1/admin/model-accounts/claude/start", auth: "either", handle: claudeStart(organization) },
-  {
-    method: "POST",
-    path: "/v1/admin/model-accounts/claude/complete",
-    auth: "either",
-    handle: claudeComplete(organization),
-  },
+  ...withActor("body.principalId", [
+    personalRoute("POST", "/v1/user-model-auth/account", personalAccountsAllowed(setAccount)),
+    personalRoute("POST", "/v1/user-model-auth/api-key", personalAccountsAllowed(putApiKey)),
+    personalRoute("POST", "/v1/user-model-auth/disconnect", disconnect(personal, settlePersonal)),
+    personalRoute("POST", "/v1/user-model-auth/chatgpt/start", personalAccountsAllowed(chatgptStart(personal))),
+    personalRoute("POST", "/v1/user-model-auth/chatgpt/poll", personalAccountsAllowed(chatgptPoll(personal))),
+    personalRoute("POST", "/v1/user-model-auth/claude/start", personalAccountsAllowed(claudeStart(personal))),
+    personalRoute("POST", "/v1/user-model-auth/claude/complete", personalAccountsAllowed(claudeComplete(personal))),
+  ]),
+  ...withAdmin([
+    organizationRoute("GET", "/v1/admin/model-accounts", getOrgStatus),
+    organizationRoute("POST", "/v1/admin/model-accounts/disconnect", disconnect(organization, settleOrganization)),
+    organizationRoute("POST", "/v1/admin/model-accounts/chatgpt/start", chatgptStart(organization)),
+    organizationRoute("POST", "/v1/admin/model-accounts/chatgpt/poll", chatgptPoll(organization)),
+    organizationRoute("POST", "/v1/admin/model-accounts/claude/start", claudeStart(organization)),
+    organizationRoute("POST", "/v1/admin/model-accounts/claude/complete", claudeComplete(organization)),
+  ]),
 ];

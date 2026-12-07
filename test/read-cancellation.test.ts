@@ -1,3 +1,4 @@
+import { testTenant } from "./support/test-tenant.ts";
 import { Readable } from "node:stream";
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -11,6 +12,7 @@ function setup(overrides: Partial<ToolContextDeps> = {}) {
   const started = Promise.withResolvers<void>();
   let reads = 0;
   const tc = createToolContext({
+    tenant: testTenant,
     sandbox: {
       readFile: async () => {
         reads++;
@@ -19,14 +21,11 @@ function setup(overrides: Partial<ToolContextDeps> = {}) {
       },
     } as unknown as Sandbox,
     provision: async () => ({ id: "h", rootDir: "/workspace" }),
-    layers: [
-      { scopeId: scopeId("personal", "U1"), mountPath: "", mode: "rw" },
-      { scopeId: scopeId("org", "o"), mountPath: "global", mode: "ro" },
-    ],
+    writableScopeId: scopeId("personal", "U1"),
+    readOnlyScopeIds: [scopeId("org", "o")],
     commandPolicy: () => ({ mode: "denylist", rules: [] }),
     authorizeCommand: () => false,
     grantedHandles: [],
-    workspace: {} as never,
     deploy: {} as never,
     acl: {} as never,
     createdBy: "U1",

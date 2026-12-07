@@ -1,6 +1,6 @@
 import type { KeychainApprovalView } from "../credentials/keychain-approval.ts";
 import type { StoredApprovalView } from "../surfaces/surface-core-client.ts";
-import { safeClip } from "../surfaces/safe-cut.ts";
+import { safeClip } from "../slack/safe-cut.ts";
 import { parseScopeId } from "../types.ts";
 import { DISCORD_MESSAGE_LIMIT, type DiscordButton } from "./api.ts";
 

@@ -1,6 +1,18 @@
-import { EMOJI_ROWS, type EmojiRow } from "./emoji-data.ts";
+import { EMOJI_TABLE } from "./emoji-table.ts";
 
-export type { EmojiRow };
+export interface EmojiRow {
+  n: string;
+  c: string;
+  a: string[];
+  g: string;
+}
+
+export const EMOJI_ROWS: readonly EmojiRow[] = EMOJI_TABLE.map(([unified, g, n, ...a]) => ({
+  n: n!,
+  g: g!,
+  c: String.fromCodePoint(...unified!.split("-").map((hex) => parseInt(hex, 16))),
+  a,
+}));
 
 function normalizeName(name: string): string {
   return name.toLowerCase().replaceAll("-", "_");
@@ -8,7 +20,7 @@ function normalizeName(name: string): string {
 
 const names = new Map<string, EmojiRow>();
 for (const row of EMOJI_ROWS) {
-  for (const name of [row.n, ...(row.a ?? [])]) {
+  for (const name of [row.n, ...row.a]) {
     const normalized = normalizeName(name);
     if (!names.has(normalized)) names.set(normalized, row);
   }
@@ -18,29 +30,23 @@ export function rowForName(name: string): EmojiRow | null {
   return names.get(normalizeName(name)) ?? null;
 }
 
-export function matchesQuery(row: EmojiRow, needle: string): boolean {
-  if (!needle) return true;
-  if (normalizeName(row.n).includes(normalizeName(needle))) return true;
-  return (row.a ?? []).some((alias) => normalizeName(alias).includes(normalizeName(needle)));
+function needleOf(query: string): string {
+  return normalizeName(query.trim().replace(/^:+/, "").replace(/:+$/, ""));
+}
+
+function matchesNeedle(row: EmojiRow, needle: string): boolean {
+  return [row.n, ...row.a].some((name) => normalizeName(name).includes(needle));
 }
 
 export function filterEmoji(rows: readonly EmojiRow[], query: string): EmojiRow[] {
-  const needle = query.trim().toLowerCase().replace(/^:+/, "").replace(/:+$/, "");
-  if (!needle) return [...rows];
-  return rows.filter((row) => matchesQuery(row, needle));
+  const needle = needleOf(query);
+  return needle ? rows.filter((row) => matchesNeedle(row, needle)) : [...rows];
 }
 
-export function groupEmoji(
-  rows: readonly EmojiRow[],
-  order: readonly string[],
-): Array<{ group: string; rows: EmojiRow[] }> {
-  const byGroup = new Map<string, EmojiRow[]>();
-  for (const row of rows) {
-    const bucket = byGroup.get(row.g);
-    if (bucket) bucket.push(row);
-    else byGroup.set(row.g, [row]);
-  }
-  return order.filter((g) => byGroup.has(g)).map((group) => ({ group, rows: byGroup.get(group)! }));
+export function emojiMatches(query: string, limit: number): EmojiRow[] {
+  const exact = rowForName(needleOf(query));
+  const rest = filterEmoji(EMOJI_ROWS, query).filter((row) => row !== exact);
+  return (exact ? [exact, ...rest] : rest).slice(0, limit);
 }
 
 export function charForName(name: string): string | null {

@@ -1,24 +1,24 @@
 import "./support/auto-fake-sprites.ts";
 import { mock, test } from "node:test";
 import assert from "node:assert/strict";
-import * as mockHarness from "../src/harness/mock-harness.ts";
-import type { HarnessTurnInput, HarnessTurnResult } from "../src/harness/harness.ts";
+import * as mockAgent from "./support/mock-agent.ts";
+import type { AgentTurnInput, AgentTurnResult } from "../src/agent/agent.ts";
 import type { TurnRequest } from "../src/types.ts";
 import { testConfig } from "./support/test-config.ts";
 
-let exercise: ((turn: HarnessTurnInput) => Promise<HarnessTurnResult | void>) | undefined;
-mock.module("../src/harness/mock-harness.ts", {
+let exercise: ((turn: AgentTurnInput) => Promise<AgentTurnResult | void>) | undefined;
+mock.module("./support/mock-agent.ts", {
   namedExports: {
-    ...mockHarness,
-    createMockHarness: () => {
-      const harness = mockHarness.createMockHarness();
-      const run = harness.turns.runTurn;
-      harness.turns.runTurn = async (turn) => (exercise ? ((await exercise(turn)) ?? { reply: "Done" }) : run(turn));
-      return harness;
+    ...mockAgent,
+    createMockAgent: () => {
+      const agent = mockAgent.createMockAgent();
+      const run = agent.runTurn;
+      agent.runTurn = async (turn) => (exercise ? ((await exercise(turn)) ?? { reply: "Done" }) : run(turn));
+      return agent;
     },
   },
 });
-const { buildApp } = await import("../src/wiring.ts");
+const { buildApp } = await import("./support/build-app.ts");
 
 const PNG = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
@@ -26,7 +26,7 @@ const PNG = Buffer.from(
 );
 
 async function scopeWithoutDefault() {
-  const built = buildApp(testConfig({ eagerProvisionEnabled: false }));
+  const built = buildApp(testConfig());
   await built.directory.replace([{ principalId: "U1", displayName: "Synthetic User", type: "internal" }]);
   await built.directory.replaceChannels(
     [{ channelId: "C1", name: "synthetic-upload", isPrivate: true }],
@@ -53,9 +53,9 @@ async function artifactText(built: Awaited<ReturnType<typeof scopeWithoutDefault
   return Buffer.concat(chunks);
 }
 
-test("without a default sandbox, native images and documents still reach the harness", async () => {
+test("without a default sandbox, native images and documents still reach the agent", async () => {
   const { built, base, files } = await scopeWithoutDefault();
-  let seen: HarnessTurnInput | undefined;
+  let seen: AgentTurnInput | undefined;
   exercise = async (turn) => {
     seen = turn;
   };
@@ -74,7 +74,7 @@ test("without a default sandbox, native images and documents still reach the har
 
 test("without a default sandbox, a steered upload is registered and surfaced without a computer", async () => {
   const { built, base, files } = await scopeWithoutDefault();
-  let steered: Awaited<ReturnType<NonNullable<HarnessTurnInput["prepareSteer"]>>> | undefined;
+  let steered: Awaited<ReturnType<NonNullable<AgentTurnInput["prepareSteer"]>>> | undefined;
   exercise = async (turn) => {
     steered = await turn.prepareSteer!("also this", { ...base, text: "also this", attachments: await files() });
   };
@@ -82,7 +82,7 @@ test("without a default sandbox, a steered upload is registered and surfaced wit
     const result = await built.app.turn({ ...base, text: "start" });
     assert.equal(result.status, "ok");
     assert.equal(await built.sandboxResources.resolve("channel:C1"), null);
-    assert.match(steered!.text, /not yet on a computer/);
+    assert.match(steered!.text, /Files ID [0-9a-f]+\)/);
     assert.equal(steered!.images?.length, 1);
     assert.equal(Buffer.from(steered!.documents![0]!.dataBase64, "base64").toString(), "SYNTHETIC-42");
     const doc = steered!.attachments!.find((a) => a.name === "notes.txt")!;

@@ -53,7 +53,7 @@ function fixture() {
         : null;
     },
   } as unknown as SlackCoreClient;
-  const flow = createTurnFlow(core);
+  const flow = createTurnFlow(core, "slack");
   const directory = {
     classifyActor: async (_client: any, userId: string) => ({ externalId: userId, displayName: userId }),
     classifyUserCached: async (_client: any, userId: string) => ({ actor: { externalId: userId } }),
@@ -202,7 +202,7 @@ test("a sealed-out deny never claims the command was denied", async () => {
   );
   assert.match(String(f.updates.at(-1)?.text ?? ""), /waiting for someone else/);
 
-  f.state.result = { status: "refused", reason: "approval denied for rm -rf /tmp/x" };
+  f.state.result = { status: "refused", reason: "approval declined for rm -rf /tmp/x" };
   await f.click("U2", "hilo_deny");
   assert.equal(f.submitted.length, 2, "the restored card still denies once the conversation is unblocked");
   assert.match(String(f.updates.at(-1)?.text ?? ""), /Denied/);
@@ -238,4 +238,57 @@ test("a rejected grant scope preserves the same approval card instead of promisi
   assert.doesNotMatch(last, /hilo_allow_session/);
   assert.doesNotMatch(last, /new command needs approval/);
   assert.equal(f.posts.length, 0);
+});
+
+test("a deny click replaces the buttons before the resumed turn runs, then records the denial", async () => {
+  const f = fixture();
+  let release!: () => void;
+  f.state.hold = new Promise<void>((resolve) => (release = resolve));
+  f.state.result = { status: "ok", reply: "Understood, I won't run it." };
+
+  const clicked = f.click("U2", "hilo_deny");
+  for (let i = 0; i < 20 && !f.submitted.length; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.submitted.length, 1, "the resumed turn is in flight");
+  assert.equal(f.updates.length, 1, "the card was rewritten before the turn finished");
+  assert.equal(f.updates[0].text, "⏳ Denying…\n> rm -rf /tmp/x");
+  assert.equal(JSON.stringify(f.updates[0].blocks).includes("hilo_"), false, "no buttons remain to click again");
+
+  release();
+  await clicked;
+  const final = f.updates.at(-1);
+  assert.equal(final.text, "Denied\n> rm -rf /tmp/x");
+  assert.equal(JSON.stringify(final.blocks).includes("hilo_"), false);
+  assert.equal(f.ephemerals.length, 0);
+});
+
+test("an allow click shows what was allowed while running and keeps that record under the reply", async () => {
+  const f = fixture();
+  let release!: () => void;
+  f.state.hold = new Promise<void>((resolve) => (release = resolve));
+  f.state.result = { status: "ok", reply: "Removed it." };
+
+  const clicked = f.click("U2", "hilo_allow_once");
+  for (let i = 0; i < 20 && !f.submitted.length; i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.updates[0]?.text, "⏳ Allowed once — running…\n> rm -rf /tmp/x");
+  assert.equal(JSON.stringify(f.updates[0].blocks).includes("hilo_"), false);
+
+  release();
+  await clicked;
+  const final = f.updates.at(-1);
+  assert.equal(final.text, "Removed it.");
+  const decision = final.blocks.at(-1);
+  assert.deepEqual(
+    decision.elements.map((e: any) => e.elements[0].text),
+    ["✅ Allowed once", "rm -rf /tmp/x"],
+  );
+});
+
+test("an allowed channel turn that answered through its own post settles the card without a failure note", async () => {
+  const f = fixture();
+  f.state.result = { status: "silent" };
+
+  await f.click("U2", "hilo_allow_once");
+  const final = f.updates.at(-1);
+  assert.equal(final.text, "✅ Allowed once\n> rm -rf /tmp/x");
+  assert.doesNotMatch(JSON.stringify(final), /can't continue/);
 });

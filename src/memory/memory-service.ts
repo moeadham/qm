@@ -1,12 +1,17 @@
+import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
+import type { McpRemoteTool } from "../mcp/mcp-client.ts";
+import { ownPrivateConversation } from "../directory/person.ts";
+import type { Tenant } from "../tenants/context.ts";
 import type { ScopeId } from "../types.ts";
-import type { WorkspaceStore } from "../workspace/workspace-store.ts";
-import { createKeyedQueue } from "../util/async.ts";
 import type { MemoryDisclosure } from "./disclosure.ts";
 import {
   MemoryFactsMissing,
   captureProvenance,
+  factCandidate,
+  fromOtherSession,
   factLine,
   mergeProvenance,
+  normalizeClaim,
   parseFactId,
   recentCandidates,
   renderFacts,
@@ -17,23 +22,46 @@ import {
 } from "./facts.ts";
 
 export const MEMORY_FILE = "memory/MEMORY.md";
-const MEMORY_FACTS_FILE = "memory/facts.json";
 
-export interface MemoryRecallContext {
-  query?: string;
-  actorId?: string;
-  sessionId?: string;
-  maxChars?: number;
-  autonomous?: boolean;
+export interface MemoryProviderOutcome {
+  provider: string;
+  scope: ScopeId;
+  outcome: "ok" | "empty" | "committed" | "pending" | "unknown" | "denied" | "timed_out" | "failed" | "disabled";
+  ref?: string;
+  ms: number;
+  code?: string;
+  added?: number;
 }
 
-export interface MemoryCaptureContext extends MemoryCaptureMetadata {
-  mode: "explicit" | "automatic";
+interface MemoryOutcomeSink {
+  report?: (outcome: MemoryProviderOutcome) => void;
+}
+
+export interface MemoryRecallContext extends MemoryOutcomeSink {
+  sourceId?: string;
+  query?: string;
+  input?: string;
+  disclosedFacts?: Promise<ReadonlyMap<ScopeId, readonly MemoryFact[]>>;
   actorId?: string;
+  audienceScopeId?: ScopeId;
+  sessionId?: string;
+  maxChars?: number;
+  startedAt?: number;
+}
+
+export interface MemoryCaptureContext extends MemoryCaptureMetadata, MemoryOutcomeSink {
+  mode: "explicit" | "automatic";
+  audienceScopeId?: ScopeId;
   input?: string;
   reply?: string;
-  autonomous?: boolean;
   idempotencyKey?: string;
+}
+
+export interface MemoryForgetContext extends MemoryOutcomeSink {
+  audienceScopeId?: ScopeId;
+  idempotencyKey?: string;
+  startedAt?: number;
+  approve?: (refs: string[]) => Promise<boolean>;
 }
 
 export interface MemoryEdit {
@@ -41,45 +69,131 @@ export interface MemoryEdit {
   text: string;
 }
 
+export interface RoomNotesInput {
+  tenant: Tenant;
+  scopes: readonly ScopeId[];
+  allowed: readonly ScopeId[];
+  query: string;
+  priorIds: readonly string[];
+  sessionId?: string;
+  limit?: number;
+  readScope?: ScopeId;
+}
+
+export interface RoomNoteRow {
+  scope: ScopeId;
+  fact: MemoryFact;
+  matched: boolean;
+}
+
+export type NotebookRead = { facts: MemoryFact[] } | { content: string };
+
+export interface MemoryAuthority {
+  actorId: string;
+  context: "conversation" | "self" | "admin" | "maintenance";
+  personAuthority?: true;
+}
+
+export function changesNotebookOnly(by: MemoryAuthority | undefined): boolean {
+  return by?.context !== "conversation" || !by.actorId.trim();
+}
+
+export function brainActsAsPerson(
+  by: MemoryAuthority | undefined,
+  scopeId: ScopeId,
+  audienceScopeId: ScopeId | undefined,
+): boolean {
+  return (
+    !changesNotebookOnly(by) &&
+    by!.personAuthority === true &&
+    ownPrivateConversation(by!.actorId, scopeId, audienceScopeId)
+  );
+}
+
+export function turnAuthority(
+  actorId: string,
+  access: { notebookOnly?: true } | undefined,
+  personAuthority?: boolean,
+): MemoryAuthority {
+  return {
+    actorId,
+    context: access?.notebookOnly ? "maintenance" : "conversation",
+    ...(personAuthority ? { personAuthority: true } : {}),
+  };
+}
+
+interface MemoryReader {
+  actorId: string;
+  audienceScopeId?: ScopeId;
+}
+
+export interface BoundBrain {
+  id: string;
+  label: string;
+  endpoint: string;
+  timeoutMs: number;
+  tools: McpRemoteTool[];
+}
+
 export interface MemoryService {
+  attestActor?: boolean;
+  brain?: Pick<BoundBrain, "endpoint" | "timeoutMs">;
+  lookupTools?(scopeId: ScopeId, reader: MemoryReader, listing: { allowStale: boolean }): Promise<McpRemoteTool[]>;
+  brains?(scopeId: ScopeId, reader: MemoryReader): Promise<BoundBrain[]>;
+  lookup?(
+    scopeId: ScopeId,
+    tool: string,
+    args: Record<string, unknown>,
+    by: MemoryAuthority | undefined,
+    context?: { audienceScopeId?: ScopeId; startedAt?: number; signal?: AbortSignal; allowStale?: boolean },
+  ): Promise<CallToolResult>;
   withDisclosure?(access: MemoryDisclosure): MemoryService;
   recall(scopeId: ScopeId, context?: MemoryRecallContext): Promise<MemoryCandidate[]>;
   capture(
     scopeId: ScopeId,
     facts: string[],
     at: number,
-    author?: string,
+    by?: MemoryAuthority,
     context?: MemoryCaptureContext,
   ): Promise<number>;
-  query(scopeId: ScopeId, q: string, limit?: number, context?: MemoryRecallContext): Promise<string[]>;
+  query(scopeId: ScopeId, q: string, limit?: number, context?: MemoryRecallContext): Promise<MemoryCandidate[]>;
   read(scopeId: ScopeId): Promise<string>;
+  readNotebook?(scopeId: ScopeId): Promise<NotebookRead>;
   facts?(scopeId: ScopeId): Promise<MemoryFact[]>;
-  edit?(scopeId: ScopeId, edits: MemoryEdit[], author?: string, context?: MemoryCaptureMetadata): Promise<void>;
-  delete?(scopeId: ScopeId, ids: string[], author?: string): Promise<void>;
+  roomNotes?(input: RoomNotesInput, context?: MemoryRecallContext): Promise<RoomNoteRow[]>;
+  edit?(scopeId: ScopeId, edits: MemoryEdit[], by?: MemoryAuthority, context?: MemoryCaptureMetadata): Promise<void>;
+  delete?(scopeId: ScopeId, ids: string[], by?: MemoryAuthority, context?: MemoryForgetContext): Promise<void>;
   metadata?(): Promise<Map<ScopeId, { bytes: number; updatedAt?: number }>>;
 }
 
-export function queryFacts(facts: readonly MemoryFact[], q: string, limit: number): string[] {
+export async function readMemoryNotebook(memory: MemoryService, scopeId: ScopeId): Promise<NotebookRead> {
+  if (memory.readNotebook) return memory.readNotebook(scopeId);
+  if (memory.facts) return { facts: await memory.facts(scopeId) };
+  return { content: await memory.read(scopeId) };
+}
+
+export function queryFacts(
+  facts: readonly MemoryFact[],
+  q: string,
+  limit: number,
+  sessionId?: string,
+): MemoryCandidate[] {
   const terms = q.toLowerCase().split(/\s+/).filter(Boolean);
   if (!terms.length) return [];
   return facts
+    .filter((fact) => fromOtherSession(fact, sessionId))
     .filter((fact) => terms.every((term) => fact.text.toLowerCase().includes(term)))
     .slice(0, limit)
-    .map(factLine);
+    .map((fact) => ({ ...factCandidate(fact), text: factLine(fact) }));
 }
 
-const normalize = (text: string) => text.trim().toLowerCase();
-
-function cleanCapturedFacts(facts: string[]): string[] {
-  return facts.flatMap((f) => {
-    const text = f
-      .replace(/\s+/g, " ")
-      .trim()
-      .replace(/^[-*]\s+/, "")
-      .replace(/^\((\d{4}-\d\d-\d\d)\)\s*/, "on $1: ")
-      .replace(/\s+\(said in ([^)]+)\)\s*$/i, " [claimed source: $1]");
-    return text ? [text] : [];
-  });
+function cleanCapturedFact(f: string): string {
+  return f
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[-*]\s+/, "")
+    .replace(/^\((\d{4}-\d\d-\d\d)\)\s*/, "on $1: ")
+    .replace(/\s+\(said in ([^()]+)\)\s*$/i, " [claimed source: $1]");
 }
 
 function editedText(text: string): string {
@@ -99,7 +213,7 @@ function sameProvenance(a: MemoryProvenance, b: MemoryProvenance): boolean {
   );
 }
 
-function resolveIds(facts: readonly MemoryFact[], ids: readonly string[]): MemoryFact[] {
+export function resolveIds(facts: readonly MemoryFact[], ids: readonly string[]): MemoryFact[] {
   const byId = new Map(facts.map((fact) => [fact.id, fact]));
   const wanted = ids.map(parseFactId);
   const missing = [...new Set(wanted.filter((id) => !byId.has(id)))];
@@ -126,15 +240,17 @@ export function createNotebookMemory(store: FactStore): MemoryService {
       return recentCandidates(await store.list(scopeId));
     },
 
-    async capture(scopeId, facts, at, author, context) {
-      const lines = cleanCapturedFacts(facts);
-      if (!lines.length) return 0;
-      const provenance = captureProvenance(scopeId, context);
+    async capture(scopeId, facts, at, by, context) {
+      const entries = facts.flatMap((raw, index) => {
+        const text = cleanCapturedFact(raw);
+        return text ? [{ text, provenance: captureProvenance(scopeId, context, index) }] : [];
+      });
+      if (!entries.length) return 0;
       return store.transact(scopeId, async (tx) => {
-        const existing = new Map((await tx.list()).map((fact) => [normalize(fact.text), fact]));
+        const existing = new Map((await tx.list()).map((fact) => [normalizeClaim(fact.text), fact]));
         let added = 0;
-        for (const text of lines) {
-          const key = normalize(text);
+        for (const { text, provenance } of entries) {
+          const key = normalizeClaim(text);
           const duplicate = existing.get(key);
           if (duplicate) {
             const merged = mergeProvenance([duplicate, provenance], duplicate.sensitivity);
@@ -144,7 +260,14 @@ export function createNotebookMemory(store: FactStore): MemoryService {
             }
             continue;
           }
-          const fact = { text, ...provenance, ...(author ? { author } : {}), createdAt: at, updatedAt: at };
+          const fact = {
+            text,
+            ...provenance,
+            ...(by?.actorId ? { author: by.actorId } : {}),
+            ...(context?.sessionId ? { sessionId: context.sessionId } : {}),
+            createdAt: at,
+            updatedAt: at,
+          };
           await tx.insert(fact);
           existing.set(key, { ...fact, id: "" });
           added++;
@@ -153,8 +276,8 @@ export function createNotebookMemory(store: FactStore): MemoryService {
       });
     },
 
-    async query(scopeId, q, limit = 20) {
-      return queryFacts(await store.list(scopeId), q, limit);
+    async query(scopeId, q, limit = 20, context) {
+      return queryFacts(await store.list(scopeId), q, limit, context?.sessionId);
     },
 
     async read(scopeId) {
@@ -163,9 +286,8 @@ export function createNotebookMemory(store: FactStore): MemoryService {
 
     facts: (scopeId) => store.list(scopeId),
 
-    async edit(scopeId, edits, _author, context) {
+    async edit(scopeId, edits, _by, context) {
       const at = Date.now();
-      const exposure = context ? captureProvenance(scopeId, context) : undefined;
       await store.transact(scopeId, async (tx) => {
         const targets = resolveIds(
           await tx.list(),
@@ -173,6 +295,7 @@ export function createNotebookMemory(store: FactStore): MemoryService {
         );
         for (const [index, fact] of targets.entries()) {
           const text = editedText(edits[index]!.text);
+          const exposure = context ? captureProvenance(scopeId, context, index) : undefined;
           await tx.update(
             fact.id,
             { text, ...(exposure ? mergeProvenance([fact, exposure], fact.sensitivity) : {}) },
@@ -194,44 +317,4 @@ export function createNotebookMemory(store: FactStore): MemoryService {
 
     ...(store.metadata ? { metadata: () => store.metadata!() } : {}),
   };
-}
-
-interface FactsFile {
-  nextId: number;
-  facts: MemoryFact[];
-}
-
-export function createMemoryService(workspace: WorkspaceStore): MemoryService {
-  const perScope = createKeyedQueue<ScopeId>();
-  async function load(scopeId: ScopeId): Promise<FactsFile> {
-    const raw = await workspace.read(scopeId, MEMORY_FACTS_FILE);
-    return raw ? (JSON.parse(raw) as FactsFile) : { nextId: 1, facts: [] };
-  }
-  return createNotebookMemory({
-    list: async (scopeId) => (await load(scopeId)).facts,
-    transact: (scopeId, fn) =>
-      perScope(scopeId, async () => {
-        const file = await load(scopeId);
-        const draft: FactsFile = structuredClone(file);
-        const result = await fn({
-          list: async () => draft.facts,
-          async insert(fact) {
-            draft.facts.push({ ...fact, id: String(draft.nextId++) });
-          },
-          async update(id, patch, at) {
-            draft.facts = draft.facts.map((fact) => (fact.id === id ? { ...fact, ...patch, updatedAt: at } : fact));
-          },
-          async remove(ids) {
-            draft.facts = draft.facts.filter((fact) => !ids.includes(fact.id));
-          },
-        });
-        if (JSON.stringify(draft) !== JSON.stringify(file))
-          await workspace.write(scopeId, MEMORY_FACTS_FILE, `${JSON.stringify(draft)}\n`);
-        return result;
-      }),
-  });
-}
-
-export function isSystemActor(actorId: string | undefined): boolean {
-  return !!actorId?.startsWith("system:");
 }

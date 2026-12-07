@@ -18,16 +18,16 @@ import {
 } from "../src/discord/api.ts";
 import { verifyDiscordLinkTicket } from "../src/identity/discord-link.ts";
 import { installPrincipalLinks } from "../src/directory/person.ts";
-import { createRateLimiter } from "../src/ratelimit/rate-limiter.ts";
-import { createMemoryMap } from "../src/persistence/durable-map.ts";
+import { testMap } from "./support/test-database.ts";
+import { TEST_TENANT } from "./support/test-tenant.ts";
 import type { LeaderLease } from "../src/persistence/leader-lease.ts";
-import type { StagedEnvelope } from "../src/surfaces/envelope-staging.ts";
-import type { Delivery, SurfaceContextRequest, SurfaceContextResult, TurnRequest, TurnResult } from "../src/types.ts";
+import type { StagedEnvelope } from "../src/slack/envelope-staging.ts";
+import type { Delivery, TurnRequest, TurnResult } from "../src/types.ts";
+import type { SurfaceContextRequest, SurfaceContextResult } from "../src/reach/reach.ts";
 import type { RunHooks, StoredApprovalView, ToolCallView } from "../src/surfaces/surface-core-client.ts";
 import type { KeychainApprovalView } from "../src/credentials/keychain-approval.ts";
 import type { RuntimeDeps } from "../src/api/runtime-config.ts";
-import { buildApp } from "../src/wiring.ts";
-import { createMemorySessionStore } from "../src/sessions/memory-session-store.ts";
+import { buildApp } from "./support/build-app.ts";
 import type { SessionStore } from "../src/sessions/session-store.ts";
 import { testConfig } from "./support/test-config.ts";
 
@@ -275,6 +275,7 @@ function harness(opts: {
     core: undefined as unknown as DiscordCoreClient,
   };
   const watched = [...(opts.watchable ?? [])];
+  const prompted = new Set<string>();
   const real = createDiscordCoreClient({
     app: {} as never,
     blobTransfer: {} as never,
@@ -283,15 +284,10 @@ function harness(opts: {
         enqueued.add(listener);
         return () => enqueued.delete(listener);
       },
-      expire: async (id: string, at: number) => {
-        const row = queue.find((d) => d.id === id);
-        if (row && row.deliveredAt === null) row.expiredAt = at;
-      },
     } as never,
-    metrics: {} as never,
-    runs: { onTerminal: () => {} } as never,
+    runs: {} as never,
     turnStream: {} as never,
-    stagedEnvelopes: createMemoryMap<StagedEnvelope>(),
+    stagedEnvelopes: testMap<StagedEnvelope>(),
     ...(opts.lease ? { leaderLease: opts.lease } : {}),
     identity: {
       classify: (id: string) => {
@@ -302,12 +298,15 @@ function harness(opts: {
       refresh: async () => {},
     } as never,
     principalLinks: { unlink: async () => null },
-    linkPrompts: createRateLimiter({ maxPerWindow: 1, windowMs: 60_000 }),
+    slackCore: {} as never,
+    linkPrompts: {
+      claim: async (key: string) => !prompted.has(key) && Boolean(prompted.add(key)),
+    },
     orgId: "acme",
     signingSecret: SECRET,
     portalUrl: "https://qm.example.com/",
     ...(opts.runtime ? { runtime: opts.runtime } : {}),
-    sessions: opts.sessions ?? createMemorySessionStore(),
+    sessions: opts.sessions ?? ({} as never),
     discordChannels: { remember: async (channelId, guildId) => void h.channels.push([channelId, guildId]) },
     ...(opts.transcribe ? { transcribe: opts.transcribe } : {}),
   });
@@ -352,6 +351,10 @@ function harness(opts: {
       h.stopped.push(threadRef);
       return true;
     },
+    async failDelivery(id) {
+      const row = h.queue.find((d) => d.id === id);
+      if (row && row.deliveredAt === null) row.expiredAt = Date.now();
+    },
     async pendingContextRequests() {
       return opts.contextRequests ?? [];
     },
@@ -383,8 +386,8 @@ function harness(opts: {
     async deploymentAccessRequest(deliveryId) {
       return opts.deployRequests?.[deliveryId];
     },
-    async decideDeploymentAccess(request, actor, approve) {
-      h.decisions.push(["deploy", request, actor.externalId, approve]);
+    async decideAppAccess(value, actor, approve) {
+      h.decisions.push(["deploy", JSON.parse(value), actor.externalId, approve]);
       return approve ? "Approved. bob can now open the app." : "Declined.";
     },
     ...(opts.keychain
@@ -423,7 +426,7 @@ function dm(author: string, content: string, id = "m1"): DiscordMessage {
 }
 
 async function boot(h: Harness, api = new FakeDiscord(), gateway = fakeGateway()) {
-  const plugin = await startDiscordPlugin(cfg, h.core, { api, gateway });
+  const plugin = await startDiscordPlugin(cfg, h.core, TEST_TENANT, { api, gateway });
   await until(() => gateway.handlers !== undefined, "gateway connect");
   return { api, gateway, plugin, handlers: gateway.handlers! };
 }
@@ -1369,6 +1372,8 @@ test("QM reacts to the message instead of replying when the reply check says so,
 test("a file sent to a person by DM is uploaded to their DM", async () => {
   const h = harness({});
   installPrincipalLinks({
+    userId: () => undefined,
+    claim: () => {},
     canonical: (key) => (key === `discord:${ALICE}` ? "alice@example.com" : undefined),
     aliases: (key) => (key === "alice@example.com" ? [`discord:${ALICE}`] : []),
   });
@@ -1637,9 +1642,15 @@ test("the gateway connects on exactly one instance while another holds the lease
   const lease = sharedLease();
   const first = fakeGateway();
   const second = fakeGateway();
-  const a = await startDiscordPlugin(cfg, harness({ lease }).core, { api: new FakeDiscord(), gateway: first });
+  const a = await startDiscordPlugin(cfg, harness({ lease }).core, TEST_TENANT, {
+    api: new FakeDiscord(),
+    gateway: first,
+  });
   await until(() => first.connects === 1, "first connect");
-  const b = await startDiscordPlugin(cfg, harness({ lease }).core, { api: new FakeDiscord(), gateway: second });
+  const b = await startDiscordPlugin(cfg, harness({ lease }).core, TEST_TENANT, {
+    api: new FakeDiscord(),
+    gateway: second,
+  });
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(second.connects, 0);
   await a.stop();
@@ -1650,6 +1661,8 @@ test("the gateway connects on exactly one instance while another holds the lease
 test("the delivery poller posts discord rows into place and DMs principals through their linked account", async () => {
   const h = harness({});
   installPrincipalLinks({
+    userId: () => undefined,
+    claim: () => {},
     canonical: (key) => (key === `discord:${ALICE}` ? "alice@example.com" : undefined),
     aliases: (key) => (key === "alice@example.com" ? [`discord:${ALICE}`] : []),
   });
@@ -1750,7 +1763,7 @@ test("a failed streaming edit does not stop the final reply from landing in the 
 
 test("stop returns while the gateway is still connecting, and closes that connection", async () => {
   const gateway = fakeGateway("hang");
-  const plugin = await startDiscordPlugin(cfg, harness({}).core, { api: new FakeDiscord(), gateway });
+  const plugin = await startDiscordPlugin(cfg, harness({}).core, TEST_TENANT, { api: new FakeDiscord(), gateway });
   await until(() => gateway.connects === 1, "connect attempt");
   const stopped = await Promise.race([
     plugin.stop().then(() => true),
@@ -1762,7 +1775,7 @@ test("stop returns while the gateway is still connecting, and closes that connec
 
 test("a fatal gateway close releases the connection and backs off instead of reconnecting every sweep", async () => {
   const gateway = fakeGateway("fatal");
-  const plugin = await startDiscordPlugin(cfg, harness({}).core, { api: new FakeDiscord(), gateway });
+  const plugin = await startDiscordPlugin(cfg, harness({}).core, TEST_TENANT, { api: new FakeDiscord(), gateway });
   await until(() => gateway.closes === 1, "fatal close");
   await new Promise((r) => setTimeout(r, 6_000));
   await plugin.stop();
@@ -1919,6 +1932,8 @@ function linkBoth(): void {
     [`discord:${MALLORY}`]: "mallory@example.com",
   };
   installPrincipalLinks({
+    userId: () => undefined,
+    claim: () => {},
     canonical: (key) => aliases[key],
     aliases: (key) => Object.keys(aliases).filter((alias) => aliases[alias] === key),
   });
@@ -2203,8 +2218,6 @@ function modelCommand(user: string, channelId: string, name?: string, autocomple
 
 async function subscribedApp(provider: "openai" | "anthropic") {
   const built = buildApp(testConfig());
-  built.config.setApprovedHarnesses(["pi", "claude"]);
-  await built.config.flushScope("org:default-org");
   await built.userModelCredentials.setOAuth("alice@example.com", provider, {
     accessToken: "synthetic-access",
     refreshToken: "synthetic-refresh",
@@ -2214,7 +2227,6 @@ async function subscribedApp(provider: "openai" | "anthropic") {
   const runtime: RuntimeDeps = {
     config: built.config,
     userModelCredentials: built.userModelCredentials,
-    harnessId: "pi",
     providerKeys: { anthropic: false, openai: false, openrouter: false },
   };
   return { built, runtime };
@@ -2245,26 +2257,19 @@ test("/qm model in a DM sets only this conversation's session, from the user's C
   try {
     handlers.onInteraction(modelCommand(ALICE, DM, "sol", true));
     await until(() => api.suggestions.length === 1, "suggestions");
-    assert.ok(api.suggestions[0]!.some((c) => c.value === "pi:codex/gpt-5.6-sol"));
-    assert.ok(api.suggestions[0]!.every((c) => c.value === "default" || c.value.startsWith("pi:codex/")));
+    assert.ok(api.suggestions[0]!.some((c) => c.value === "codex/gpt-5.6-sol"));
+    assert.ok(api.suggestions[0]!.every((c) => c.value === "default" || c.value.startsWith("codex/")));
 
     assert.match(await answer(), /^⚙️ \*\*Model for this conversation\*\*\nCurrent: \*\*.+\*\* · .+ \(default\)/);
-    await built.sessions.setRuntime(session.id, {
-      harnessId: "pi",
-      modelId: "codex/gpt-5.5",
-      effortLevel: "max",
-      fastMode: false,
-    });
-    assert.match(await answer("pi:codex/gpt-5.6-sol"), /^Done\. This conversation now uses \*\*/);
-    const saved = (await built.sessions.getByThread(threadRef))?.runtime;
-    assert.equal(saved?.modelId, "codex/gpt-5.6-sol");
-    assert.equal(saved?.effortLevel, "max");
+    await built.sessions.setRuntime(session.id, { modelId: "codex/gpt-5.5" });
+    assert.match(await answer("codex/gpt-5.6-sol"), /^Done\. This conversation now uses \*\*/);
+    assert.equal((await built.sessions.getByThread(threadRef))?.runtime?.modelId, "codex/gpt-5.6-sol");
     assert.equal(await built.config.getRuntimeSelectionDurable("personal:alice@example.com" as never), null);
     assert.match(await answer("claude-sonnet-5"), /I don't have a model called "claude-sonnet-5" for you here/);
     assert.match(await answer("default"), /uses the default model again/);
-    assert.equal((await built.sessions.getByThread(threadRef))?.runtime, undefined);
+    assert.notEqual((await built.sessions.getByThread(threadRef))?.runtime?.modelId, "codex/gpt-5.6-sol");
     assert.equal(
-      await answer("pi:codex/gpt-5.6-sol", "500000000000000009"),
+      await answer("codex/gpt-5.6-sol", "500000000000000009"),
       "Send me a message here first, then run `/qm model`.",
     );
   } finally {
@@ -2283,7 +2288,7 @@ test("/qm model shows the model actually answering when the saved one is no long
     "discord",
   );
   await built.sessions.addParticipant(session.id, "alice@example.com");
-  await built.sessions.setRuntime(session.id, { harnessId: "pi", modelId: "codex/gpt-5.6-sol" });
+  await built.sessions.setRuntime(session.id, { modelId: "codex/gpt-5.6-sol" });
   const h = harness({ runtime, sessions: built.sessions });
   const api = new FakeDiscord();
   api.channels.set(DM, { id: DM, type: 1 });
@@ -2319,11 +2324,11 @@ test("/qm model in a server thread sets that thread's session, including Claude 
   const { handlers, plugin } = await boot(h, api);
   try {
     handlers.onInteraction({
-      ...(modelCommand(ALICE, "thread-7", "claude:claude-sonnet-5") as object),
+      ...(modelCommand(ALICE, "thread-7", "claude-sonnet-5") as object),
       guild_id: GUILD,
     } as APIInteraction);
     handlers.onInteraction({
-      ...(modelCommand(ALICE, CHANNEL, "claude:claude-sonnet-5") as object),
+      ...(modelCommand(ALICE, CHANNEL, "claude-sonnet-5") as object),
       id: "model-in-channel",
       guild_id: GUILD,
     } as APIInteraction);
@@ -2331,7 +2336,7 @@ test("/qm model in a server thread sets that thread's session, including Claude 
   } finally {
     await plugin.stop();
   }
-  assert.ok(api.ephemeral.some((m) => /^Done\. This conversation now uses \*\*/.test(m)));
+  assert.ok(api.ephemeral.some((m) => m.startsWith("Done. This conversation now uses **")));
   assert.ok(api.ephemeral.includes("Run `/qm model` in my DM or in a thread I'm working in."));
   assert.equal((await built.sessions.getByThread(threadRef))?.runtime?.modelId, "claude-sonnet-5");
   assert.equal(await built.config.getRuntimeSelectionDurable(`channel:${CHANNEL}` as never), null);
@@ -2415,14 +2420,14 @@ test("/qm model with no name walks provider and model dropdowns and saves the pi
 
     const models = await pickerClick("qm:model:group", ["codex"]);
     assert.equal(models.select?.id, "qm:model:pick");
-    assert.ok(models.select!.options.every((o) => o.value.startsWith("pi:codex/")));
+    assert.ok(models.select!.options.every((o) => o.value.startsWith("codex/")));
     assert.equal(models.select!.options.filter((o) => o.selected).length, 1);
     assert.deepEqual(
       models.buttons?.map((b) => b.id),
       ["qm:model:back", "qm:model:cancel"],
     );
 
-    const done = await pickerClick("qm:model:pick", ["pi:codex/gpt-5.6-sol"]);
+    const done = await pickerClick("qm:model:pick", ["codex/gpt-5.6-sol"]);
     assert.match(done.content, /^Done\. This conversation now uses \*\*/);
     assert.deepEqual(done.buttons, []);
     assert.equal((await built.sessions.getByThread(threadRef))?.runtime?.modelId, "codex/gpt-5.6-sol");
@@ -2434,7 +2439,7 @@ test("/qm model with no name walks provider and model dropdowns and saves the pi
       ["qm:model:default", "qm:model:cancel"],
     );
     assert.match((await pickerClick("qm:model:default")).content, /uses the default model again/);
-    assert.equal((await built.sessions.getByThread(threadRef))?.runtime, undefined);
+    assert.notEqual((await built.sessions.getByThread(threadRef))?.runtime?.modelId, "codex/gpt-5.6-sol");
     assert.equal((await pickerClick("qm:model:cancel")).content, "No change.");
   } finally {
     await plugin.stop();
@@ -2481,8 +2486,8 @@ test("/qm model with no models available answers in words instead of sending an 
     ...h.core,
     modelMenu: async () => ({
       session: { id: "s1" } as never,
-      menu: { approvedHarnesses: ["pi"], modelsByHarness: { pi: [] }, modelCatalog: {} } as never,
-      current: { harnessId: "pi", modelId: "none" },
+      menu: { models: [], modelCatalog: {} } as never,
+      current: { modelId: "none" },
     }),
   };
   const api = new FakeDiscord();

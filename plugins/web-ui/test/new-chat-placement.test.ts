@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { JSDOM } from "jsdom";
-import { createServer } from "vite";
+import { testViteServer } from "./vite-server.ts";
 import type { Conversation } from "../src/conv-types.ts";
 import { MAX_PANES, MAX_TILES } from "../src/split-layout.ts";
 
@@ -9,12 +9,16 @@ interface Canvas {
   panes: () => number;
   tiles: () => number;
   newChat: () => boolean;
+  temporaryChat: () => Conversation;
   tabCounts: () => number[];
   activeTabs: () => number[];
   cycleTab: (step: number) => void;
   focusTile: (index: number) => void;
   splitTile: (index: number) => void;
   seededChat: (threadRef?: string) => Conversation | null;
+  scopedChat: (scopeId: string) => Conversation | null;
+  newSessionCommand: () => void;
+  currentScope: () => string | null;
   drag: () => void;
   closeTile: (index: number) => Promise<void>;
   split: () => Promise<void>;
@@ -48,15 +52,14 @@ async function withCanvas(
       unobserve() {}
       disconnect() {}
     },
-    fetch: async () =>
+    fetch: async (input: string) =>
       Response.json({
-        scopeId: "personal:tester",
-        approvedHarnesses: ["pi"],
-        modelsByHarness: { pi: [] },
+        scopeId: new URL(input, "http://localhost").searchParams.get("scopeId") ?? "personal:tester",
+        models: [],
         modelCatalog: {},
         fastModeModelIds: [],
         interactiveFastMode: false,
-        effective: { harnessId: "pi", modelId: "" },
+        effective: { modelId: "" },
         sessions: [],
         items: [],
       }),
@@ -69,12 +72,14 @@ async function withCanvas(
   Object.defineProperty(dom.window, "matchMedia", {
     value: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
   });
-  const vite = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom" });
+  const vite = await testViteServer();
   try {
     const { appState } = await vite.ssrLoadModule("/src/shell.ts");
     const split = await vite.ssrLoadModule("/src/split.ts");
     const sessions = await vite.ssrLoadModule("/src/sessions.ts");
-    appState.me = { user: "tester", org: "test" };
+    const conversations = await vite.ssrLoadModule("/src/conversations.ts");
+    const { contextsState } = await vite.ssrLoadModule("/src/contexts.ts");
+    appState.me = { user: "tester", personalScope: "personal:tester", org: "test" };
     appState.currentView = "chats";
     appState.mainEl = document.createElement("main");
     document.body.append(appState.mainEl);
@@ -141,15 +146,27 @@ async function withCanvas(
           .dispatchEvent(new dom.window.MouseEvent("pointerdown", { bubbles: true }));
       },
       splitTile: (index) => {
-        document
-          .querySelectorAll(".dv-groupview")
-          .item(index)!
-          .querySelector<HTMLButtonElement>('[aria-label="Split this pane with a new session"]')!
-          .click();
+        const group = document.querySelectorAll(".dv-groupview").item(index)!;
+        group.querySelector<HTMLButtonElement>('[aria-label="Pane layout"]')!.click();
+        const action = Array.from(group.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find(
+          (button) => button.textContent?.trim() === "New pane to the right",
+        );
+        assert.ok(action, "the pane layout menu offers an explicit split");
+        action.click();
       },
       tiles: () => document.querySelectorAll(".dv-groupview").length,
       newChat: () => sessions.startNewChat() !== null,
+      temporaryChat: () => {
+        appState.me!.suggestedActivities = [{ id: "a", title: "A", prompt: "A", icon: "✨" }];
+        return sessions.startTemporaryChat();
+      },
       seededChat: (threadRef) => sessions.startNewChat(null, null, threadRef),
+      scopedChat: (scopeId) => {
+        contextsState.list.push({ scopeId, kind: "channel", name: "eng" });
+        return sessions.startNewChat(scopeId, "eng");
+      },
+      newSessionCommand: () => window.dispatchEvent(new dom.window.CustomEvent("qm:new-session")),
+      currentScope: () => (split.focusedPaneConversation() ?? conversations.mainConversation()).state.scopeId,
       split: async () => {
         split.beginSessionDrag({ id: "second", threadRef: "web:tester:second" });
         const target = document.querySelector(".split-zone.zone-right");
@@ -324,17 +341,19 @@ test("splitting does not dispose a first turn waiting for its session ID", async
   });
 });
 
-test("app edit chats suppress the general welcome and suggestions", async () => {
+test("app edit and hidden chats suppress the general welcome and suggestions", async () => {
   await withCanvas((canvas) => {
     const conv = canvas.seededChat("web:tester:app-edit:example");
     assert.ok(conv?.state.agent);
     const shell = document.querySelector(".app-edit-chat");
     assert.ok(shell);
-    assert.equal(shell.querySelector(".chat-cta"), null);
-    assert.equal(shell.querySelector("qm-onboarding-welcome"), null);
-    assert.equal(shell.querySelector(".suggested-activities"), null);
+    assert.equal(shell.querySelector(".chat-cta, qm-onboarding-welcome, .suggested-activities"), null);
     assert.ok(shell.querySelector(".composer-wrap"));
     assert.deepEqual(conv.state.agent.state.messages, []);
+    assert.equal(canvas.temporaryChat().state.ephemeral, true);
+    const hidden = document.querySelector(".custom-chat-shell.empty-chat")!;
+    assert.equal(hidden.querySelector(".chat-topbar, .suggested-activities"), null);
+    assert.match(hidden.querySelector(".ephemeral-empty")?.textContent ?? "", /Cleared when you leave/);
   });
 });
 
@@ -356,5 +375,16 @@ test("cycle-tab steps through the focused pane's tabs in order and wraps", async
     canvas.focusTile(0);
     canvas.cycleTab(1);
     assert.deepEqual(canvas.activeTabs(), [0, 0, (start + 2) % 3], "a single-tab pane has nothing to cycle");
+  });
+});
+
+test("New session starts a personal chat even while a scoped chat is open", async () => {
+  await withCanvas(async (canvas) => {
+    canvas.scopedChat("channel:C1");
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(canvas.currentScope(), "channel:C1");
+    canvas.newSessionCommand();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(canvas.currentScope(), null);
   });
 });

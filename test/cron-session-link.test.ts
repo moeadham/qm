@@ -5,19 +5,24 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
 import { createControlService } from "../src/api/control-service.ts";
 import { cronIsActive } from "../src/cron/cron-store.ts";
 import { scopeId, type TurnRequest } from "../src/types.ts";
 import { CAPABILITY_TTL_MS, type CapabilityClaims } from "../src/auth/capability-token.ts";
 import { testConfig } from "./support/test-config.ts";
 
+const asU1 = { actorId: "U1" };
+
 const THREAD = "web:U1:watching";
 
 function claims(extra: Partial<CapabilityClaims> = {}): CapabilityClaims {
+  const s = extra.scopeId ?? scopeId("personal", "U1");
   return {
     actorId: "U1",
-    scopeId: scopeId("personal", "U1"),
+    scopeId: s,
+    audienceScopeId: s,
+    internalAudience: true,
     destination: { type: "slack", target: "D1", audienceScopeId: scopeId("personal", "U1") },
     exp: Date.now() + CAPABILITY_TTL_MS,
     threadRef: THREAD,
@@ -31,7 +36,7 @@ function dm(text: string, threadRef: string): TurnRequest {
 
 async function setup() {
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "cron-session-")) }));
-  const control = createControlService(built.app, built.scheduler, built.admin);
+  const control = createControlService(built.app, built.scheduler);
   const session = await built.app.turn(dm("watch CI for me", THREAD));
   await built.app.turn(dm("unrelated", "web:U1:other"));
   return { built, control, sessionId: session.sessionId! };
@@ -46,7 +51,7 @@ test("a cron created from a live session is tied to it and shows as that session
   assert.equal(created.cron.sessionRef, THREAD);
   assert.equal(created.cron.destination?.target, "D1", "delivery stays where it was addressed");
 
-  const list = await built.app.listSessions("U1");
+  const list = await built.app.listSessions(asU1);
   assert.equal(list.find((s) => s.threadRef === THREAD)?.crons, 1);
   assert.ok(!list.find((s) => s.threadRef === "web:U1:other")?.crons);
 
@@ -67,20 +72,22 @@ test("a cron created from a live session is tied to it and shows as that session
   ]);
 
   await control.patchCron(created.cron.id, { enabled: false }, claims());
-  assert.ok(!(await built.app.listSessions("U1")).find((s) => s.threadRef === THREAD)?.crons, "paused crons drop off");
+  assert.ok(!(await built.app.listSessions(asU1)).find((s) => s.threadRef === THREAD)?.crons, "paused crons drop off");
 });
 
-test("session:false and triggered turns leave a cron untied, and patch ties or unties it", async () => {
+test("session:false and fire turns leave a cron untied, and patch ties or unties it", async () => {
   const { built, control } = await setup();
   const untied = await control.createCron({ ...watch, session: false }, claims());
   assert.ok(untied.ok && untied.cron.sessionRef === undefined);
+  await built.app.upsertDirectory([{ principalId: "U1", displayName: "Una", type: "internal" }]);
+  await built.app.upsertChannels([{ channelId: "C9", name: "eng" }], [{ channelId: "C9", principalId: "U1" }]);
   const elsewhere = await control.patchCron(
     untied.cron.id,
     { session: true },
     claims({ scopeId: scopeId("channel", "C9") }),
   );
   assert.equal(elsewhere.ok ? "" : elsewhere.code, "bad_request", "a cron only ties to sessions in its own scope");
-  const fromFire = await control.createCron({ ...watch, title: "Fire child" }, claims({ triggered: true }));
+  const fromFire = await control.createCron({ ...watch, title: "Fire child" }, claims({ origin: "cron" }));
   assert.ok(fromFire.ok && fromFire.cron.sessionRef === undefined);
 
   const noop = await control.patchCron(untied.cron.id, { session: false }, claims());
@@ -91,7 +98,7 @@ test("session:false and triggered turns leave a cron untied, and patch ties or u
   assert.equal(refused.ok ? "" : refused.code, "bad_request");
   const cleared = await control.patchCron(untied.cron.id, { session: false }, claims());
   assert.ok(cleared.ok && cleared.cron.sessionRef === undefined);
-  assert.ok(!(await built.app.listSessions("U1")).find((s) => s.threadRef === THREAD)?.crons);
+  assert.ok(!(await built.app.listSessions(asU1)).find((s) => s.threadRef === THREAD)?.crons);
 });
 
 test("a one-shot cron stops counting as active once it has fired", () => {

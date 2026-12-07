@@ -4,9 +4,9 @@ import { runTrigger, type TriggerDeps } from "../src/triggers/run-trigger.ts";
 import { createDeliveryStore } from "../src/delivery/delivery-store.ts";
 import { createIdempotencyStore } from "../src/idempotency/idempotency-store.ts";
 import { createIdentityService } from "../src/identity/identity-service.ts";
-import { createMemoryMap } from "../src/persistence/durable-map.ts";
 import { createCurrentScopeMembers } from "../src/resolution/scope-membership.ts";
 import { scopeId, type ScopeId, type TurnRequest, type TurnResult } from "../src/types.ts";
+import { testMap } from "./support/test-database.ts";
 
 const OWNER = "pat@example.com";
 const CHAN = "C0PRIVATE";
@@ -16,9 +16,12 @@ function unknownChannelDirectory() {
   return {
     channelMember: async (_c: string, _pid: string) => false,
     groupMember: async (_g: string, _pid: string) => false,
+    channelMembership: async (): Promise<boolean | undefined> => undefined,
+    groupMembership: async (): Promise<boolean | undefined> => undefined,
     listChannelsFor: async (): Promise<{ channelId: string; name: string }[]> => [],
     channelPrivacy: async (): Promise<boolean | undefined> => undefined,
     list: async () => [{ principalId: OWNER, displayName: "Pete" }],
+    rosterPrincipalIds: async (): Promise<string[]> => [],
     get: async () => null,
   };
 }
@@ -33,8 +36,8 @@ function deps(
   };
   return {
     deliveries: createDeliveryStore(),
-    idempotency: createIdempotencyStore(createMemoryMap()),
-    identity: createIdentityService(),
+    idempotency: createIdempotencyStore(testMap()),
+    identity: createIdentityService(testMap(), { externalMembers: testMap() }),
     run,
     directory: dir,
     currentScopeMembers: createCurrentScopeMembers({ directory: dir }),
@@ -57,7 +60,7 @@ describe("runTrigger home-scope gate when the directory snapshot dropped the cha
   it("falls back to session participation and runs", async () => {
     let ranTurn = false;
     const sessions = {
-      listByParticipant: async (pid: string): Promise<readonly { scopeId: ScopeId }[]> =>
+      participantScopes: async (pid: string): Promise<readonly { scopeId: ScopeId }[]> =>
         pid === OWNER ? [{ scopeId: SCOPE }] : [],
     };
     const d = deps(unknownChannelDirectory(), { sessions, onRun: () => (ranTurn = true) });
@@ -69,7 +72,7 @@ describe("runTrigger home-scope gate when the directory snapshot dropped the cha
 
   it("skips with a note naming the snapshot gap, not lost membership, when there is no session either", async () => {
     let ranTurn = false;
-    const sessions = { listByParticipant: async (): Promise<readonly { scopeId: ScopeId }[]> => [] };
+    const sessions = { participantScopes: async (): Promise<readonly { scopeId: ScopeId }[]> => [] };
     const d = deps(unknownChannelDirectory(), { sessions, onRun: () => (ranTurn = true) });
     const out = await runTrigger(d, spec("stranger"));
     assert.equal(ranTurn, false);
@@ -94,7 +97,7 @@ describe("runTrigger home-scope gate when the directory snapshot dropped the cha
     };
     let ranTurn = false;
     const sessions = {
-      listByParticipant: async (): Promise<readonly { scopeId: ScopeId }[]> => [{ scopeId: SCOPE }],
+      participantScopes: async (): Promise<readonly { scopeId: ScopeId }[]> => [{ scopeId: SCOPE }],
     };
     const d = deps(dir, { sessions, onRun: () => (ranTurn = true) });
     const out = await runTrigger(d, spec("kicked"));
@@ -122,7 +125,7 @@ describe("runTrigger home-scope gate for group homes", () => {
     let ranTurn = false;
     const dir = unknownChannelDirectory();
     const sessions = {
-      listByParticipant: async (pid: string): Promise<readonly { scopeId: ScopeId }[]> =>
+      participantScopes: async (pid: string): Promise<readonly { scopeId: ScopeId }[]> =>
         pid === OWNER ? [{ scopeId: GSCOPE }] : [],
     };
     const d = deps(dir, { sessions, onRun: () => (ranTurn = true) });
@@ -136,17 +139,27 @@ describe("runTrigger home-scope gate for group homes", () => {
     const dir = {
       ...unknownChannelDirectory(),
       groupMember: async (_g: string, pid: string) => pid === "kim@example.com",
+      rosterPrincipalIds: async () => ["kim@example.com"],
       list: async () => [
         { principalId: OWNER, displayName: "Pete" },
         { principalId: "kim@example.com", displayName: "Kim" },
       ],
     };
     const sessions = {
-      listByParticipant: async (): Promise<readonly { scopeId: ScopeId }[]> => [{ scopeId: GSCOPE }],
+      participantScopes: async (): Promise<readonly { scopeId: ScopeId }[]> => [{ scopeId: GSCOPE }],
     };
     const d = deps(dir, { sessions, onRun: () => (ranTurn = true) });
     const out = await runTrigger(d, groupSpec("kicked"));
     assert.equal(ranTurn, false, "an affirmative group roster wins over session history");
+    assert.match(out.note ?? "", /no longer a member/);
+  });
+
+  it("an invalidated group skips even when currentScopeMembers is wired and session history exists", async () => {
+    let ranTurn = false;
+    const dir = { ...unknownChannelDirectory(), groupMembership: async (): Promise<boolean | undefined> => false };
+    const sessions = { participantScopes: async (): Promise<readonly { scopeId: ScopeId }[]> => [{ scopeId: GSCOPE }] };
+    const out = await runTrigger(deps(dir, { sessions, onRun: () => (ranTurn = true) }), groupSpec("invalidated"));
+    assert.equal(ranTurn, false);
     assert.match(out.note ?? "", /no longer a member/);
   });
 
@@ -157,12 +170,12 @@ describe("runTrigger home-scope gate for group homes", () => {
       groupMembership: async (): Promise<boolean | undefined> => false,
     };
     const sessions = {
-      listByParticipant: async (): Promise<readonly { scopeId: ScopeId }[]> => [{ scopeId: GSCOPE }],
+      participantScopes: async (): Promise<readonly { scopeId: ScopeId }[]> => [{ scopeId: GSCOPE }],
     };
     const d: TriggerDeps = {
       deliveries: createDeliveryStore(),
-      idempotency: createIdempotencyStore(createMemoryMap()),
-      identity: createIdentityService(),
+      idempotency: createIdempotencyStore(testMap()),
+      identity: createIdentityService(testMap(), { externalMembers: testMap() }),
       run: async () => {
         ranTurn = true;
         return { status: "ok", reply: "posted" };

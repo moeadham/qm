@@ -1,13 +1,12 @@
 import { escapeHtml } from "../../plugins/chassis/src/http.ts";
-import { mailerFor, type Mailer } from "../../plugins/chassis/src/email.ts";
+import { mailerFor } from "../../plugins/auth/src/email.ts";
 import type { EmailConfig } from "../../plugins/chassis/src/email-config.ts";
-
-export type InviteMailer = Pick<Mailer, "send">;
+import type { Mailer } from "../../plugins/chassis/src/resend.ts";
 
 export const INVITE_EMAIL_NOT_CONFIGURED =
   "invitation emails are not configured — configure AUTH_EMAIL_TRANSPORT and AUTH_EMAIL_FROM on core, with SMTP_HOST/SMTP_USERNAME/SMTP_PASSWORD for SMTP or RESEND_API_KEY for Resend";
 
-export function createInviteMailer(config?: EmailConfig, production = false): InviteMailer | null {
+export function createInviteMailer(config?: EmailConfig, production = false): Mailer | null {
   const mailer = config ? mailerFor(config) : null;
   if (mailer && config?.transport === "smtp") {
     if (!Number.isInteger(config.smtp.port) || config.smtp.port < 1 || config.smtp.port > 65535)

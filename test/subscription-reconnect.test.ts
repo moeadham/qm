@@ -1,19 +1,25 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createMemoryMap } from "../src/persistence/durable-map.ts";
-import { createMemoryAdvisoryLock } from "../src/persistence/advisory-lock.ts";
-import { createKeychain } from "../src/credentials/keychain.ts";
+import {
+  createKeychain,
+  type KeychainAsk,
+  type KeychainCredential,
+  type KeychainGrant,
+} from "../src/credentials/keychain.ts";
 import { deriveConnectorKey } from "../src/connectors/connector-client-store.ts";
 import { createUserModelCredentialStore } from "../src/model/user-model-credential-store.ts";
+import { testAdvisoryLock, testMap } from "./support/test-database.ts";
 
 function fixture(refreshConnector?: Parameters<typeof createKeychain>[0]["refreshConnector"]) {
-  const creds = createMemoryMap<import("../src/credentials/keychain.ts").KeychainCredential>();
-  const lock = createMemoryAdvisoryLock();
+  const creds = testMap<KeychainCredential>();
+  const grants = testMap<KeychainGrant>();
+  const asks = testMap<KeychainAsk>();
+  const lock = testAdvisoryLock();
   const make = () =>
     createKeychain({
       creds,
-      grants: createMemoryMap(),
-      asks: createMemoryMap(),
+      grants,
+      asks,
       key: deriveConnectorKey("subscription-reconnect-test-key-material"),
       lock,
       refreshConnector,

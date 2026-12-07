@@ -68,11 +68,11 @@ becoming the default):
   org key for creating the stealth browser.
 - Managed model access: core supplies `BROWSE_LAB_MODEL`, `BROWSE_LAB_MODEL_TOKEN`
   and `BROWSE_LAB_BASE_URL` automatically. All browser model calls use this route;
-  never request a separate browser model key. Company access uses the deployment's
-  default model credentials, through its gateway when configured or directly otherwise.
-  Personal access uses the person's connected account. Claude subscription access is
-  unsupported. If model access is missing or fails, report the error and ask the person
-  to correct their AI access in Settings; never switch accounts or models yourself.
+  never request a separate browser model key. The browser runs on the session's own
+  model and account, so it bills whatever the turn bills. Claude subscription access is
+  unsupported. If model access is missing or fails, report the error (it names the model
+  and the account it billed) and ask the person to correct their AI access in Settings;
+  never switch accounts or models yourself.
 - The person's OWN browser-profile name, under the env key your provider doc names. The
   provider doc's header has an `export PROFILE_ENV=… PROFILE_SERVICE=…` line the profile
   snippets below depend on — run it first. **The profile name is the credential that decides
@@ -95,8 +95,7 @@ their handles in your keychain manifest and name them in `credentials` on every 
 (including `background:true`) that needs them. Never echo the values.
 
 **If the browser provider key is in neither your env nor your handles, don't dead-end on
-"no grant"** — the keychain has a path for every case, and a person-typed turn can use all
-of them (asks and drops are refused only on trigger-fired turns).
+"no grant"** — the keychain has a path for every case.
 
 1. See whether the credential is already registered to a participant:
    ```bash
@@ -153,7 +152,15 @@ in it; it rides only as a runner argument, never into chat or logs.
 
 ## 2. Run the task with the embedded runner
 
-The runtime is already on your computer at `/opt/browser-engine/venv` — do not pip install.
+The runtime lives at `/opt/browser-engine/venv`. Some computer images don't ship it; a
+missing runtime is not a missing browser (the browser is remote). Run the skill's installer
+first. It does nothing when the runtime is present and takes about 30 seconds otherwise:
+
+```bash
+sh "<skill dir>/install-runtime.sh"
+```
+
+If it fails, report the browser as unavailable and quote the installer's error output.
 Write the runner once per session, then invoke it per task:
 
 ```bash

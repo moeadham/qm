@@ -1,7 +1,8 @@
 import { createThreadTracker } from "../slack/message-gating.ts";
-import { createEnvelopeStaging } from "../surfaces/envelope-staging.ts";
+import { createEnvelopeStaging } from "../slack/envelope-staging.ts";
 import { createTurnFlow } from "../surfaces/turn-flow.ts";
 import { reportFailureAs, swallowAs } from "../util/errors.ts";
+import { inBootTenant } from "../tenants/boot.ts";
 import { createSweeper } from "../util/sweeper.ts";
 import {
   createDiscordApi,
@@ -18,7 +19,7 @@ import type { DiscordConfig } from "./config.ts";
 import type { DiscordCoreClient } from "./core.ts";
 import { createDiscordDeliveryPoller } from "./deliveries.ts";
 import { createDiscordContextFulfiller } from "./context.ts";
-import type { SurfaceContextRequest } from "../types.ts";
+import type { SurfaceContextRequest } from "../reach/reach.ts";
 
 export { discordConfigFromEnv, assertOneChatPlatform, type DiscordConfig } from "./config.ts";
 
@@ -36,11 +37,26 @@ function messageKey(body: Record<string, unknown>): string | null {
   return typeof id === "string" && typeof channel === "string" ? discordMessageKey(channel, id) : null;
 }
 
-export async function startDiscordPlugin(
+export function startDiscordPlugin(
   cfg: DiscordConfig,
   core: DiscordCoreClient,
+  tenant: string,
   transport?: { api: DiscordApi; gateway: DiscordGateway },
 ): Promise<{ stop(): Promise<void> }> {
+  const bound = <T>(fn: () => T): T => inBootTenant(tenant, fn);
+  return bound(() => startInTenant(cfg, core, bound, transport));
+}
+
+async function startInTenant(
+  cfg: DiscordConfig,
+  core: DiscordCoreClient,
+  bound: <T>(fn: () => T) => T,
+  transport?: { api: DiscordApi; gateway: DiscordGateway },
+): Promise<{ stop(): Promise<void> }> {
+  const inTenant =
+    <A extends unknown[]>(fn: (...args: A) => void) =>
+    (...args: A): void =>
+      bound(() => fn(...args));
   const rest = transport ? undefined : createDiscordRest(cfg.botToken);
   const api = transport?.api ?? createDiscordApi(rest!, cfg.applicationId);
   const gateway = transport?.gateway ?? createDiscordGateway(cfg.botToken, rest!);
@@ -59,7 +75,7 @@ export async function startDiscordPlugin(
       .catch(reportFailureAs("discord: context request", undefined))
       .finally(() => contextInFlight.delete(request.id));
   };
-  const stopContext = core.onContextRequest(serveContext);
+  const stopContext = core.onContextRequest(inTenant(serveContext));
   void core
     .pendingContextRequests()
     .then((pending) => pending.forEach(serveContext))
@@ -76,12 +92,18 @@ export async function startDiscordPlugin(
     };
   };
   const handlers = {
-    onMessage: (message: DiscordMessage) =>
-      void bot.handleMessage(message, stageFor(message)).catch(reportFailureAs("discord: message handler", undefined)),
-    onInteraction: (interaction: Parameters<typeof handleInteraction>[1]) =>
-      void handleInteraction({ core, api, guildIds: cfg.guildIds, buttons }, interaction).catch(
-        reportFailureAs("discord: interaction handler", undefined),
-      ),
+    onMessage: inTenant(
+      (message: DiscordMessage) =>
+        void bot
+          .handleMessage(message, stageFor(message))
+          .catch(reportFailureAs("discord: message handler", undefined)),
+    ),
+    onInteraction: inTenant(
+      (interaction: Parameters<typeof handleInteraction>[1]) =>
+        void handleInteraction({ core, api, guildIds: cfg.guildIds, buttons }, interaction).catch(
+          reportFailureAs("discord: interaction handler", undefined),
+        ),
+    ),
   };
 
   let stopped = false;
@@ -185,7 +207,7 @@ export async function startDiscordPlugin(
     createSweeper(replayEnvelopes, ENVELOPE_REPLAY_SWEEP_MS, { label: "discord envelope replay" }),
     createSweeper(watchRuns, RUN_WATCH_SWEEP_MS, { label: "discord run watch" }),
   ];
-  const unsubscribe = core.onDeliveryEnqueued(kickDeliveries);
+  const unsubscribe = core.onDeliveryEnqueued(inTenant(kickDeliveries));
   for (const sweeper of sweepers) sweeper.start();
 
   return {

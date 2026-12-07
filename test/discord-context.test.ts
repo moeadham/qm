@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { MessageType } from "@discordjs/core";
 import { createDiscordContextFulfiller } from "../src/discord/context.ts";
 import type { DiscordMessage } from "../src/discord/api.ts";
-import type { SurfaceContextQuery, SurfaceContextResult } from "../src/types.ts";
+import type { SurfaceContextQuery, SurfaceContextResult } from "../src/reach/reach.ts";
 
 const msg = (id: string, content: string, extra: Partial<DiscordMessage> = {}): DiscordMessage =>
   ({
@@ -76,13 +76,17 @@ test("a file on a named message is fetched and staged", async () => {
     }),
   ]);
   const out = await ask({ conversationTarget: "thread-1", file: { ts: "900000000000000001", name: "notes.txt" } });
-  assert.deepEqual(out.result?.file, {
-    blobId: "blob-9",
-    name: "notes.txt",
-    mimetype: "application/octet-stream",
-    sizeBytes: 9,
-    author: "alice",
-  });
+  const [file] = out.result?.attachments ?? [];
+  assert.deepEqual(
+    {
+      blobId: file?.blobId,
+      name: file?.name,
+      mimetype: file?.mimetype,
+      sizeBytes: file?.sizeBytes,
+      author: file?.author,
+    },
+    { blobId: "blob-9", name: "notes.txt", mimetype: "application/octet-stream", sizeBytes: 9, author: "alice" },
+  );
 });
 
 test("requests Discord can't serve get a clear answer instead of a timeout", async () => {

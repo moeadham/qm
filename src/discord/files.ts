@@ -1,16 +1,16 @@
 import {
   MAX_ATTACHMENT_BYTES,
   processInboundFiles,
-  readOutgoingAttachment,
+  readOutgoingFiles,
   type BlobSource,
-  type OutgoingAttachment,
+  type InboundFile,
   type ProcessedInbound,
-  type SlackFile,
-} from "../slack/attachments.ts";
+} from "../surfaces/attachments.ts";
+import type { OutgoingAttachment } from "../types.ts";
 import { messageNonce, type DiscordApi, type DiscordAttachment } from "./api.ts";
 
 const DISCORD_FILE_HOSTS = new Set(["cdn.discordapp.com", "media.discordapp.net"]);
-export const DISCORD_UPLOAD_LIMIT_BYTES = 10 * 1024 * 1024;
+const DISCORD_UPLOAD_LIMIT_BYTES = 10 * 1024 * 1024;
 const FILES_PER_MESSAGE = 10;
 
 export function isDiscordFileUrl(url: string): boolean {
@@ -22,8 +22,15 @@ export function isDiscordFileUrl(url: string): boolean {
   }
 }
 
-export async function downloadDiscordFile(file: SlackFile, fetchImpl: typeof fetch = fetch): Promise<Uint8Array> {
-  const url = file.url_private;
+interface DiscordInboundFile extends InboundFile {
+  url: string;
+}
+
+export async function downloadDiscordFile(
+  file: DiscordInboundFile,
+  fetchImpl: typeof fetch = fetch,
+): Promise<Uint8Array> {
+  const url = file.url;
   if (!url || !isDiscordFileUrl(url)) throw new Error("file is not hosted by Discord; refusing to fetch");
   const res = await fetchImpl(url, { redirect: "error", signal: AbortSignal.timeout(300_000) });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -35,22 +42,20 @@ export function receiveDiscordFiles(
   attachments: readonly DiscordAttachment[],
   stage: (bytes: Uint8Array) => Promise<{ blobId: string }>,
   author: string,
+  channelId: string,
   fetchImpl: typeof fetch = fetch,
 ): Promise<ProcessedInbound> {
-  const files: SlackFile[] = attachments.map((a) => ({
+  const files: DiscordInboundFile[] = attachments.map((a) => ({
     id: a.id,
     name: a.filename,
     size: a.size,
-    url_private: a.url,
+    url: a.url,
     ...(a.content_type ? { mimetype: a.content_type } : {}),
   }));
-  return processInboundFiles(
-    files,
-    (f) => downloadDiscordFile(f, fetchImpl),
-    stage,
-    () => author,
-    "",
-  );
+  return processInboundFiles(files, (f) => downloadDiscordFile(f, fetchImpl), stage, {
+    where: { surface: "discord", chat: channelId },
+    resolveAuthor: () => author,
+  });
 }
 
 export async function sendDiscordFiles(
@@ -60,16 +65,13 @@ export async function sendDiscordFiles(
   attachments: readonly OutgoingAttachment[],
   opts: { key: string; replyTo?: string },
 ): Promise<string[]> {
+  const tooLarge = (name: string): string => `"${name}" is too large for Discord (10 MB limit)`;
+  const problems = attachments.filter((a) => a.sizeBytes > DISCORD_UPLOAD_LIMIT_BYTES).map((a) => tooLarge(a.name));
   const ready: Array<{ name: string; data: Buffer }> = [];
-  const problems: string[] = [];
-  for (const a of attachments) {
-    if (a.sizeBytes > DISCORD_UPLOAD_LIMIT_BYTES) {
-      problems.push(`"${a.name}" is too large for Discord (10 MB limit)`);
-      continue;
-    }
-    const data = await readOutgoingAttachment(a, blobs);
-    if (data.length > DISCORD_UPLOAD_LIMIT_BYTES) problems.push(`"${a.name}" is too large for Discord (10 MB limit)`);
-    else if (data.length > 0) ready.push({ name: a.name, data });
+  const fitting = attachments.filter((a) => a.sizeBytes <= DISCORD_UPLOAD_LIMIT_BYTES);
+  for (const { name, file } of await readOutgoingFiles(fitting, blobs)) {
+    if (file.length > DISCORD_UPLOAD_LIMIT_BYTES) problems.push(tooLarge(name));
+    else ready.push({ name, data: file });
   }
   const batches: Array<Array<{ name: string; data: Buffer }>> = [];
   let bytes = 0;

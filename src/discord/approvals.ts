@@ -1,5 +1,5 @@
 import type { APIMessageComponentInteraction } from "@discordjs/core";
-import { approvalReplayTurn } from "../core/approval-store.ts";
+import { replayableTurn } from "../surfaces/approval-cards.ts";
 import { userFacingFailureClause } from "../core/failure-copy.ts";
 import { samePerson } from "../directory/person.ts";
 import { isSubagentThreadRef } from "../sessions/session-syscalls.ts";
@@ -52,7 +52,7 @@ export function createApprovalButtons(deps: {
       return tell("Only the person who asked can approve or deny this.");
     const approved = button.scope !== "deny";
     const body = {
-      ...approvalReplayTurn(record.request),
+      ...replayableTurn(record.request),
       actor: clicker,
       approval: { requestId: button.id, approved, ...(approved ? { scope: button.scope } : {}) },
     } as CoreTurnBody;
@@ -90,7 +90,7 @@ export function createApprovalButtons(deps: {
       await retire();
       return tell("That access request is no longer available.");
     }
-    return show({ content: await core.decideDeploymentAccess(request, clicker, button.approve), buttons: [] });
+    return show({ content: await core.decideAppAccess(JSON.stringify(request), clicker, button.approve), buttons: [] });
   }
 
   async function handle(interaction: APIMessageComponentInteraction): Promise<void> {

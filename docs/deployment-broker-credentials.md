@@ -26,16 +26,16 @@ can see them in Settings but can't edit, delete or replace them.
 ]
 ```
 
-| Field                 | Required | Meaning                                                                                                                          |
-| --------------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `slug`                | yes      | Lowercase kebab-case name agents use. Must be unique.                                                                            |
-| `host`                | yes      | Bare hostname the broker pins requests to (subdomains match, as for stored credentials).                                         |
-| `secretEnv`           | yes      | Name of the env var holding the secret. It must be set and non-empty.                                                            |
-| `displayName`         | no       | Label shown in Settings and to agents. Defaults to the slug.                                                                     |
-| `injection`           | no       | `header` and `scheme` for the secret. Defaults to `Authorization: Bearer <secret>`; set `scheme` to `""` to send the raw secret. |
-| `allowedMethods`      | no       | Allowed HTTP methods. Defaults to `GET`.                                                                                         |
-| `allowedPathPrefixes` | no       | Allowed path prefixes. Defaults to any path.                                                                                     |
-| `maxRequestsPerDay`   | no       | Cap on calls let through per UTC day, shared by every core process. Calls over the cap get `429 daily_cap_reached`.              |
+| Field                 | Required | Meaning                                                                                                                                                                                                                                                                                                                                                            |
+| --------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `slug`                | yes      | Lowercase kebab-case name agents use. Must be unique.                                                                                                                                                                                                                                                                                                              |
+| `host`                | yes      | Bare hostname the broker pins requests to (subdomains match, as for stored credentials).                                                                                                                                                                                                                                                                           |
+| `secretEnv`           | yes      | Name of the env var holding the secret. It must be set and non-empty.                                                                                                                                                                                                                                                                                              |
+| `displayName`         | no       | Label shown in Settings and to agents. Defaults to the slug.                                                                                                                                                                                                                                                                                                       |
+| `injection`           | no       | `header` and `scheme` for the secret. Defaults to `Authorization: Bearer <secret>`; set `scheme` to `""` to send the raw secret. `headers` adds fixed, non-secret headers the API needs on every call, such as `{"x-api-version": "2025-11-01"}`; callers cannot override them, and they cannot replace the secret's header, `content-type`, or transport headers. |
+| `allowedMethods`      | no       | Allowed HTTP methods. Defaults to `GET`.                                                                                                                                                                                                                                                                                                                           |
+| `allowedPathPrefixes` | no       | Allowed path prefixes. Defaults to any path.                                                                                                                                                                                                                                                                                                                       |
+| `maxRequestsPerDay`   | no       | Cap on calls let through per UTC day, shared by every core process. Calls over the cap get `429 daily_cap_reached`.                                                                                                                                                                                                                                                |
 
 Never put a secret in `BROKER_CREDENTIALS` itself; a JSON syntax error can quote part of the value.
 Unknown fields, a missing secret, a duplicate slug or any invalid value stop the core at startup with an
@@ -45,12 +45,23 @@ error naming the entry. Errors never include secret values.
 
 - **Who can use them:** every conversation whose participants all belong to the org, as if the credential
   had an org-wide grant. Admins can't narrow that. Published apps can't use them.
-- **Delivery:** broker only. They are never injected into sandbox environments.
+- **Delivery:** broker only, except the Composio key below. They are never injected into sandbox environments.
 - **Precedence:** a deployment slug is reserved. Lookups return the deployment credential even if the
   settings database still holds one with the same slug, and admins can't create, edit or delete a stored
   credential with that slug.
 - **Broker only, everywhere:** decision providers and skill-pack Git auth can't use a deployment credential.
 - **Usage:** broker calls are logged and summarised in Settings like any other credential.
+
+## The Composio key
+
+An entry with `"composio": true` and no `host` or other broker field supplies the deployment's Composio key,
+so orgs get app connections without storing a key:
+`{ "slug": "composio", "displayName": "Composio", "secretEnv": "COMPOSIO_API_KEY", "composio": true }`.
+
+- Core uses it only to call Composio. Like a stored Composio key, it never reaches a sandbox or the broker.
+- It is a default, not a reservation. An org that stores a credential with the same slug uses that one, and
+  disabling it turns Composio off for the org; deleting it brings the default back. An org that stores an
+  enabled Composio key under another slug uses that one. Admins can create, edit or delete the stored one.
 
 ## Operating
 

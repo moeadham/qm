@@ -10,6 +10,8 @@ import {
   DISCORD_LINK_PROVIDER,
   discordAlias,
   discordAuthorizeUrl,
+  discordLinkEvidence,
+  discordUsernameFromEvidence,
   linkedDiscordId,
   verifiedDiscordUser,
   unlinkDiscordAccount,
@@ -18,7 +20,7 @@ import {
 } from "../../identity/discord-link.ts";
 import type { ServerDeps } from "../deps.ts";
 import { headerValue, sendJson, sendRedirect } from "../http.ts";
-import { beginOAuthFlow, resumeOAuthFlow } from "./connectors.ts";
+import { beginOAuthFlow, OAUTH_FLOW_TENANT, resumeOAuthFlow } from "./connectors.ts";
 import { activePrincipal, audit } from "./shared.ts";
 import type { ApiCtx, BaseCtx, Route } from "./route.ts";
 
@@ -68,7 +70,9 @@ async function discordLinkStatus(ctx: ApiCtx): Promise<void> {
     configured: (await discordClient(ctx.deps)) !== null,
     linked: discordId !== undefined,
     ...(discordId ? { discordId } : {}),
-    ...(link?.label ? { username: link.label } : {}),
+    ...(link && discordUsernameFromEvidence(link.evidence)
+      ? { username: discordUsernameFromEvidence(link.evidence) }
+      : {}),
     ...(link ? { linkedAt: link.createdAt } : {}),
   });
 }
@@ -108,7 +112,7 @@ async function discordLinkStart(ctx: ApiCtx): Promise<void> {
     codeVerifier,
     ...(subject ? { subject } : {}),
   });
-  audit(deps, {
+  audit(ctx, {
     principalId: principal,
     action: "discord_link.start",
     resource: subject ? discordAlias(subject) : "discord",
@@ -152,8 +156,7 @@ async function discordLinkCallback(ctx: BaseCtx): Promise<void> {
       await links.link({
         principalId: alias,
         canonicalId: state.principalId,
-        evidence: `Discord OAuth user ${user.id} (${user.username})`,
-        label: user.username,
+        evidence: discordLinkEvidence(user),
         linkedBy: state.principalId,
       });
     } catch (error) {
@@ -163,7 +166,7 @@ async function discordLinkCallback(ctx: BaseCtx): Promise<void> {
       return finish(res, current && current !== user.id ? "already_linked" : "linked_elsewhere");
     }
     await deps.identity?.refresh(true);
-    audit(deps, {
+    audit(ctx, {
       principalId: state.principalId,
       action: "discord_link.create",
       resource: `${alias} -> ${state.principalId}`,
@@ -194,11 +197,23 @@ async function discordUnlink(ctx: ApiCtx): Promise<void> {
 }
 
 export const discordLinkRawRoutes: ReadonlyArray<Route<BaseCtx>> = [
-  { match: (m, p) => m === "GET" && p === DISCORD_LINK_CALLBACK_PATH, auth: "public", handle: discordLinkCallback },
+  {
+    match: (m, p) => m === "GET" && p === DISCORD_LINK_CALLBACK_PATH,
+    auth: "public",
+    tenant: OAUTH_FLOW_TENANT,
+    handle: discordLinkCallback,
+  },
 ];
 
 export const discordLinkRoutes: ReadonlyArray<Route> = [
-  { method: "GET", path: "/v1/discord-link", auth: "source", handle: discordLinkStatus },
+  {
+    method: "GET",
+    path: "/v1/discord-link",
+    auth: "source",
+    browser: true,
+    actor: "person",
+    handle: discordLinkStatus,
+  },
   { method: "GET", path: "/v1/discord-link/start", auth: "source", handle: discordLinkStart },
-  { method: "DELETE", path: "/v1/discord-link", auth: "source", handle: discordUnlink },
+  { method: "DELETE", path: "/v1/discord-link", auth: "source", browser: true, actor: "person", handle: discordUnlink },
 ];

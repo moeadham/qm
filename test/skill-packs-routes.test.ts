@@ -1,4 +1,5 @@
 import "./support/auto-fake-sprites.ts";
+import { testTenant } from "./support/test-tenant.ts";
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -10,8 +11,11 @@ import type { AddressInfo } from "node:net";
 import { createHmac } from "node:crypto";
 import { createInsecureTestServer, createServer } from "../src/api/server.ts";
 import { signRequest } from "../src/auth/source-auth.ts";
-import { buildApp } from "../src/wiring.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
 import { testConfig } from "./support/test-config.ts";
+import { personalScope } from "../src/types.ts";
 
 const ADMIN = { "x-admin-actor": "admin-alice@default-org", "content-type": "application/json" };
 const json = async (r: Response): Promise<any> => r.json();
@@ -75,40 +79,9 @@ function makeRepoWithSharedLib(skillName: string): { dir: string; sha: string } 
   return { dir, sha };
 }
 
-function makeRepoWithLayerCollision(): { dir: string; sha: string } {
-  const dir = mkdtempSync(join(tmpdir(), "qm-layer-col-fixture-"));
-  const env = {
-    ...process.env,
-    GIT_AUTHOR_NAME: "t",
-    GIT_AUTHOR_EMAIL: "t@t",
-    GIT_COMMITTER_NAME: "t",
-    GIT_COMMITTER_EMAIL: "t@t",
-  };
-  const g = (...a: string[]): void => {
-    execFileSync("git", a, { cwd: dir, env, stdio: "ignore" });
-  };
-  g("init", "-q");
-  mkdirSync(join(dir, "skills", "pack-active"), { recursive: true });
-  mkdirSync(join(dir, "skills", "layer-owned"), { recursive: true });
-  writeFileSync(
-    join(dir, "skills", "pack-active", "SKILL.md"),
-    md("name: pack-active\ndescription: active\nscope: company"),
-  );
-  writeFileSync(join(dir, "skills", "layer-owned", "helper.txt"), "from pack");
-  g("add", "-A");
-  g("commit", "-q", "-m", "init");
-  const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: dir, env }).toString().trim();
-  return { dir, sha };
-}
-
 function start() {
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "reg-routes-")) }));
-  const server = createInsecureTestServer(built.app, {
-    admin: built.admin,
-    auditLog: built.auditLog,
-    sessions: built.sessions,
-    errors: built.errors,
-  });
+  const server = createInsecureTestServer(built.app, testCore(built));
   server.listen(0);
   return {
     base: `http://localhost:${(server.address() as AddressInfo).port}`,
@@ -186,6 +159,45 @@ test("register → browse → import → list → remove a git skill pack (org s
     assert.equal(del.removed, 2);
     assert.equal((await json(await fetch(`${s.base}/v1/admin/skill-packs`, { headers: ADMIN }))).packs.length, 0);
     assert.equal(await s.built.skillBundles.get(id), null, "removing the pack deletes its shared bundle too");
+  } finally {
+    rmSync(repo.dir, { recursive: true, force: true });
+    await s.close();
+  }
+});
+
+test("pack removal and re-import identify pack skills by their pack record, not their creator label", async () => {
+  const repo = makeFixtureRepo();
+  const s = start();
+  try {
+    const reg = await json(
+      await fetch(`${s.base}/v1/admin/skill-packs`, {
+        method: "POST",
+        headers: ADMIN,
+        body: JSON.stringify({ url: repo.dir, ref: repo.sha, config: { exclude: ["trusted/*"] } }),
+      }),
+    );
+    const id = reg.pack.id as string;
+    const lookalike = await s.built.skills.create({
+      scopeId: "org:default-org",
+      manifest: { name: "reg-alpha", description: "native", body: "native body", requiredCapabilities: [] },
+      createdBy: `pack:${id}`,
+    });
+    await s.built.skills.review(lookalike.id, "admin-alice@default-org", []);
+    await s.built.skills.publish(lookalike.id);
+
+    const imp = await json(
+      await fetch(`${s.base}/v1/admin/skill-packs/${id}/import`, {
+        method: "POST",
+        headers: ADMIN,
+        body: JSON.stringify({ selected: ["reg-alpha", "reg-beta"] }),
+      }),
+    );
+    assert.deepEqual(imp.imported, ["reg-beta"]);
+    assert.equal((await s.built.skills.get(lookalike.id))?.manifest.body, "native body", "import leaves it alone");
+
+    const del = await json(await fetch(`${s.base}/v1/admin/skill-packs/${id}`, { method: "DELETE", headers: ADMIN }));
+    assert.equal(del.removed, 1);
+    assert.equal((await s.built.skills.get(lookalike.id))?.status, "published", "pack removal leaves it alone");
   } finally {
     rmSync(repo.dir, { recursive: true, force: true });
     await s.close();
@@ -371,60 +383,6 @@ test("supporting files are namespaced per pack, so same paths never clobber", as
   } finally {
     rmSync(a.dir, { recursive: true, force: true });
     rmSync(b.dir, { recursive: true, force: true });
-    await s.close();
-  }
-});
-
-test("pack reconciliation and deployment-layer replacement serialize their materialization claims", async () => {
-  const repo = makeRepoWithLayerCollision();
-  const s = start();
-  try {
-    const reg = await json(
-      await fetch(`${s.base}/v1/admin/skill-packs`, {
-        method: "POST",
-        headers: ADMIN,
-        body: JSON.stringify({ url: repo.dir, ref: repo.sha }),
-      }),
-    );
-    const id = reg.pack.id as string;
-    const originalPut = s.built.skillBundles.put.bind(s.built.skillBundles);
-    let entered!: () => void;
-    let release!: () => void;
-    const bundleEntered = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    const bundleRelease = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    s.built.skillBundles.put = async (bundle) => {
-      entered();
-      await bundleRelease;
-      await originalPut(bundle);
-    };
-
-    const importing = fetch(`${s.base}/v1/admin/skill-packs/${id}/import`, {
-      method: "POST",
-      headers: ADMIN,
-      body: JSON.stringify({ selected: "all" }),
-    });
-    await bundleEntered;
-    const replacing = s.built.deploymentLayerStore.put(
-      {
-        contract: 1,
-        tools: [],
-        skills: [
-          { path: "skills/layer-owned/SKILL.md", content: md("name: layer-owned\ndescription: deployment") },
-          { path: "skills/layer-owned/helper.txt", content: "from deployment" },
-        ],
-      },
-      "test",
-    );
-    release();
-
-    assert.equal((await importing).status, 200);
-    await assert.rejects(replacing, /skills\/layer-owned\/helper\.txt, already claimed by pack:/);
-  } finally {
-    rmSync(repo.dir, { recursive: true, force: true });
     await s.close();
   }
 });
@@ -890,7 +848,7 @@ test("skill-pack routes are admin-only and audited", async () => {
       403,
     );
     await fetch(`${s.base}/v1/admin/skill-packs`, { headers: ADMIN });
-    assert.ok((await s.built.auditLog.events()).some((e) => e.action === "skill_packs.read"));
+    assert.ok((await s.built.auditLog.events(testTenant)).some((e) => e.action === "skill_packs.read"));
   } finally {
     await s.close();
   }
@@ -919,18 +877,18 @@ test("imports a pack into MULTIPLE scopes at once; catalog reports per-scope; im
       await fetch(`${s.base}/v1/admin/skill-packs/${id}/import`, {
         method: "POST",
         headers: ADMIN,
-        body: JSON.stringify({ selected: "all", scopeIds: ["org:default-org", "personal:admin-alice"] }),
+        body: JSON.stringify({ selected: "all", scopeIds: ["org:default-org", personalScope("admin-alice")] }),
       }),
     );
     assert.equal(imp.imported.length, 4, "2 eligible skills × 2 scopes = 4 installs");
 
     assert.deepEqual(await packSkillsIn(s.base, "org:default-org", id), ["reg-alpha", "reg-beta"]);
-    assert.deepEqual(await packSkillsIn(s.base, "personal:admin-alice", id), ["reg-alpha", "reg-beta"]);
+    assert.deepEqual(await packSkillsIn(s.base, personalScope("admin-alice"), id), ["reg-alpha", "reg-beta"]);
 
     const cat = await json(await fetch(`${s.base}/v1/admin/skill-packs/${id}/catalog`, { headers: ADMIN }));
     assert.deepEqual(cat.candidates.find((c: any) => c.upstreamName === "reg-alpha")?.importedScopes.sort(), [
       "org:default-org",
-      "personal:admin-alice",
+      personalScope("admin-alice"),
     ]);
 
     const list = await json(await fetch(`${s.base}/v1/admin/skill-packs`, { headers: ADMIN }));
@@ -977,14 +935,14 @@ test("re-importing into ONE scope archives only that scope's deselected skills, 
     await fetch(`${s.base}/v1/admin/skill-packs/${id}/import`, {
       method: "POST",
       headers: ADMIN,
-      body: JSON.stringify({ selected: "all", scopeIds: ["org:default-org", "personal:admin-alice"] }),
+      body: JSON.stringify({ selected: "all", scopeIds: ["org:default-org", personalScope("admin-alice")] }),
     });
 
     const imp2 = await json(
       await fetch(`${s.base}/v1/admin/skill-packs/${id}/import`, {
         method: "POST",
         headers: ADMIN,
-        body: JSON.stringify({ selected: ["scoped-a"], scopeIds: ["personal:admin-alice"] }),
+        body: JSON.stringify({ selected: ["scoped-a"], scopeIds: [personalScope("admin-alice")] }),
       }),
     );
     assert.deepEqual(imp2.archived, ["scoped-b"], "alice's deselected skill is archived");
@@ -995,7 +953,7 @@ test("re-importing into ONE scope archives only that scope's deselected skills, 
       "the OTHER scope's skills are untouched",
     );
     assert.deepEqual(
-      await packSkillsIn(s.base, "personal:admin-alice", id),
+      await packSkillsIn(s.base, personalScope("admin-alice"), id),
       ["scoped-a"],
       "only the re-imported skill remains in the targeted scope",
     );
@@ -1040,7 +998,7 @@ test("sync refreshes EVERY scope the pack was imported into", async () => {
     await fetch(`${s.base}/v1/admin/skill-packs/${id}/import`, {
       method: "POST",
       headers: ADMIN,
-      body: JSON.stringify({ selected: "all", scopeIds: ["org:default-org", "personal:admin-alice"] }),
+      body: JSON.stringify({ selected: "all", scopeIds: ["org:default-org", personalScope("admin-alice")] }),
     });
 
     writeSkill("ms-a", "CHANGED");
@@ -1060,7 +1018,7 @@ test("sync refreshes EVERY scope the pack was imported into", async () => {
     assert.equal(synced.imported.length, 0, "sync adds nothing new");
 
     assert.deepEqual(await packSkillsIn(s.base, "org:default-org", id), ["ms-a"]);
-    assert.deepEqual(await packSkillsIn(s.base, "personal:admin-alice", id), ["ms-a"]);
+    assert.deepEqual(await packSkillsIn(s.base, personalScope("admin-alice"), id), ["ms-a"]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
     await s.close();
@@ -1132,11 +1090,11 @@ test("a pack skill whose name collides with a native skill in ANOTHER scope stil
     const imp = await fetch(`${s.base}/v1/admin/skill-packs/${reg.pack.id}/import`, {
       method: "POST",
       headers: ADMIN,
-      body: JSON.stringify({ selected: "all", scopeIds: ["personal:admin-alice"] }),
+      body: JSON.stringify({ selected: "all", scopeIds: [personalScope("admin-alice")] }),
     });
     assert.equal(imp.status, 200, "org's same-named native skill must not clobber-block a sub-scope import");
     assert.deepEqual((await json(imp)).imported, ["shared-name"], "the pack skill imports into its own scope");
-    assert.deepEqual(await packSkillsIn(s.base, "personal:admin-alice", reg.pack.id), ["shared-name"]);
+    assert.deepEqual(await packSkillsIn(s.base, personalScope("admin-alice"), reg.pack.id), ["shared-name"]);
     const orgNative = (
       await json(await fetch(`${s.base}/v1/admin/skills?scope=org:default-org`, { headers: ADMIN }))
     ).skills.find((k: any) => k.name === "shared-name" && k.ownerScopeId === "org:default-org");
@@ -1153,12 +1111,9 @@ test("a signed GitHub push webhook syncs a tracked pack; bad, rotated and disabl
   const dataDir = mkdtempSync(join(tmpdir(), "pack-webhook-"));
   const built = buildApp(testConfig({ dataDir, signingSecret: SECRET }));
   const server = createServer(built.app, {
-    admin: built.admin,
-    auditLog: built.auditLog,
-    sessions: built.sessions,
-    errors: built.errors,
+    ...testCore(built),
+    replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
     signingSecret: SECRET,
-    skillSync: built.skillSyncEngine,
   });
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;

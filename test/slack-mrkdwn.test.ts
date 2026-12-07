@@ -11,7 +11,7 @@ import {
   setMentionIndex,
   inlineCode,
 } from "../src/slack/lib.ts";
-import { alignMarkdownTables } from "../src/slack/mrkdwn.ts";
+import { alignMarkdownTables, resolveMentions } from "../src/slack/mrkdwn.ts";
 
 test("inlineCode clamps long text and neutralizes backticks", () => {
   const clamped = inlineCode("`echo hi`" + "y".repeat(60000));
@@ -309,4 +309,55 @@ test("alignMarkdownTables treats an unpaired backtick in a cell as a literal", (
 test("toSlackMrkdwn: a stray ``` doesn't stop mass mentions being neutralized or text being formatted after it", () => {
   const out = toSlackMrkdwn("Wrap code in ``` fences. **Bold** and [link](https://x.com) <!channel>");
   assert.equal(out, "Wrap code in ``` fences. *Bold* and <https://x.com|link> @\u200bchannel");
+});
+
+test("pathological inline markdown and mention floods stay linear-time", () => {
+  const untouched = ["[".repeat(60_000), "**a ".repeat(25_000), "~~~~" + "\t\t~~x".repeat(12_000)];
+  const heading = "#\tx" + "\t".repeat(60_000) + "\tx\n";
+  const started = performance.now();
+  for (const text of untouched) assert.equal(toSlackMrkdwn(text), text);
+  assert.equal(toSlackMrkdwn(heading), `*${heading.slice(2, -1)}*\n`);
+  assert.equal(neutralizeMentions("<@UU|".repeat(12_000)), `${"@UU".repeat(11_999)}<@UU|`);
+  assert.equal(neutralizeMassMentions("<!here|".repeat(8_000)), `${"@\u200bhere".repeat(7_999)}<!here|`);
+  assert.equal(
+    resolveMentionsInText("<@U1|".repeat(12_000), () => undefined),
+    `${"@U1".repeat(11_999)}<@U1|`,
+  );
+  assert.equal(resolveMentions("<@U1|".repeat(12_000), new Map([["U1", "ann"]])), `${"@ann".repeat(11_999)}<@U1|`);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 1_000, `pathological inline markdown took ${Math.round(elapsed)}ms`);
+});
+
+test("a mention token nested inside another token's label cannot re-form a live mention", () => {
+  assert.equal(toSlackMrkdwn("<!here|<!channel>>"), "@\u200bhere@\u200bchannel>");
+  assert.equal(neutralizeMassMentions("<!channel|<!here|x>>"), "@\u200bchannel@\u200bhere>");
+  assert.equal(neutralizeMentions("<@U123|<@U456>>"), "@U123@U456>");
+  assert.equal(
+    resolveMentionsInText("<@U1|<@U2>>", () => undefined),
+    "@U1@U2>",
+  );
+  assert.equal(neutralizeMentions("<<@U123>> <<@U4|x>>"), "@U123> @x>");
+  assert.equal(toSlackMrkdwn("<<!channel>>"), "@\u200bchannel>");
+  assert.equal(neutralizeMentions("<<<<<".repeat(5_000) + "<@U9>"), "@U9", "an opener run is consumed whole");
+  assert.equal(
+    neutralizeMassMentions("<!heresy> <!here|label <!date^1^{date}|then>"),
+    "<!heresy> @\u200bhere<!date^1^{date}|then>",
+  );
+});
+
+test("toSlackMrkdwn: a link label never swallows an earlier bracket, and closing hashes leave headings", () => {
+  assert.equal(toSlackMrkdwn("see [[x](http://a)"), "see [<http://a|x>");
+  assert.equal(toSlackMrkdwn("# Title ##"), "*Title*");
+  assert.equal(toSlackMrkdwn("## Sub ## "), "*Sub*");
+  assert.equal(toSlackMrkdwn("# C#"), "*C#*");
+});
+
+test("bare URL tail trimming stays linear-time on a flood of closing brackets", () => {
+  const flood = `see http://x.y/a${")".repeat(20_000)}`;
+  const started = performance.now();
+  const out = toSlackMrkdwn(flood);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 1_000, `bracket flood took ${Math.round(elapsed)}ms`);
+  assert.equal(out, `see <http://x.y/a>${")".repeat(20_000)}`);
+  assert.equal(toSlackMrkdwn("(see http://x.y/a(b)) ok"), "(see <http://x.y/a(b)>) ok");
 });

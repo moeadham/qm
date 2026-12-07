@@ -48,7 +48,7 @@ test("dictation locks typing and distinguishes partial words until finalization"
     const { createComposerSurface } = await vite.ssrLoadModule("/src/composer.ts");
     const { seedRuntimeConfig } = await vite.ssrLoadModule("/src/runtime-config-store.ts");
     const { render } = await vite.ssrLoadModule("lit");
-    appState.me = { user: "tester", org: "test", speechEnabled: true };
+    appState.me = { user: "tester", personalScope: "personal:tester", org: "test", speechEnabled: true };
     const { SpeechInput } = await vite.ssrLoadModule("/src/speech.ts");
     let active!: {
       state: () => string;
@@ -94,11 +94,10 @@ test("dictation locks typing and distinguishes partial words until finalization"
     };
     seedRuntimeConfig("personal:tester", {
       scopeId: "personal:tester",
-      approvedHarnesses: ["pi"],
-      modelsByHarness: { pi: ["alpha"] },
+      models: ["alpha"],
       modelCatalog: { alpha: model },
-      orgDefault: { harnessId: "pi", modelId: "alpha", revision: 1 },
-      effective: { harnessId: "pi", modelId: "alpha" },
+      orgDefault: { modelId: "alpha", revision: 1 },
+      effective: { modelId: "alpha" },
       scopeOverride: null,
       upgradeAvailable: false,
     });
@@ -124,6 +123,7 @@ test("dictation locks typing and distinguishes partial words until finalization"
         activePendingApprovals: () => [],
         hasUnresolvedApproval: () => false,
         isStopping: () => stopping,
+        hasLiveRun: () => true,
         turnRuntime: () => null,
         drawActiveChat: draw,
         stopLiveRun: async () => {

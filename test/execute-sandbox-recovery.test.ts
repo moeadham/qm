@@ -3,12 +3,14 @@ import test from "node:test";
 import { createToolContext, type ToolContextDeps } from "../src/tools/primitives.ts";
 import { SandboxRecoveredError, type Sandbox, type SandboxHandle } from "../src/sandbox/sandbox.ts";
 import { scopeId } from "../src/types.ts";
+import { testTenant } from "./support/test-tenant.ts";
 
 const handle: SandboxHandle = { id: "box", rootDir: "/workspace", resourceId: "res-1" };
 
 function resetContext(extra: Partial<ToolContextDeps> = {}) {
   const invalidated: Array<{ id?: string; resourceId?: string } | undefined> = [];
   const ctx = createToolContext({
+    tenant: testTenant,
     sandbox: {
       profile: { backend: "sprites" },
       computerStatus: async () => ({ machine: "healthy", provisioned: true, guestResponsive: true }),
@@ -18,11 +20,11 @@ function resetContext(extra: Partial<ToolContextDeps> = {}) {
     } as unknown as Sandbox,
     provision: async () => handle,
     invalidateProvision: (stale) => invalidated.push(stale),
-    layers: [{ scopeId: scopeId("personal", "recovery-tester"), mountPath: "", mode: "rw" }],
+    writableScopeId: scopeId("personal", "recovery-tester"),
+    readOnlyScopeIds: [],
     commandPolicy: () => ({ mode: "denylist", rules: [] }),
     authorizeCommand: () => false,
     grantedHandles: [],
-    workspace: {} as never,
     deploy: {} as never,
     acl: {} as never,
     createdBy: "recovery-tester",
@@ -48,7 +50,9 @@ test("a reset found while staging file credentials also drops the stale sandbox"
             env: [],
             files: {
               files: [{ path: "~/.config/tool/key", contentBase64: Buffer.from("k").toString("base64") }],
-              async save() {},
+              async save() {
+                return { overruled: [] };
+              },
             },
             async commit() {},
           };

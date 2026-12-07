@@ -10,7 +10,7 @@ import type {
   QueuedRun,
   TurnOptions,
   TurnRuntime,
-  entriesToMessages,
+  itemsToMessages,
 } from "./core-bridge";
 import type { EffortLevel, ModelOption } from "./model-options";
 import type { ComposerMenu } from "./composer";
@@ -31,7 +31,10 @@ export interface ConvHost {
   onDensityChange(handler: () => void): void;
   ensureDeliveryStream(): void;
   inbox?: { context(): AssistantSidebarContext };
+  outsideChats?: boolean;
+  composerOnly?: boolean;
   onState?(state: PaneState): void;
+  onToolFinished?(): void;
   onExpand?(): void;
 }
 
@@ -46,6 +49,8 @@ interface ChatState {
   normalStreamFn: Agent["streamFn"] | null;
   host: HTMLElement | null;
   threadRef: string | null;
+  ephemeral: boolean;
+  fireAndForget: boolean;
   sessionId: string | null;
   scopeId: string | null;
   contextName: string | null;
@@ -55,11 +60,12 @@ interface ChatState {
   rememberedContextName: string | null;
   pendingSend: string | null;
   resolvingApprovals: Set<string>;
+  declineApprovalsOnSend: boolean;
   transcriptAnchorSeq: number | null;
   earlierCount: number;
   loadingEarlier: boolean;
   forkSession: CoreSession | null;
-  inheritedMessages: ReturnType<typeof entriesToMessages>;
+  inheritedMessages: ReturnType<typeof itemsToMessages>;
   inheritedExpanded: boolean;
   inheritedLoaded: boolean;
 }
@@ -76,27 +82,30 @@ export interface ChatSurface {
   isStopping(): boolean;
   currentTurnOptions(): TurnOptions;
   turnRuntime(): TurnRuntime | null;
-  newChat(context?: { scopeId: string; name: string | null }): string;
+  newChat(context?: { scopeId: string; name: string | null }, threadRef?: string): string;
+  newTemporaryChat(): string;
+  armFireAndForget(): void;
   teardown(): void;
   resetChatState(): void;
   mountContinuable(
     threadRef: string,
     sessionId: string | null,
     scopeId: string | null,
-    messages: ReturnType<typeof entriesToMessages>,
+    messages: ReturnType<typeof itemsToMessages>,
     contextName?: string | null,
     session?: CoreSession,
-    inheritedMessages?: ReturnType<typeof entriesToMessages>,
+    inheritedMessages?: ReturnType<typeof itemsToMessages>,
   ): void;
   mountReadOnly(
     s: CoreSession,
-    messages: ReturnType<typeof entriesToMessages>,
+    messages: ReturnType<typeof itemsToMessages>,
     earlierCount?: number,
     anchorSeq?: number | null,
-    inheritedMessages?: ReturnType<typeof entriesToMessages>,
+    inheritedMessages?: ReturnType<typeof itemsToMessages>,
   ): void;
   attachApprovalsWhenLoaded(sessionId: string, approvals: Promise<{ approvals: PendingApproval[] } | null>): void;
   mountLoadingPane(): () => boolean;
+  mountMeeting(s: CoreSession, draw: (host: HTMLElement, inPane: boolean) => void): void;
   mountLoadError(retry: () => void): void;
   scrollToBottom(): void;
   revealEntry(seq: number): boolean;
@@ -107,13 +116,21 @@ export interface ChatSurface {
   setTurnRuntime(runtime: TurnRuntime | null): void;
   requestBackgroundPanel(sessionId: string | null, threadRef: string | null): void;
   activePendingApprovals(): PendingApproval[];
-  hasUnresolvedApproval(): boolean;
-  resolveCommandApproval(decision: ApprovalDecision): void;
-  approvalSummaryView(a: PendingApproval, expanded?: boolean): TemplateResult;
+  decidedTogether(approval: PendingApproval): boolean;
+  resolveCommandApproval(decision: ApprovalDecision): Promise<void>;
   notePendingSessionOnSend(): void;
   syncPaneState(): void;
   onDelivery(threadRef: string): void;
+  applyTranscript(
+    s: CoreSession,
+    page: import("./core-bridge").TranscriptPage,
+    approvals: Promise<{ approvals: PendingApproval[] } | null> | null,
+    mountedAnchor: number | null,
+  ): Promise<void>;
+  mountReadOnlyPage(s: CoreSession, page: import("./core-bridge").TranscriptPage): void;
+  transcriptAnchor(): number | null;
   resumeIfIdle(): void;
+  catchUp(): void;
   redraw(): void;
   dispose(): void;
 }
@@ -131,21 +148,31 @@ interface ComposerState {
   pasteView: { id: string; text: string; initial: string; dirty: boolean } | null;
 }
 
+export type SteeringRun = QueuedRun & { attachments?: Attachment[] };
+
 export interface ComposerSurface {
-  composerApprovalPanel(approvals: PendingApproval[], resolve?: (decision: ApprovalDecision) => void): TemplateResult;
+  composerApprovalPanel(
+    approvals: PendingApproval[],
+    resolve?: (decision: ApprovalDecision) => void | Promise<void>,
+    docked?: boolean,
+  ): TemplateResult;
   submit(instruction?: string): Promise<void>;
   restageAttachments(attachments: Attachment[], note: string): void;
   state: ComposerState;
   composerForm(agent: Agent, header?: TemplateResult | typeof nothing): TemplateResult;
   queuedStrip(agent: Agent): TemplateResult | typeof import("lit").nothing;
+  waitingSteers(agent: Agent): SteeringRun[];
   queuedRunsFor(threadRef: string | null): QueuedRun[];
   setQueuedRuns(threadRef: string, runs: QueuedRun[]): void;
   cancelSpeech(): void;
   resetComposer(): void;
   focusComposerEnd(): void;
+  canFireAndForget(): boolean;
   fillSuggestedPrompt(prompt: string, agent: Agent): void;
-  addAnnotations(text: string, files: File[], annotationId?: string, remove?: boolean): Promise<boolean>;
   sendSuggestedPrompt(prompt: string, agent: Agent): Promise<void>;
+  readyToSend(): boolean;
+  keyboardApproval(): (() => void) | null;
+  sendText(text: string, agent: Agent): Promise<void>;
   resizeComposer(): void;
   currentModelOption(): ModelOption | undefined;
   followsDefault(): boolean;

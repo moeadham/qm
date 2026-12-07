@@ -1,4 +1,4 @@
-import type { CustomProviderStore } from "./custom-provider-store.ts";
+import type { CustomProviderStore } from "./model-credential-store.ts";
 import { httpFailure } from "../util/errors.ts";
 
 export type Transcribe = (audio: Uint8Array, filename: string, mimetype: string) => Promise<string>;

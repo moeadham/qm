@@ -1,6 +1,6 @@
-import type { SmtpTlsMode } from "./smtp.ts";
-
 type EmailTransportKind = "resend" | "smtp";
+
+type SmtpTlsMode = "starttls" | "implicit" | "none";
 
 interface SmtpSettings {
   host: string;
@@ -16,6 +16,7 @@ export interface EmailConfig {
   resendApiKey: string;
   smtp: SmtpSettings;
 }
+
 function numberFrom(raw: string | undefined, fallback: number): number {
   const parsed = Number(raw);
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;

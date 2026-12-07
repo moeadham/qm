@@ -14,7 +14,7 @@ function bundleFrom(body: unknown): DeploymentLayerBundle | null {
 }
 
 async function getDeploymentLayer(ctx: ApiCtx): Promise<void> {
-  const store = ctx.deps.deploymentLayer;
+  const store = ctx.deps.deploymentLayerStore;
   if (!store) return sendJson(ctx.res, 404, { error: "not_found" });
   const record = await store.get();
   if (!record) {
@@ -43,7 +43,7 @@ async function getDeploymentLayer(ctx: ApiCtx): Promise<void> {
 }
 
 async function putDeploymentLayer(ctx: ApiCtx): Promise<void> {
-  const store = ctx.deps.deploymentLayer;
+  const store = ctx.deps.deploymentLayerStore;
   if (!store) return sendJson(ctx.res, 404, { error: "not_found" });
   const bundle = bundleFrom(ctx.body);
   if (!bundle) {
@@ -56,7 +56,7 @@ async function putDeploymentLayer(ctx: ApiCtx): Promise<void> {
       ok: true,
       version: record.version,
       contentHash: record.contentHash,
-      durable: store.durable,
+      durable: true,
       resolved: record.resolved,
     });
   } catch (error) {
@@ -68,7 +68,7 @@ async function putDeploymentLayer(ctx: ApiCtx): Promise<void> {
         message: errMessage(error),
         version: record.version,
         contentHash: record.contentHash,
-        durable: store.durable,
+        durable: true,
         resolved: record.resolved,
       });
     }
@@ -81,5 +81,5 @@ async function putDeploymentLayer(ctx: ApiCtx): Promise<void> {
 
 export const deploymentLayerRoutes: ReadonlyArray<Route<ApiCtx>> = [
   { method: "GET", path: "/v1/deployment-layer", auth: "source", handle: getDeploymentLayer },
-  { method: "PUT", path: "/v1/deployment-layer", auth: "source", handle: putDeploymentLayer },
+  { method: "PUT", path: "/v1/deployment-layer", actor: "system", auth: "source", handle: putDeploymentLayer },
 ];

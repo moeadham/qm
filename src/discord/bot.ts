@@ -1,13 +1,13 @@
 import { MessageFlags } from "@discordjs/core";
 import { userFacingFailureClause } from "../core/failure-copy.ts";
 import { isSubagentThreadRef } from "../sessions/session-syscalls.ts";
-import { renderConversationView, type RecentMessage } from "../surfaces/conversation.ts";
-import { closeOpenFence, safeClip } from "../surfaces/safe-cut.ts";
+import { renderConversationView, type RecentMessage } from "../slack/conversation.ts";
+import { closeOpenFence, safeClip } from "../slack/safe-cut.ts";
 import {
   hasRunDelivery,
   turnFailureText,
   type CoreTurnBody,
-  type TurnFlow,
+  type FollowingTurnFlow,
   type TurnHooks,
 } from "../surfaces/turn-flow.ts";
 import type { ActorAssertion, TurnOrigin, TurnResult } from "../types.ts";
@@ -27,12 +27,12 @@ import {
 } from "./api.ts";
 import { activityHeader, activityKind, toolCallLine, type ActivityKind } from "./activity-status.ts";
 import type { DiscordCoreClient, WatchableRun } from "./core.ts";
-import type { ToolCallView } from "../surfaces/surface-core-client.ts";
+import type { ToolCallView } from "../surfaces/turn-flow.ts";
 import { downloadDiscordFile, receiveDiscordFiles, sendDiscordFiles } from "./files.ts";
 import { emojiCharFor } from "../slack/emoji-map.ts";
 import type { ThreadTracker } from "../slack/message-gating.ts";
 import { alignMarkdownTables } from "../slack/mrkdwn.ts";
-import { extractReactions, stripReactionDirectives } from "../slack/reactions.ts";
+import { extractReactions, stripReactionDirectives } from "../surfaces/reactions.ts";
 
 const MAX_REACTIONS = 5;
 
@@ -42,7 +42,7 @@ interface VoiceNote {
   downloaded?: { url: string; bytes: Uint8Array };
 }
 
-export const DISCORD_REACTION_INSTRUCTION =
+const DISCORD_REACTION_INSTRUCTION =
   "When the user explicitly asks you to add an emoji reaction, actually react by writing the directive " +
   "`[[react: name1 name2]]` in your reply, using emoji short-names with NO colons (e.g. `[[react: eyes white_check_mark]]`, " +
   "`[[react: +1]]`, `[[react: tada]]`). Typing an emoji into your prose does nothing; only the directive adds a real " +
@@ -124,7 +124,7 @@ export function threadRefForChannel(channel: DiscordChannel): string | undefined
 export function createDiscordBot(deps: {
   api: DiscordApi;
   core: DiscordCoreClient;
-  flow: TurnFlow;
+  flow: FollowingTurnFlow;
   guildIds: ReadonlySet<string>;
   self: { id: string; username: string };
   threads: ThreadTracker;
@@ -252,12 +252,9 @@ export function createDiscordBot(deps: {
         ...(m.author.id === self.id ? { isSelf: true } : {}),
       }));
     const rendered = renderConversationView({
-      channel: { kind: "channel", ...(place.channelName ? { name: place.channelName } : {}) },
-      members: [],
+      channel: { kind: "channel" },
       messages,
       here: place.openedFrom ? { kind: "top-level" } : { kind: "thread", youOpenedIt: place.youOpenedIt === true },
-      files: [],
-      omittedFiles: [],
       nameById,
     });
     return {
@@ -384,7 +381,13 @@ export function createDiscordBot(deps: {
         ? Promise.resolve(new Response(new Uint8Array(downloaded.bytes)))
         : fetch(url, init);
     const { attachments, issues } = files.length
-      ? await receiveDiscordFiles(files, (bytes) => core.stageBlob(bytes), discordDisplayName(m.author), reuse)
+      ? await receiveDiscordFiles(
+          files,
+          (bytes) => core.stageBlob(bytes),
+          discordDisplayName(m.author),
+          m.channel_id,
+          reuse,
+        )
       : { attachments: [], issues: [] };
     const notes = [...issues, ...(voice.note ? [voice.note] : [])];
     return {
@@ -400,7 +403,7 @@ export function createDiscordBot(deps: {
     if (!transcribe || !audio || !mimetype || !((m.flags ?? 0) & MessageFlags.IsVoiceMessage)) return {};
     let downloaded: VoiceNote["downloaded"];
     try {
-      const bytes = await downloadDiscordFile({ id: audio.id, name: audio.filename, url_private: audio.url });
+      const bytes = await downloadDiscordFile({ id: audio.id, name: audio.filename, url: audio.url });
       downloaded = { url: audio.url, bytes };
       const spoken = await transcribe(bytes, audio.filename, mimetype);
       return { downloaded, ...(spoken ? { transcript: `(voice note) ${spoken}` } : {}) };

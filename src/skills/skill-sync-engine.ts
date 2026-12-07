@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import type { SkillPackStore } from "./skill-pack-store.ts";
+import type { SkillPack, SkillPackStore } from "./skill-pack-store.ts";
 import type { SkillPackFetcher } from "./pack-fetcher.ts";
-import { createNoopLeaderLease, type LeaderLease } from "../persistence/leader-lease.ts";
+import type { LeaderLease } from "../persistence/leader-lease.ts";
 import { createSweeper } from "../util/sweeper.ts";
+import { claimThenBind } from "../tenants/claim.ts";
 import { errMessage, reportFailureAs } from "../util/errors.ts";
 
 const TICK_LEASE_KEY = "skills:sync:tick";
@@ -20,24 +21,22 @@ export interface SkillSyncDeps {
   packs: SkillPackStore;
   fetcher: SkillPackFetcher;
   reconcile: (packId: string) => Promise<unknown>;
-  leaderLease?: LeaderLease;
+  leaderLease: LeaderLease;
 }
 
 export function createSkillSyncEngine(deps: SkillSyncDeps): SkillSyncEngine {
-  const leaderLease = deps.leaderLease ?? createNoopLeaderLease();
+  const leaderLease = deps.leaderLease;
 
-  async function syncOne(packId: string): Promise<void> {
-    const pack = await deps.packs.get(packId);
-    if (!pack) return;
+  async function syncOne(pack: SkillPack): Promise<void> {
     if (pack.syncMode === "tracked") {
       const head = await deps.fetcher.resolveRef(pack);
       if (pack.lastImport?.status === "ok" && head === pack.lastImport.commit) return;
-      await deps.reconcile(packId);
+      await deps.reconcile(pack.id);
     } else {
       const head = await deps.fetcher.resolveRef(pack);
       const available = pack.lastImport ? head !== pack.lastImport.commit : false;
       if (available !== Boolean(pack.updateAvailable)) {
-        await deps.packs.update(packId, { updateAvailable: available });
+        await deps.packs.update(pack.id, { updateAvailable: available });
       }
     }
   }
@@ -45,7 +44,11 @@ export function createSkillSyncEngine(deps: SkillSyncDeps): SkillSyncEngine {
   const syncPack = async (packId: string): Promise<boolean> => {
     for (;;) {
       const requested = (await deps.packs.get(packId))?.syncRequestId;
-      const ran = await leaderLease.hold(`skills:sync:pack:${packId}`, () => syncOne(packId).then(() => true));
+      const ran = await leaderLease.hold(`skills:sync:pack:${packId}`, async () => {
+        const pack = await deps.packs.get(packId);
+        if (pack) await syncOne(pack);
+        return true;
+      });
       if (ran !== true) return false;
       if ((await deps.packs.get(packId))?.syncRequestId === requested) return true;
     }
@@ -57,14 +60,15 @@ export function createSkillSyncEngine(deps: SkillSyncDeps): SkillSyncEngine {
   };
 
   async function syncAll(): Promise<void> {
-    for (const pack of await deps.packs.list()) {
-      try {
-        if (!(await syncPack(pack.id)))
-          console.log("%s", `[skill-sync] pack ${pack.id} skipped: another sync of it is running`);
-      } catch (e) {
-        console.error("%s", `[skill-sync] pack ${pack.id} failed:`, errMessage(e));
-      }
-    }
+    await claimThenBind(deps.packs.claimTenants, async () => {
+      for (const pack of await deps.packs.list())
+        await syncPack(pack.id).then(
+          (ran) => {
+            if (!ran) console.log("%s", `[skill-sync] pack ${pack.id} skipped: another sync of it is running`);
+          },
+          (e: unknown) => console.error("%s", `[skill-sync] pack ${pack.id} failed:`, errMessage(e)),
+        );
+    });
   }
 
   const tick = async (): Promise<void> => {

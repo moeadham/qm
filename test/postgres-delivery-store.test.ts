@@ -1,26 +1,18 @@
-import { test, before } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import {
-  backfillDeliverySourceCronIdBatch,
-  createPostgresDeliveryStore,
-} from "../src/delivery/postgres-delivery-store.ts";
+import { createPostgresDeliveryStore } from "../src/delivery/postgres-delivery-store.ts";
+import { currentTenant, withTenant } from "../src/tenants/context.ts";
+import type { Delivery } from "../src/types.ts";
 import {
   exerciseDeliveryExpiry,
   exerciseDeliveryExpiryRevive,
+  exerciseDeliveryFail,
+  exerciseDeliveryPosted,
   exerciseDeliveryStore,
 } from "./delivery-store-contract.ts";
 
 const URL = process.env.DATABASE_URL;
 const skip = URL ? false : "set DATABASE_URL (a Postgres) to run the Postgres delivery-store tests";
-
-before(async () => {
-  if (!URL) return;
-  const pg = (await import("pg")).default;
-  const p = new pg.Pool({ connectionString: URL });
-  await p.query("DROP TABLE IF EXISTS qm_schema_migrations CASCADE");
-  await p.query("DROP TABLE IF EXISTS deliveries CASCADE");
-  await p.end();
-});
 
 test("pg delivery store: idempotent enqueue, pending-by-type, ack, get", { skip }, async () => {
   await exerciseDeliveryStore(createPostgresDeliveryStore(URL!));
@@ -91,6 +83,36 @@ test(
   },
 );
 
+test("pg delivery store: one target's same-millisecond rows are claimed in creation order", { skip }, async (t) => {
+  const store = createPostgresDeliveryStore(URL!);
+  const enqueue = (i: number, text: string) =>
+    store.enqueue({ destination: { type: "webhook", target: `tie-${i}` }, text, idempotencyKey: `tie-${i}-${text}` });
+  for (let i = 0; i < 20; i += 2) await enqueue(i, "second");
+  await createPostgresDeliveryStore(URL!, { maxAgeMs: 0 }).claimDue("webhook", 60_000);
+  const now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  for (let i = 0; i < 20; i++) for (const text of ["first", "second"]) await enqueue(i, text);
+  t.mock.restoreAll();
+  const sent = new Map<string, string[]>();
+  const send = async (d: Delivery) => {
+    sent.set(d.destination.target, [...(sent.get(d.destination.target) ?? []), d.text]);
+    await store.ack(d.id, now);
+  };
+  const head = (i: number) =>
+    withTenant(currentTenant(), (tenant) => store.claimHead(tenant, "webhook", `tie-${i}`, 60_000));
+  for (let i = 0; i < 20; i++) if (i % 4 < 2) for (let h; (h = await head(i));) await send(h.delivery);
+  for (let rows; (rows = await store.claimDue("webhook", 60_000)).length;) for (const d of rows) await send(d);
+  assert.deepEqual(new Set([...sent.values()].map(String)), new Set(["first,second"]));
+});
+
+test(
+  "pg delivery store: a delivery is found by the message it posted, with the app its destination named",
+  { skip },
+  async () => {
+    await exerciseDeliveryPosted(createPostgresDeliveryStore(URL!));
+  },
+);
+
 test("pg delivery store: undelivered rows expire after the TTL instead of clogging the queue", { skip }, async () => {
   await exerciseDeliveryExpiry((opts) => createPostgresDeliveryStore(URL!, opts));
 });
@@ -99,96 +121,27 @@ test("pg delivery store: once-ever keys revive after a TTL drop instead of deadl
   await exerciseDeliveryExpiryRevive((opts) => createPostgresDeliveryStore(URL!, opts));
 });
 
+test("pg delivery store: a permanently refused row fails once and never revives", { skip }, async () => {
+  await exerciseDeliveryFail((opts) => createPostgresDeliveryStore(URL!, opts));
+});
+
 test(
-  "pg delivery store: source_cron_id is stamped at insert and the read path survives unstamped rows",
+  "pg delivery store: undelivered web rows beyond the oldest 200 still reach the transcript sweep",
   { skip },
   async () => {
-    const pg = (await import("pg")).default;
-    const p = new pg.Pool({ connectionString: URL });
-    try {
-      const store = createPostgresDeliveryStore(URL!);
-      const provenance = (cronId: string, sessionId: string) => ({
-        trigger: "cron",
-        surface: "cron",
-        fireKey: `agent:main:cron:${cronId}`,
-        sourceScopeId: "personal:U-carol",
-        sourceThreadRef: `agent:main:cron:${cronId}`,
-        sourceSessionId: sessionId,
+    const store = createPostgresDeliveryStore(URL!);
+    const ids = new Set<string>();
+    for (let i = 0; i < 205; i++) {
+      const queued = await store.enqueue({
+        destination: { type: "web", target: "web:backlog" },
+        text: `backlog ${i}`,
+        idempotencyKey: `web-backlog-${i}`,
       });
-      const stamped = await store.enqueue({
-        destination: { type: "principal", target: "U-alice" },
-        text: "stamped at insert",
-        idempotencyKey: "col:stamped",
-        provenance: provenance("col-a", "run-1"),
-      });
-      const plain = await store.enqueue({
-        destination: { type: "slack", target: "C-plain" },
-        text: "no provenance at all",
-        idempotencyKey: "col:plain",
-      });
-      const column = async (id: string) =>
-        (await p.query("SELECT source_cron_id FROM deliveries WHERE id = $1", [id])).rows[0]!.source_cron_id;
-      assert.equal(await column(stamped.id), "col-a");
-      assert.equal(await column(plain.id), null);
-
-      const unstamped = ["col:legacy-1", "col:legacy-2", "col:conversation"];
-      await store.enqueue({
-        destination: { type: "principal", target: "U-alice" },
-        text: "pre-migration row",
-        idempotencyKey: unstamped[0]!,
-        provenance: provenance("col-a", "run-2"),
-      });
-      await store.enqueue({
-        destination: { type: "principal", target: "U-alice" },
-        text: "pre-migration row, legacy thread shape",
-        idempotencyKey: unstamped[1]!,
-        provenance: { ...provenance("col-b", "run-3"), sourceThreadRef: "cron:col-b:slot" },
-      });
-      await store.enqueue({
-        destination: { type: "slack", target: "C-plain" },
-        text: "pre-migration row from a conversation",
-        idempotencyKey: unstamped[2]!,
-        provenance: { ...provenance("col-a", "run-4"), sourceThreadRef: "ch:C1:thread" },
-      });
-      await p.query("UPDATE deliveries SET source_cron_id = NULL WHERE idempotency_key = ANY($1)", [unstamped]);
-      const before = await store.sentRunCountsByCron(["col-a", "col-b"]);
-      assert.equal(before.get("col-a"), 2, "an unstamped row still counts through the regex fallback");
-      assert.equal(before.get("col-b"), 1);
-
-      const q = async (text: string, params?: unknown[]) =>
-        (await p.query(text, params)).rows as Record<string, unknown>[];
-      const columns = async () =>
-        (await q("SELECT idempotency_key, source_cron_id FROM deliveries WHERE idempotency_key = ANY($1)", [unstamped]))
-          .map((r) => [r.idempotency_key, r.source_cron_id])
-          .sort();
-      let batches = 0;
-      let updated = 0;
-      for (
-        let n = await backfillDeliverySourceCronIdBatch(q, 1);
-        n > 0;
-        n = await backfillDeliverySourceCronIdBatch(q, 1)
-      ) {
-        batches++;
-        updated += n;
-      }
-      assert.equal(updated, 2, "the backfill touches exactly the unstamped cron rows");
-      assert.equal(batches, 2, "the backfill works in bounded batches until nothing is left");
-      assert.deepEqual(
-        await columns(),
-        [
-          ["col:conversation", null],
-          ["col:legacy-1", "col-a"],
-          ["col:legacy-2", "col-b"],
-        ],
-        "the backfill derives the same values the insert path writes and leaves non-cron rows alone",
-      );
-      assert.deepEqual(
-        await store.sentRunCountsByCron(["col-a", "col-b"]),
-        before,
-        "backfilled rows count identically",
-      );
-    } finally {
-      await p.end();
+      ids.add(queued.id);
     }
+    assert.ok((await store.undeliveredTenants("web")).some((row) => row.tenantId === currentTenant()));
+    const listed = new Set((await store.pending("web")).map((row) => row.id));
+    for (const id of ids) assert.ok(listed.has(id));
+    for (const id of ids) await store.ack(id, Date.now());
   },
 );

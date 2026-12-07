@@ -1,7 +1,9 @@
 import { isMissingOrPlaceholder } from "../../chassis/src/env.ts";
 import { emailConfigured, readEmailConfig, senderAddress, type EmailConfig } from "../../chassis/src/email-config.ts";
-export { emailConfigured, senderAddress } from "../../chassis/src/email-config.ts";
+import { isSecureOrLoopbackUrl } from "../../chassis/src/http.ts";
 import { parsePasswordHash } from "./password.ts";
+
+export { emailConfigured, senderAddress } from "../../chassis/src/email-config.ts";
 
 export interface AuthConfig extends EmailConfig {
   issuer: string;
@@ -17,6 +19,7 @@ export interface AuthConfig extends EmailConfig {
   passwordUserProblems: readonly string[];
   passwordLimitPerEmail: number;
   passwordLimitPerIp: number;
+  emailSignIn: boolean;
   brandName: string;
   faviconSvg: string | undefined;
   sessionIdleS: number;
@@ -83,6 +86,7 @@ export function readConfig(env: NodeJS.ProcessEnv): AuthConfig {
     passwordLimitPerEmail: numberFrom(env.AUTH_PASSWORD_LIMIT_PER_EMAIL, 10),
     passwordLimitPerIp: numberFrom(env.AUTH_PASSWORD_LIMIT_PER_IP, 30),
     ...readEmailConfig(env),
+    emailSignIn: !/^(off|false|0|no)$/i.test(env.AUTH_EMAIL_SIGN_IN?.trim() ?? ""),
     brandName: env.AUTH_BRAND_NAME?.trim() || "qm",
     faviconSvg: env.AUTH_FAVICON_SVG?.trim() || undefined,
     sessionIdleS: numberFrom(env.AUTH_SESSION_IDLE_S, 30 * 86400),
@@ -145,7 +149,8 @@ function httpsUrlProblem(label: string, value: string, requireHttps: boolean): s
   } catch {
     return `${label} must be an absolute URL`;
   }
-  if (requireHttps && url.protocol !== "https:") return `${label} must be https in production`;
+  if (requireHttps && !isSecureOrLoopbackUrl(url.href))
+    return `${label} must be https in production unless it is a loopback address`;
   if (url.search || url.hash) return `${label} must not carry a query string or fragment`;
   return null;
 }

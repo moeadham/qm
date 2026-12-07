@@ -3,7 +3,7 @@ import { createServer } from "node:http";
 import test from "node:test";
 import type { AssistantMessage, Model } from "@earendil-works/pi-ai";
 import { stream } from "@earendil-works/pi-ai/api/openai-completions";
-import { providerTurnError } from "../src/harness/provider-error.ts";
+import { providerTurnError } from "../src/model/provider-error.ts";
 
 test("vendored pi-ai keeps a LiteLLM 429 budget_exceeded as structured providerError", async (t) => {
   const body = {
@@ -61,9 +61,11 @@ test("providerTurnError maps documented status, type and code without reading er
     }) as AssistantMessage;
   for (const [message, code, retryable] of [
     [failed({ status: 429, type: "budget_exceeded" }), "model_budget", false],
-    [failed({ status: 429, code: "insufficient_quota" }), "model_budget", false],
+    [failed({ status: 429, code: "insufficient_quota" }), "account", false],
     [failed({ status: 400, code: "context_length_exceeded" }), "context_too_long", false],
     [failed({ status: 401, type: "authentication_error" }), "auth", false],
+    [failed({ status: 400, code: "cyber_policy" }), "refusal", false],
+    [failed({ status: 402, type: "billing_error", code: "insufficient_credits" }), "account", false],
     [failed({ status: 429, type: "rate_limit_error" }), "rate_limit", true],
     [failed({ status: 404, type: "not_found_error" }), "not_found", false],
     [failed({ status: 404, code: "model_not_found" }), "not_found", false],
@@ -72,6 +74,7 @@ test("providerTurnError maps documented status, type and code without reading er
     [failed({ status: 529, type: "overloaded_error" }), "transient", true],
     [failed({ status: 503, type: "invalid_request_error" }), "transient", true],
     [failed(undefined, "refusal"), "refusal", false],
+    [failed(undefined, "content_filter"), "refusal", false],
     [failed(undefined), "unknown", true],
   ] as const) {
     const error = providerTurnError(message);

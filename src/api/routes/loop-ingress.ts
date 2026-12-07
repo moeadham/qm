@@ -1,8 +1,7 @@
-import { scopeId } from "../../types.ts";
 import { sendJson, readRawBody, PayloadTooLargeError } from "../http.ts";
-import { loadAdministrable } from "./loops.ts";
+import { forInboxLoopsPeople, inboxPreviewEnabled, loadAdministrable, requireSignOff } from "./loops.ts";
 import { isObj } from "./shared.ts";
-import type { ApiCtx, BaseCtx, Route } from "./route.ts";
+import { withActor, type ApiCtx, type BaseCtx, type Route } from "./route.ts";
 import type { LoopIngress, IngressSetup } from "../../loops/ingress.ts";
 import { errMessage } from "../../util/errors.ts";
 
@@ -15,7 +14,7 @@ function view(source: Omit<LoopIngress, "secret">, publicUrl?: string) {
 async function list(ctx: ApiCtx) {
   const loaded = await loadAdministrable(ctx);
   if (!loaded) return;
-  if (!(await ctx.deps.featureFlags?.enabled("inbox_loops", scopeId("personal", loaded.acting.actorId))))
+  if (!(await inboxPreviewEnabled(ctx.deps, loaded.acting.actorId)))
     return sendJson(ctx.res, 403, { error: "feature_disabled" });
   const ingress = ctx.deps.loopIngress;
   if (!ingress) return sendJson(ctx.res, 404, { error: "unavailable" });
@@ -28,15 +27,11 @@ async function list(ctx: ApiCtx) {
 async function change(ctx: ApiCtx) {
   const loaded = await loadAdministrable(ctx);
   if (!loaded) return;
-  if (!(await ctx.deps.featureFlags?.enabled("inbox_loops", scopeId("personal", loaded.acting.actorId))))
+  if (!(await inboxPreviewEnabled(ctx.deps, loaded.acting.actorId)))
     return sendJson(ctx.res, 403, { error: "feature_disabled" });
   const ingress = ctx.deps.loopIngress;
   if (!ingress) return sendJson(ctx.res, 404, { error: "unavailable" });
-  if (!loaded.acting.liveHuman)
-    return sendJson(ctx.res, 403, {
-      error: "human_required",
-      message: "Configuring event ingestion requires a live human actor",
-    });
+  if (!(await requireSignOff(ctx, `Change inbox sources for loop "${loaded.loop.name}"`, true))) return;
   if (loaded.loop.state === "archived") return sendJson(ctx.res, 409, { error: "archived" });
   if (!isObj(ctx.body)) return sendJson(ctx.res, 400, { error: "bad_request" });
   try {
@@ -65,14 +60,10 @@ async function change(ctx: ApiCtx) {
   }
 }
 
-async function receive(ctx: BaseCtx) {
-  if (!ctx.deps.loopIngress) {
-    ctx.req.resume();
-    return sendJson(ctx.res, 404, { error: "not_found" });
-  }
+async function receive(ctx: BaseCtx, sourceId: string) {
   try {
     const rawBody = await readRawBody(ctx.req);
-    const result = await ctx.deps.loopIngress.receive(ctx.params.id!, { headers: ctx.req.headers, rawBody });
+    const result = await ctx.deps.loopIngress.receive(sourceId, { headers: ctx.req.headers, rawBody });
     ctx.res.writeHead(result.status, { "content-type": "text/plain", "cache-control": "no-store" });
     ctx.res.end(result.body);
   } catch (error) {
@@ -82,11 +73,29 @@ async function receive(ctx: BaseCtx) {
 }
 
 export const loopIngressRoutes: ReadonlyArray<Route<ApiCtx>> = [
-  { method: "GET", path: "/v1/loops/:id/ingestion", auth: "source", handle: list },
-  { method: "POST", path: "/v1/loops/:id/ingestion", auth: "source", handle: change },
-  { method: "PATCH", path: "/v1/loops/:id/ingestion/:sourceId", auth: "source", handle: change },
+  ...withActor(
+    "query.principalId",
+    forInboxLoopsPeople([
+      { method: "GET", path: "/v1/loops/:id/ingestion", auth: "source", handle: list },
+      { method: "POST", path: "/v1/loops/:id/ingestion", auth: "source", handle: change },
+      { method: "PATCH", path: "/v1/loops/:id/ingestion/:sourceId", auth: "source", handle: change },
+    ]),
+  ),
 ];
 
 export const loopIngressRawRoutes: ReadonlyArray<Route<BaseCtx>> = [
-  { method: "POST", path: "/v1/loop-ingress/:id", auth: "public", handle: receive },
+  {
+    method: "POST",
+    path: "/v1/loop-ingress/gmail",
+    auth: "public",
+    tenant: "none",
+    handle: (ctx) => receive(ctx, "gmail"),
+  },
+  {
+    method: "POST",
+    path: "/v1/loop-ingress/:id",
+    auth: "public",
+    tenant: { by: "loop_ingress", key: (params) => params.id },
+    handle: (ctx) => receive(ctx, ctx.params.id!),
+  },
 ];

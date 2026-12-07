@@ -1,40 +1,53 @@
-import { swallow } from "../util/errors.ts";
+import { errMessage, swallow } from "../util/errors.ts";
 import { sleep } from "../util/async.ts";
-import type { SurfaceCoreClient, ToolCallView } from "./surface-core-client.ts";
-import type { GoalView } from "../runs/turn-stream.ts";
-import type { TurnRequest, TurnResult } from "../types.ts";
+import type { GoalNoticeView } from "./turn-presenters.ts";
+import type { Delivery, TurnRequest, TurnResult, WornPersona } from "../types.ts";
 import { GENERIC_FAILURE_TEXT } from "../../plugins/chassis/src/failure-copy.ts";
 
-class SurfaceTurnFailure extends Error {
+class TurnFailure extends Error {
   constructor(message: string, cause: unknown) {
     super(message, { cause });
   }
 }
 
 export function turnFailureText(err: unknown): string {
-  return err instanceof SurfaceTurnFailure ? err.message : GENERIC_FAILURE_TEXT;
-}
-
-export function createInFlightThreadMap(): {
-  set(threadRef: string, runId: string): void;
-  get(threadRef: string): string | undefined;
-  clear(threadRef: string, runId: string): void;
-} {
-  const byThread = new Map<string, string>();
-  return {
-    set: (threadRef, runId) => byThread.set(threadRef, runId),
-    get: (threadRef) => byThread.get(threadRef),
-    clear: (threadRef, runId) => {
-      if (byThread.get(threadRef) === runId) byThread.delete(threadRef);
-    },
-  };
+  return err instanceof TurnFailure ? err.message : GENERIC_FAILURE_TEXT;
 }
 
 export function hasRunDelivery(result: TurnResult): boolean {
   return result.status === "ok" || result.status === "refused" || result.status === "failed";
 }
 
-export type CoreTurnBody = Omit<TurnRequest, "surface">;
+export type CoreTurnBody = Omit<TurnRequest, "surface"> & { surface?: string };
+
+export function turnSurface(body: { surface?: string }): string {
+  return body.surface ?? "slack";
+}
+
+export function repliesOffSlack(body: { surface?: string; deliveryTarget?: string }): boolean {
+  return Boolean(body.deliveryTarget) && turnSurface(body) !== "slack";
+}
+
+export interface ToolCallView {
+  tool: string;
+  args: Record<string, unknown>;
+}
+
+export interface RunHooks {
+  onRunning?(): void;
+  onReplying?(): void;
+  onFirstBlock?(text: string, persona?: WornPersona): void;
+  onSurfacePosted?(): void;
+  onGoal?(goal: GoalNoticeView): void | Promise<void>;
+  onSnapshot?(text: string): void;
+  onToolCalls?(calls: ToolCallView[]): void;
+}
+
+export interface TurnCore {
+  submitTurn(body: CoreTurnBody): Promise<TurnResult>;
+  waitRun(runId: string, hooks?: RunHooks): Promise<TurnResult | null>;
+  ackRunDelivery(runId: string): Promise<void>;
+}
 
 export interface TurnHooks {
   deferDeliveryAck?: boolean;
@@ -42,27 +55,46 @@ export interface TurnHooks {
   onSteered?: (runId: string) => void | Promise<void>;
   onRunning?: () => void;
   onReplying?: () => void;
-  onFirstBlock?: (text: string) => void;
+  onFirstBlock?: (text: string, persona?: WornPersona) => void;
   onSurfacePosted?: () => void;
-  onGoal?: (goal: GoalView) => void;
+  onGoal?: (goal: GoalNoticeView) => void;
   onSnapshot?: (text: string) => void;
   onToolCalls?: (calls: ToolCallView[]) => void;
 }
 
 export interface TurnFlow {
   callCore(body: CoreTurnBody, hooks?: TurnHooks): Promise<TurnResult>;
-  followRun(runId: string, hooks?: TurnHooks): Promise<TurnResult>;
   inFlightRuns: { add(runId: string): void; delete(runId: string): void; has(runId: string): boolean };
-  inFlightRunByThread: ReturnType<typeof createInFlightThreadMap>;
   ackRunDelivery(runId: string): void;
 }
 
-const ACK_RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000];
+export interface FollowingTurnFlow extends TurnFlow {
+  followRun(runId: string, hooks?: TurnHooks): Promise<TurnResult>;
+}
 
-export function createTurnFlow(
-  core: Pick<SurfaceCoreClient, "submitTurn" | "waitRun" | "ackRunDelivery">,
-  label = "surface",
-): TurnFlow {
+const ACK_RETRY_DELAYS_MS = [2_000, 5_000, 15_000, 30_000];
+const RUN_RECOVERY_GRACE_MS = 15_000;
+
+export function drivenLive(request: Pick<TurnRequest, "liveReplies" | "approval">): boolean {
+  return request.liveReplies === true && !request.approval;
+}
+
+export function runDeliveryId(d: Pick<Delivery, "idempotencyKey">): string | undefined {
+  return d.idempotencyKey?.startsWith("run:") ? d.idempotencyKey.slice("run:".length) : undefined;
+}
+
+export function liveRunHoldsDelivery(
+  inFlightRuns: Pick<TurnFlow["inFlightRuns"], "has">,
+  d: Pick<Delivery, "idempotencyKey" | "createdAt">,
+): boolean {
+  const runId = runDeliveryId(d);
+  if (!runId) return false;
+  return (
+    inFlightRuns.has(runId) || (typeof d.createdAt === "number" && Date.now() - d.createdAt < RUN_RECOVERY_GRACE_MS)
+  );
+}
+
+export function createTurnFlow(core: TurnCore, label: string): FollowingTurnFlow {
   const inFlightRunPins = new Map<string, number>();
   const inFlightRuns = {
     add: (runId: string): void => void inFlightRunPins.set(runId, (inFlightRunPins.get(runId) ?? 0) + 1),
@@ -74,8 +106,6 @@ export function createTurnFlow(
     has: (runId: string): boolean => inFlightRunPins.has(runId),
   };
 
-  const inFlightRunByThread = createInFlightThreadMap();
-
   function ackRunDelivery(runId: string): void {
     void (async () => {
       for (let attempt = 0; ; attempt++) {
@@ -86,7 +116,7 @@ export function createTurnFlow(
           if (attempt >= ACK_RETRY_DELAYS_MS.length) {
             console.error(
               `[${label}] delivery ack failed for run ${runId} (giving up — the poller re-delivers unacked runs):`,
-              (err as Error).message,
+              errMessage(err),
             );
             return;
           }
@@ -99,12 +129,12 @@ export function createTurnFlow(
   function coreFailure(err: unknown): Error {
     swallow(`${label}: core call`, err);
     if ((err as { code?: string })?.code === "run_stalled") {
-      return new SurfaceTurnFailure(
+      return new TurnFailure(
         "this request is taking unusually long — I'm still on it and will post the result here as soon as it finishes",
         err,
       );
     }
-    return new SurfaceTurnFailure(GENERIC_FAILURE_TEXT, err);
+    return new TurnFailure(GENERIC_FAILURE_TEXT, err);
   }
 
   async function callCore(body: CoreTurnBody, hooks: TurnHooks = {}): Promise<TurnResult> {
@@ -158,8 +188,8 @@ export function createTurnFlow(
       inFlightRuns.delete(runId);
     }
     if (result) return result;
-    throw new SurfaceTurnFailure("the agent finished without producing a reply", undefined);
+    throw new TurnFailure("the agent finished without producing a reply", undefined);
   }
 
-  return { callCore, followRun, inFlightRuns, inFlightRunByThread, ackRunDelivery };
+  return { callCore, followRun, inFlightRuns, ackRunDelivery };
 }

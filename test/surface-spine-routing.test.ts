@@ -5,9 +5,11 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
 import { scopeId, type TurnRequest } from "../src/types.ts";
 import { testConfig } from "./support/test-config.ts";
+import { settle } from "./support/settle.ts";
+import { USER_ITEM_KINDS } from "../src/sessions/items.ts";
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
@@ -24,7 +26,7 @@ function mention(text: string, channel: string, root: string): TurnRequest {
     conversation: { kind: "channel", threadRef: `ch:${channel}:${root}`, channelRef: channel, audience: [actor] },
     deliveryTarget: `slack:${channel}:${root}`,
     text,
-    liveActor: true,
+    origin: { kind: "human" },
     async: true,
   };
 }
@@ -71,9 +73,9 @@ test("spine ON: react/edit/delete route through the SAME reach chokepoint to the
     assert.equal(reactD.destination.target, `${target}500.5`, "reacted in the current conversation");
 
     await built.app.turn(mention("!edit 501.5 the corrected line", channel, "501.5"));
-    const editD = await pollFor(built.deliveries, (d) => d.destination.editRef);
-    assert.ok(editD, "edit enqueued an editRef delivery");
-    assert.equal(editD.destination.editRef, "501.5");
+    const editD = await pollFor(built.deliveries, (d) => d.destination.edit);
+    assert.ok(editD, "edit enqueued an edit delivery");
+    assert.deepEqual(editD.destination.edit, { messageTs: "501.5" });
     assert.equal(editD.text, "the corrected line", "the edit carries the new text");
 
     await built.app.turn(mention("!delete 502.5", channel, "502.5"));
@@ -117,9 +119,12 @@ test("spine ON: an @mention engages a sub-conversation session that posts (no se
       "no per-container ambient session is created",
     );
 
-    const subEntries = await built.sessions.getEntries(sub!.id);
+    await settle(async () =>
+      (await built.sessions.getItems(sub!.id)).some((item) => item.kind === "AgentMessage" && item.variant === null),
+    );
+    const subItems = await built.sessions.getItems(sub!.id);
     assert.ok(
-      subEntries.some((e) => e.type === "assistant"),
+      subItems.some((item) => item.kind === "AgentMessage" && item.variant === null),
       "the sub-conversation session did the work + reply",
     );
   } finally {
@@ -188,10 +193,9 @@ test("a trigger turn (surfaceTools + triggerDestination, no deliveryTarget) post
       actor,
       conversation: { kind: "channel", threadRef: "ch:C7:700.7", channelRef: "C7", audience: [actor] },
       text: "!post the build passed",
-      triggered: true,
+      origin: { kind: "automation", destination: { type: "slack", target, audienceScopeId: scopeId("channel", "C7") } },
       surfaceTools: true,
       addressed: true,
-      triggerDestination: { type: "slack", target, audienceScopeId: scopeId("channel", "C7") },
       async: true,
     });
     assert.equal(res.status, "queued");
@@ -214,10 +218,12 @@ test("a monitor (addressed poll fire) that finishes silently is NOT nudged into 
       actor,
       conversation: { kind: "channel", threadRef: "ch:C8:800.8", channelRef: "C8", audience: [actor] },
       text: "!finish-silent",
-      triggered: true,
+      origin: {
+        kind: "automation",
+        destination: { type: "slack", target: "slack:C8:800.8", audienceScopeId: scopeId("channel", "C8") },
+      },
       surfaceTools: true,
       addressed: true,
-      triggerDestination: { type: "slack", target: "slack:C8:800.8", audienceScopeId: scopeId("channel", "C8") },
       async: false,
     });
     await sleep(300);
@@ -242,7 +248,7 @@ test("surfaceTools with NO resolvable destination falls back to the normal auto-
       actor: principal,
       conversation: { kind: "dm", threadRef: "dm:U9:x", audience: [principal] },
       text: "hello",
-      liveActor: true,
+      origin: { kind: "human" },
       surfaceTools: true,
       async: false,
     });
@@ -265,7 +271,7 @@ test("spine ON: an unprompted thread-follow ALSO routes to a sub-conversation wi
       conversation: { kind: "channel", threadRef: `ch:${channel}:${root}`, channelRef: channel, audience: [actor] },
       deliveryTarget: `slack:${channel}:${root}`,
       text: "!post following up",
-      unprompted: true,
+      origin: { kind: "ambient" },
       async: true,
     });
     const posted = await pollFor(
@@ -377,12 +383,9 @@ test("reply-or-decline nudge preserves the trigger image and environment", async
     assert.equal(request.images?.length, 1);
     assert.equal(request.images?.[0]?.mimeType, "image/png");
     assert.equal(request.images?.[0]?.dataBase64, image.toString("base64"));
-    assert.match(request.messages?.at(-1)?.content ?? "", /QA-IMAGE-ENVIRONMENT/);
-    const entries = await built.sessions.getEntries(session!.id);
-    assert.equal(
-      entries.filter((entry) => Array.isArray((entry.payload as { attachments?: unknown[] }).attachments)).length,
-      1,
-    );
+    assert.match(request.messages?.at(-1)?.content ?? "", /<environment>\nThis message is from @U1/);
+    const items = await built.sessions.getItems(session!.id);
+    assert.equal(items.filter((item) => Array.isArray(item.body.attachments)).length, 1);
   } finally {
     await built.runtime.stop();
   }
@@ -466,13 +469,72 @@ test("ambient (unaddressed) silence → no nudge (silence stays free)", async ()
       conversation: { kind: "channel", threadRef: `ch:C-amb:700.3`, channelRef: "C-amb", audience: [actor] },
       deliveryTarget: `C-amb:700.3`,
       text: "!silent",
-      unprompted: true,
+      origin: { kind: "ambient", live: true },
       async: false,
     });
     assert.equal(res.status, "silent", "an unaddressed silent turn stays silent, no nudge");
     await sleep(300);
     const all = (await built.deliveries.pending("slack")) as any[];
     assert.equal(all.filter((d) => d.text === "nudged reply").length, 0, "no nudge on an unaddressed turn");
+  } finally {
+    await built.runtime.stop();
+  }
+});
+
+function threadFollow(text: string, channel: string, root: string, live: boolean): TurnRequest {
+  return {
+    surface: "slack",
+    actor,
+    conversation: { kind: "channel", threadRef: `ch:${channel}:${root}`, channelRef: channel, audience: [actor] },
+    deliveryTarget: `slack:${channel}:${root}`,
+    text,
+    origin: { kind: "ambient", entryTs: root, ...(live ? { live: true } : {}) },
+    async: true,
+  };
+}
+
+test("a person's thread follow-up answered in plain text → one nudge → the agent posts", async () => {
+  const built = freshApp();
+  built.runtime.start();
+  try {
+    await built.app.turn(threadFollow("what's with 'someone'? could you add links?", "C-live", "720.1", true));
+    const posted = await pollFor(built.deliveries, (d) => d.text === "nudged reply");
+    assert.ok(posted, "the plain-text answer was not dropped: the agent posted after the nudge");
+    assert.equal(posted.destination.target, "slack:C-live:720.1", "posted in the follow-up's thread");
+    await sleep(300);
+    const all = (await built.deliveries.pending("slack")) as any[];
+    assert.equal(all.length, 1, "only the deliberate post goes out; the first plain text is not auto-posted");
+  } finally {
+    await built.runtime.stop();
+  }
+});
+
+test("a person's thread follow-up still in plain text after the nudge → nothing is auto-posted", async () => {
+  const built = freshApp();
+  built.runtime.start();
+  try {
+    await built.app.turn({ ...threadFollow("!shed", "C-live2", "720.2", true), async: false });
+    const session = await built.sessions.getByThread("ch:C-live2:720.2");
+    const requests = await built.sessions.listLlmRequests(session!.id);
+    assert.equal(requests.filter((r) => r.model === "mock").length, 2, "exactly one nudge model call");
+    await sleep(300);
+    assert.equal((await built.deliveries.pending("slack")).length, 0, "an unaddressed follow-up is never force-posted");
+  } finally {
+    await built.runtime.stop();
+  }
+});
+
+test("a bot's thread follow-up answered in plain text → no nudge", async () => {
+  const built = freshApp();
+  built.runtime.start();
+  try {
+    const res = await built.app.turn({ ...threadFollow("is the build green?", "C-bot", "720.3", false), async: false });
+    assert.equal(res.status, "silent");
+    const session = await built.sessions.getByThread("ch:C-bot:720.3");
+    const requests = await built.sessions.listLlmRequests(session!.id);
+    assert.equal(requests.filter((r) => r.model === "mock").length, 1, "no nudge model call");
+    await sleep(300);
+    assert.equal((await built.deliveries.pending("slack")).length, 0);
   } finally {
     await built.runtime.stop();
   }
@@ -490,7 +552,7 @@ test("post broadcast:true posts at the channel top level, not in the current thr
       conversation: { kind: "channel", threadRef: `ch:${channel}:${root}`, channelRef: channel, audience: [actor] },
       deliveryTarget: `slack:${channel}:${root}`,
       text: `!broadcast ahoy channel`,
-      liveActor: true,
+      origin: { kind: "human" },
       async: true,
     });
     const posted = await pollFor(built.deliveries, (d) => d.text === "ahoy channel");
@@ -501,25 +563,33 @@ test("post broadcast:true posts at the channel top level, not in the current thr
   }
 });
 
-test("post with an explicit ts to the current channel targets exactly <channel>:<ts>", async () => {
+test("post with an explicit ts targets the thread that message belongs to", async () => {
   const built = freshApp();
   built.runtime.start();
   try {
     const channel = "C-top";
     const root = "800.1";
-    const ts = "800.5";
-    await built.app.turn({
-      surface: "slack",
-      actor,
-      conversation: { kind: "channel", threadRef: `ch:${channel}:${root}`, channelRef: channel, audience: [actor] },
-      deliveryTarget: `${channel}:${root}`,
-      text: `!postthread ${ts} threaded reply`,
-      liveActor: true,
-      async: true,
-    });
-    const posted = await pollFor(built.deliveries, (d) => d.text === "threaded reply");
-    assert.ok(posted, "the threaded post landed");
-    assert.equal(posted.destination.target, `${channel}:${ts}`, "explicit ts replaces only the thread segment");
+    await built.surfaceCache.ingest([
+      { container: channel, ts: "800.5", sub: root, text: "a reply in the thread" },
+      { container: channel, ts: "800.7", sub: root, text: "a deleted reply", deleted: true },
+    ]);
+    for (const [ts, thread] of [
+      ["800.5", root],
+      ["800.7", root],
+      ["900.1", "900.1"],
+    ]) {
+      await built.app.turn({
+        surface: "slack",
+        actor,
+        conversation: { kind: "channel", threadRef: `ch:${channel}:${root}`, channelRef: channel, audience: [actor] },
+        deliveryTarget: `${channel}:${root}`,
+        text: `!postthread ${ts} under ${ts}`,
+        origin: { kind: "human" },
+        async: true,
+      });
+      const posted = await pollFor(built.deliveries, (d) => d.text === `under ${ts}`);
+      assert.equal(posted?.destination.target, `${channel}:${thread}`);
+    }
   } finally {
     await built.runtime.stop();
   }
@@ -543,7 +613,7 @@ test("reach to a named channel resolves it, posts at that channel's top level, a
       },
       deliveryTarget: `${channel}:${root}`,
       text: `!reachchan ${channel} elsewhere`,
-      liveActor: true,
+      origin: { kind: "human" },
       async: true,
     });
     assert.equal(res.status, "queued");
@@ -568,14 +638,14 @@ test('Door 2: an addressed @mention opens the sub-conversation with a <wake reas
     assert.equal(posted.text, "ahoy");
 
     const sub = await built.sessions.getByThread(`ch:${channel}:${root}`);
-    const entries = await built.sessions.getEntries(sub!.id);
-    const userText = String((entries.find((e) => e.type === "user")?.payload as any)?.text ?? "");
+    const items = await built.sessions.getItems(sub!.id);
+    const userText = items.find((item) => USER_ITEM_KINDS.includes(item.kind))?.text ?? "";
     assert.match(userText, /^<wake reason="addressed"/, "the addressed turn opens with a wake envelope");
-    assert.match(
-      userText,
-      /<addressed-messages[^>]*>[\s\S]*!post ahoy[\s\S]*<\/addressed-messages>/,
-      "the trigger rides the addressed block",
-    );
+    assert.match(userText, /<addressed-messages[^>]*>\s*<message [^>]*from="human"[^>]*>!post ahoy</);
+    await built.app.turn({ ...mention("!post beep", channel, "700.2"), botActor: true });
+    await pollFor(built.deliveries, (d) => d.destination.target === `slack:${channel}:700.2`);
+    const botItems = await built.sessions.getItems((await built.sessions.getByThread(`ch:${channel}:700.2`))!.id);
+    assert.ok(botItems.some((item) => /<addressed-messages[^>]*>\s*<message [^>]*from="bot"/.test(item.text ?? "")));
   } finally {
     await built.runtime.stop();
   }
@@ -593,7 +663,7 @@ test("Door 2: an unprompted thread-follow is NOT envelope-wrapped (its detection
       conversation: { kind: "channel", threadRef: `ch:${channel}:${root}`, channelRef: channel, audience: [actor] },
       deliveryTarget: `slack:${channel}:${root}`,
       text: "!post following up",
-      unprompted: true,
+      origin: { kind: "ambient" },
       async: true,
     });
     assert.equal(res.status, "queued");
@@ -603,8 +673,8 @@ test("Door 2: an unprompted thread-follow is NOT envelope-wrapped (its detection
     );
     assert.ok(posted, "the thread-follow still routes + posts");
     const sub = await built.sessions.getByThread(`ch:${channel}:${root}`);
-    const entries = await built.sessions.getEntries(sub!.id);
-    const userText = String((entries.find((e) => e.type === "user")?.payload as any)?.text ?? "");
+    const items = await built.sessions.getItems(sub!.id);
+    const userText = items.find((item) => USER_ITEM_KINDS.includes(item.kind))?.text ?? "";
     assert.doesNotMatch(
       userText,
       /^<wake/,
@@ -625,6 +695,30 @@ for (const command of ["!finish-silent-approval", "!finish-silent-paused"]) {
   });
 }
 
+test("addressed channel turn paused on approval → the approval card reaches the requester, no nudge", async () => {
+  const built = freshApp();
+  built.runtime.start();
+  try {
+    await built.app.turn(mention("!paused-approval-quiet rm -rf /tmp/x", "C-paused", "720.1"));
+    const deadline = Date.now() + 5_000;
+    let card: any;
+    while (!card && Date.now() < deadline) {
+      card = ((await built.deliveries.pending("principal")) as any[]).find((d) => d.destination.commandApprovalId);
+      if (!card) await sleep(50);
+    }
+    assert.ok(card, "the approval card is enqueued for the requester");
+    assert.equal(card.destination.target, "U1");
+    const session = await built.sessions.getByThread("ch:C-paused:720.1");
+    const requests = await built.sessions.listLlmRequests(session!.id);
+    assert.ok(
+      !requests.some((r) => JSON.stringify(r.promptEnvelope).includes("[system] You were addressed directly")),
+      "a turn waiting on approval is not nudged into a forced reply",
+    );
+  } finally {
+    await built.runtime.stop();
+  }
+});
+
 test("a shared web project turn answers with its final text, not surface tools", async () => {
   const built = freshApp();
   built.runtime.start();
@@ -637,7 +731,7 @@ test("a shared web project turn answers with its final text, not surface tools",
       actor,
       conversation: { kind: "group", threadRef: `web:U1:${crypto.randomUUID()}`, channelRef: ref, audience: [actor] },
       text: "hello project",
-      liveActor: true,
+      origin: { kind: "human" },
     });
     assert.equal(result.status, "ok", result.reason);
     assert.ok(result.reply, "the final text is the reply");

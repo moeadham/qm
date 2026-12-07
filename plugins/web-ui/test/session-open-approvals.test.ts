@@ -1,16 +1,16 @@
+import { item } from "./item-fixture.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { CoreSession } from "../src/core-bridge.ts";
 import { harness, SESSION } from "./deep-link-boot-fixture.ts";
 
-const entries = [{ seq: 1, type: "user", createdAt: Date.now(), payload: { text: "please run the deploy" } }];
+const items = [item("UserMessage", { seq: 1, createdAt: Date.now(), text: "please run the deploy" })];
 const approval = { requestId: "a1", command: "deploy --prod", reason: "requires approval" };
 const OTHER = { ...SESSION, id: "sess-other", threadRef: "web:tester:other", title: "Other chat" } as CoreSession;
 
-const cards = (): number => document.querySelectorAll(".approval-btn").length;
+const cards = (): number => document.querySelectorAll(".ac-card").length;
 const chatText = (): string => document.querySelector(".main")?.textContent ?? "";
 
-// Opening must not wait on the held approvals request.
 function promptly<T>(opening: Promise<T>): Promise<T> {
   const stalled = new Promise<never>((_, reject) =>
     setTimeout(() => reject(new Error("opening the chat waited for its approvals")), 3000),
@@ -24,14 +24,13 @@ async function until(check: () => boolean): Promise<void> {
 }
 
 test("a chat draws its transcript before its approvals arrive, then shows the card", async () => {
-  const h = await harness({ path: "/s/sess-deep", entries, holdApprovals: true, approvals: () => [approval] });
+  const h = await harness({ path: "/s/sess-deep", items, holdApprovals: true, approvals: () => [approval] });
   try {
     await promptly(h.boot());
     const conv = h.visibleConversation();
     assert.equal(conv.state.sessionId, SESSION.id);
     assert.match(chatText(), /please run the deploy/, "the transcript is drawn while approvals are in flight");
     assert.equal(cards(), 0);
-    assert.equal(conv.hasUnresolvedApproval(), false, "nothing blocks the composer until an approval arrives");
 
     h.releaseApprovals();
     await until(() => cards() > 0);
@@ -40,7 +39,6 @@ test("a chat draws its transcript before its approvals arrive, then shows the ca
       conv.activePendingApprovals().map((a) => a.requestId),
       ["a1"],
     );
-    assert.equal(conv.hasUnresolvedApproval(), true, "a blocking approval locks the composer");
   } finally {
     await h.close();
   }
@@ -71,14 +69,14 @@ test("a transcript refresh that fails while approvals load doesn't lose the card
 test("approvals arriving mid-refresh wait for it instead of discarding its transcript", async () => {
   let refreshHeld: Promise<void> | null = null;
   let releaseRefresh = (): void => {};
-  const reply = { seq: 2, type: "assistant", createdAt: Date.now(), payload: { text: "deployed to prod" } };
+  const reply = item("AgentMessage", { seq: 2, createdAt: Date.now(), text: "deployed to prod" });
   const h = await harness({
     path: "/s/sess-deep",
     holdApprovals: true,
     approvals: () => [approval],
     api: (path) =>
       refreshHeld && path === `/api/sessions/${SESSION.id}`
-        ? refreshHeld.then(() => Response.json({ session: SESSION, entries: [reply] }))
+        ? refreshHeld.then(() => Response.json({ session: SESSION, items: [reply] }))
         : undefined,
   });
   try {
@@ -112,7 +110,7 @@ test("approvals that land after switching chats stay out of the new chat", async
     listSessions: [SESSION, OTHER],
     approvals: (id) => (id === SESSION.id ? [approval] : []),
     api: (path) =>
-      path.startsWith(`/api/sessions/${OTHER.id}?`) ? Response.json({ session: OTHER, entries: [] }) : undefined,
+      path.startsWith(`/api/sessions/${OTHER.id}?`) ? Response.json({ session: OTHER, items: [] }) : undefined,
   });
   try {
     const booted = h.boot();
@@ -129,7 +127,6 @@ test("approvals that land after switching chats stay out of the new chat", async
     assert.equal(conv.state.sessionId, OTHER.id);
     assert.equal(cards(), 0);
     assert.deepEqual(conv.activePendingApprovals(), []);
-    assert.equal(conv.hasUnresolvedApproval(), false);
   } finally {
     await h.close();
   }

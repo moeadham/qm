@@ -2,7 +2,7 @@ import { SocketModeClient } from "@slack/socket-mode";
 import type { Receiver, ReceiverEvent, App as BoltApp } from "@slack/bolt";
 import { errMessage } from "../util/errors.ts";
 import { parseLogLevel } from "./payloads.ts";
-import type { EnvelopeStaging } from "../surfaces/envelope-staging.ts";
+import type { EnvelopeStaging } from "./envelope-staging.ts";
 
 const ACK_CAP_MS = 2_500;
 
@@ -130,7 +130,10 @@ export function createDeferredAckReceiver(opts: DeferredAckReceiverOptions): Rec
   const client = new SocketModeClient({
     appToken: opts.appToken,
     logLevel: parseLogLevel(opts.logLevel),
-    ...(opts.slackApiUrl ? { clientOptions: { slackApiUrl: opts.slackApiUrl } } : {}),
+    clientOptions: {
+      attachOriginalToWebAPIRequestError: false,
+      ...(opts.slackApiUrl ? { slackApiUrl: opts.slackApiUrl } : {}),
+    },
   });
   let app: BoltApp | undefined;
 

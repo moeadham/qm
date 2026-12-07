@@ -1,12 +1,12 @@
 import { createHmac, scrypt } from "node:crypto";
 import { reportFailure } from "../util/errors.ts";
-import { probeModel } from "../harness/pi-harness.ts";
 import { ProviderTurnError, type ProviderErrorCode } from "../core/turn-error.ts";
 import { embeddingModelFromDefinition, modelFromOverlay } from "./pi-models.ts";
 import { isEmbeddingModel, type RegisteredModel } from "./model-overlay.ts";
 import { createMemoryEmbedder } from "./embeddings.ts";
 import type { ModelCredentialStore } from "./model-credential-store.ts";
-import { GatewayModelUnavailableError, type ModelGatewayTransportConfig } from "./provider-endpoints.ts";
+import { gatewayKey, ModelUnavailableError, type ModelGatewayTransportConfig } from "./provider-endpoints.ts";
+import { probeModel } from "./model-runtime.ts";
 
 export class ModelVerificationError extends Error {
   readonly code: string;
@@ -33,6 +33,7 @@ const VERIFICATION_FAILURES: Record<string, string> = {
 
 const VERIFICATION_CODES: Record<ProviderErrorCode, keyof typeof VERIFICATION_FAILURES> = {
   auth: "access_denied",
+  account: "quota_or_rate_limit",
   model_budget: "quota_or_rate_limit",
   rate_limit: "quota_or_rate_limit",
   not_found: "model_unavailable",
@@ -44,12 +45,11 @@ const VERIFICATION_CODES: Record<ProviderErrorCode, keyof typeof VERIFICATION_FA
   unknown: "provider_failure",
 };
 
-/** Maps a probe failure from structured signals only: ProviderTurnError.code or an abort/timeout error's name. */
 export function verificationFailure(error: unknown): ModelVerificationError {
   if (error instanceof ModelVerificationError) return error;
   let code = "provider_failure";
   if (error instanceof Error && (error.name === "AbortError" || error.name === "TimeoutError")) code = "timeout";
-  else if (error instanceof GatewayModelUnavailableError) code = "model_unavailable";
+  else if (error instanceof ModelUnavailableError) code = "model_unavailable";
   else if (error instanceof ProviderTurnError) code = VERIFICATION_CODES[error.code];
   reportFailure("model verification", error);
   return new ModelVerificationError(code, VERIFICATION_FAILURES[code]!, { cause: error });
@@ -90,7 +90,7 @@ export function createModelVerifier(input: {
         "The model template is unavailable. Choose another template.",
       );
     const gateway = !isEmbeddingModel(spec) && input.modelGateway?.models[spec.id] ? input.modelGateway : undefined;
-    const key = gateway?.apiKey ?? (await input.credentials.resolve(spec.provider));
+    const key = (gateway && gatewayKey(gateway)) ?? (await input.credentials.resolve(spec.provider));
     if (!key)
       throw new ModelVerificationError(
         "missing_credential",

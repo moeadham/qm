@@ -1,9 +1,10 @@
 import { JSDOM, type ConstructorOptions } from "jsdom";
-import { createServer, type PluginOption, type ViteDevServer } from "vite";
+import type { PluginOption } from "vite";
+import { testViteServer, type TestViteServer } from "./vite-server.ts";
 
 export interface BrowserEnv {
   dom: JSDOM;
-  vite: ViteDevServer;
+  vite: TestViteServer;
   close: () => Promise<void>;
 }
 
@@ -25,6 +26,7 @@ export async function browserEnv(
   });
   dom.window.HTMLElement.prototype.getAnimations = () => [];
   dom.window.HTMLElement.prototype.scrollIntoView = () => {};
+  dom.window.HTMLElement.prototype.scrollTo = () => {};
   const timers = new Set<ReturnType<typeof setTimeout>>();
   const realSetTimeout = globalThis.setTimeout;
   const realSetInterval = globalThis.setInterval;
@@ -39,6 +41,7 @@ export async function browserEnv(
     navigator: dom.window.navigator,
     HTMLElement: dom.window.HTMLElement,
     HTMLAnchorElement: dom.window.HTMLAnchorElement,
+    HTMLDetailsElement: dom.window.HTMLDetailsElement,
     Element: dom.window.Element,
     Node: dom.window.Node,
     Event: dom.window.Event,
@@ -51,6 +54,17 @@ export async function browserEnv(
     getComputedStyle: dom.window.getComputedStyle.bind(dom.window),
     ResizeObserver: class {
       observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+    IntersectionObserver: class {
+      readonly inView: IntersectionObserverCallback;
+      constructor(inView: IntersectionObserverCallback) {
+        this.inView = inView;
+      }
+      observe(target: Element) {
+        this.inView([{ isIntersecting: true, target } as IntersectionObserverEntry], this as never);
+      }
       unobserve() {}
       disconnect() {}
     },
@@ -75,11 +89,9 @@ export async function browserEnv(
     }
     dom.window.close();
   };
-  let vite: ViteDevServer;
+  let vite: TestViteServer;
   try {
-    vite = await createServer({
-      server: { middlewareMode: true, hmr: false, ws: false },
-      appType: "custom",
+    vite = await testViteServer({
       plugins: options.plugins,
     });
   } catch (error) {

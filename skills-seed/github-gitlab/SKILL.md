@@ -23,6 +23,10 @@ a write, ask. Do not infer permission from a login merely being present on the c
 - **Personal login:** use the authorized `gh`, `glab`, or Git login. Check the active
   provider account (for example, `gh api user --jq .login`) and the Git transport's auth
   configuration; a CLI API identity alone does not prove which account Git will use.
+- **Personal saved token** (a handle whose credentials line says `git proxy`):
+  select that handle in `execute.credentials` and use it as `<slug>` in the core-hosted
+  remote from the `use-shared-credential` skill. Core adds the token on the wire. Never
+  put a token in a remote URL, `git config`, or a credential helper.
 - **Shared org credential:** if listed in the prompt, select its slug and use the
   core-hosted smart HTTP remote in the `use-shared-credential` skill. This uses
   the configured shared account, even when a personal OAuth connector is live.
@@ -133,13 +137,14 @@ Do not suppress a nonzero exit or print a success marker after it. Keep `set -e`
 
 Success means the checks observed for the expected head passed, not permission to
 merge. Re-read checks and review threads immediately before merging. Wait for async
-reviewers on that exact head; resolve findings and obtain a fresh-context adversarial
-review. After any push or head change, discard old success/review evidence and repeat.
+reviewers on that exact head; resolve findings and complete any review the repo
+requires. After any push or head change, discard old success/review evidence and repeat.
 Only merge when all gates pass, with GitHub's atomic head guard:
 
 ```bash
 gh pr merge NUMBER --repo OWNER/REPO --squash --match-head-commit REVIEWED_HEAD_SHA
 ```
 
-Never use auto-merge or bypass repository gates. This helper does not retry GitLab
-commands or change their authentication behavior.
+On a branch that requires a merge queue, this queues the PR; it is merged only once
+GitHub shows it as merged. Never use auto-merge or bypass repository gates. This
+helper does not retry GitLab commands or change their authentication behavior.

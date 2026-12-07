@@ -10,7 +10,7 @@ import type { DiscordApi, DiscordButton, DiscordSelect } from "./api.ts";
 import { CODEX_SUBSCRIPTION_PROVIDER } from "../model/pi-models.ts";
 import { threadRefForChannel } from "./bot.ts";
 import type { DiscordCoreClient, ModelMenu } from "./core.ts";
-import { safeClip } from "../surfaces/safe-cut.ts";
+import { safeClip } from "../slack/safe-cut.ts";
 import { sleep } from "../util/async.ts";
 
 const CHOICE_LIMIT = 25;
@@ -35,28 +35,22 @@ const PROVIDER_LABELS: Record<string, string> = {
   "qm:gateway": "Gateway",
 };
 
-function modelGroup(menu: ModelMenu, harnessId: string, modelId: string): { key: string; label: string } {
-  if (harnessId === "claude") return { key: "claude", label: "Claude" };
+function modelGroup(menu: ModelMenu, modelId: string): { key: string; label: string } {
   const provider = String((menu.modelCatalog[modelId] as { provider?: unknown } | undefined)?.provider ?? "other");
   if (provider === CODEX_SUBSCRIPTION_PROVIDER || modelId.startsWith("codex/"))
     return { key: "codex", label: "Codex (ChatGPT subscription)" };
-  return { key: `${harnessId}~${provider}`, label: PROVIDER_LABELS[provider] ?? provider };
+  return { key: provider, label: PROVIDER_LABELS[provider] ?? provider };
 }
 
 function modelGroups(menu: ModelMenu) {
-  const groups = new Map<string, { label: string; models: Array<{ harnessId: string; modelId: string }> }>();
-  for (const harnessId of menu.approvedHarnesses)
-    for (const modelId of menu.modelsByHarness[harnessId] ?? []) {
-      if (`${harnessId}:${modelId}`.length > CHOICE_TEXT_LIMIT) continue;
-      const { key, label } = modelGroup(menu, harnessId, modelId);
-      const group = groups.get(key) ?? { label, models: [] };
-      group.models.push({ harnessId, modelId });
-      groups.set(key, group);
-    }
-  const labels = [...groups.values()].map((g) => g.label);
-  for (const [key, group] of groups)
-    if (labels.filter((label) => label === group.label).length > 1)
-      group.label = `${group.label} (${key.split("~")[0]})`;
+  const groups = new Map<string, { label: string; models: string[] }>();
+  for (const modelId of menu.models) {
+    if (modelId.length > CHOICE_TEXT_LIMIT) continue;
+    const { key, label } = modelGroup(menu, modelId);
+    const group = groups.get(key) ?? { label, models: [] };
+    group.models.push(modelId);
+    groups.set(key, group);
+  }
   return groups;
 }
 
@@ -83,7 +77,7 @@ async function modelPicker(
   if (!found) return MODEL_AFTER_FIRST_MESSAGE;
   const { menu, session, current, skipped } = found;
   const groups = modelGroups(menu);
-  const currentGroup = modelGroup(menu, current.harnessId, current.modelId);
+  const currentGroup = modelGroup(menu, current.modelId);
   const pinNote = skipped ? ` (default — **${skipped.modelId}** isn't available right now)` : "";
   const header = `⚙️ **Model for this conversation**\nCurrent: **${plainLabel(menu, current.modelId)}** · ${currentGroup.label}${session.runtime ? pinNote : " (default)"}`;
   if (!groups.size) return NO_MODELS;
@@ -115,10 +109,10 @@ async function modelPicker(
     select: {
       id: "qm:model:pick",
       placeholder: `Choose a ${group.label} model…`,
-      options: shown.slice(0, CHOICE_LIMIT).map((m) => ({
-        label: safeClip(plainLabel(menu, m.modelId), CHOICE_TEXT_LIMIT),
-        value: `${m.harnessId}:${m.modelId}`,
-        ...(m.harnessId === current.harnessId && m.modelId === current.modelId ? { selected: true } : {}),
+      options: shown.slice(0, CHOICE_LIMIT).map((modelId) => ({
+        label: safeClip(plainLabel(menu, modelId), CHOICE_TEXT_LIMIT),
+        value: modelId,
+        ...(modelId === current.modelId ? { selected: true } : {}),
       })),
     },
     buttons: [{ id: "qm:model:back", label: "Back", style: "secondary" }, CANCEL_BUTTON],
@@ -156,12 +150,6 @@ async function handleModelPicker(
   }
 }
 
-function modelLabel(menu: ModelMenu, harnessId: string, modelId: string): string {
-  const meta = menu.modelCatalog[modelId];
-  const label = meta?.label ?? meta?.name ?? modelId;
-  return menu.approvedHarnesses.length > 1 ? `${label} · ${harnessId}` : label;
-}
-
 async function modelAnswer(
   core: DiscordCoreClient,
   api: DiscordApi,
@@ -178,13 +166,13 @@ async function modelAnswer(
   const result = await core.setModel(principal, threadRef, query.trim());
   if (result.ok)
     return result.choice
-      ? `Done. This conversation now uses **${modelLabel(menu, result.choice.harnessId, result.choice.modelId)}**.`
+      ? `Done. This conversation now uses **${plainLabel(menu, result.choice.modelId)}**.`
       : "Done. This conversation uses the default model again.";
   if (result.error === "model_unavailable")
     return `I don't have a model called "${safeClip(query, 80)}" for you here. Start typing in \`/qm model name:\` to see your options.`;
   if (result.error === "model_ambiguous")
     return `"${safeClip(query, 80)}" matches more than one model: ${(result.candidates ?? [])
-      .map((c) => `\`${c.harnessId}:${c.modelId}\``)
+      .map((c) => `\`${c}\``)
       .join(", ")}. Pick one of those.`;
   if (result.error === "no_session") return MODEL_AFTER_FIRST_MESSAGE;
   if (result.error === "runtime_unavailable") return "Model selection isn't available on this QM.";
@@ -207,12 +195,7 @@ async function modelSuggestions(
   const wanted = typed.trim().toLowerCase();
   const options = [
     { name: "Default (inherit the usual model)", value: "default" },
-    ...menu.approvedHarnesses.flatMap((harnessId) =>
-      (menu.modelsByHarness[harnessId] ?? []).map((modelId) => ({
-        name: modelLabel(menu, harnessId, modelId),
-        value: `${harnessId}:${modelId}`,
-      })),
-    ),
+    ...menu.models.map((modelId) => ({ name: plainLabel(menu, modelId), value: modelId })),
   ];
   return options
     .filter((o) => !wanted || o.name.toLowerCase().includes(wanted) || o.value.toLowerCase().includes(wanted))
@@ -283,7 +266,7 @@ async function answer(
     if (!linked) return "Link your Discord account first with `/qm link`.";
     const threadRef = channelId ? threadRefForChannel(await api.channel(channelId)) : undefined;
     if (!threadRef) return "Run `/qm stop` in my DM or in a thread I'm working in.";
-    return (await core.stopConversation(threadRef)) ? "Stopped." : "Nothing is running here.";
+    return (await core.stopConversation(threadRef, linked)) ? "Stopped." : "Nothing is running here.";
   }
   return "Unknown command.";
 }

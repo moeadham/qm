@@ -1,5 +1,5 @@
-import { buildContextWindow, type RecentMessage } from "../surfaces/conversation.ts";
-import type { SurfaceContextRequest } from "../types.ts";
+import { buildContextWindow, type RecentMessage } from "../slack/conversation.ts";
+import type { SurfaceContextRequest } from "../reach/reach.ts";
 import { errMessage } from "../util/errors.ts";
 import {
   discordDisplayName,
@@ -47,20 +47,12 @@ export function createDiscordContextFulfiller(deps: {
       candidates.slice(0, 1),
       (bytes) => core.stageBlob(bytes),
       discordDisplayName(message.author),
+      channelId,
       deps.fetchImpl,
     );
     const got = attachments[0];
     if (!got) return { error: issues[0] ?? "I couldn't read that file" };
-    return {
-      messages: [],
-      file: {
-        blobId: got.blobId,
-        name: got.name,
-        mimetype: got.mimetype,
-        sizeBytes: got.sizeBytes,
-        ...(got.author ? { author: got.author } : {}),
-      },
-    };
+    return { messages: [], attachments: [got] };
   }
 
   return async (request) => {

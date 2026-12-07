@@ -1,36 +1,30 @@
 import "./support/auto-fake-sprites.ts";
 import assert from "node:assert/strict";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { mock, test } from "node:test";
-import * as piHarness from "../src/harness/pi-harness.ts";
-import * as mockHarness from "../src/harness/mock-harness.ts";
-import type { HarnessTurnInput } from "../src/harness/harness.ts";
+import * as agentRun from "../src/agent/agent-run.ts";
+import * as mockAgent from "./support/mock-agent.ts";
+import type { AgentTurnInput } from "../src/agent/agent.ts";
 import { resolveModel } from "../src/model/pi-models.ts";
 import { testConfig } from "./support/test-config.ts";
 
-const turns: HarnessTurnInput[] = [];
-let piOptions: Parameters<typeof piHarness.createPiHarness>[0];
-function observedPiHarness(opts: Parameters<typeof piHarness.createPiHarness>[0]) {
+const turns: AgentTurnInput[] = [];
+let piOptions: Parameters<typeof agentRun.createAgent>[0];
+function observedCreateAgent(opts: Parameters<typeof agentRun.createAgent>[0]) {
   piOptions = opts;
-  return observedHarness();
+  return observedAgent();
 }
-function observedHarness() {
-  const harness = mockHarness.createMockHarness();
-  const runTurn = harness.turns.runTurn;
-  harness.turns.runTurn = async (turn) => {
+function observedAgent() {
+  const agent = mockAgent.createMockAgent();
+  const runTurn = agent.runTurn;
+  agent.runTurn = async (turn) => {
     turns.push(turn);
     return runTurn(turn);
   };
-  return harness;
+  return agent;
 }
 
-mock.module("../src/harness/pi-harness.ts", {
-  namedExports: { ...piHarness, createPiHarness: observedPiHarness },
-});
-mock.module("../src/harness/mock-harness.ts", {
-  namedExports: { ...mockHarness, createMockHarness: observedHarness },
+mock.module("../src/agent/agent-run.ts", {
+  namedExports: { ...agentRun, createAgent: observedCreateAgent },
 });
 const { buildApp } = await import("../src/wiring.ts");
 
@@ -46,7 +40,7 @@ for (const provider of ["anthropic", "openai"] as const) {
       actor: { externalId: "U1" },
       conversation: { kind: "dm", threadRef: `execute-personal-${provider}` },
       text: "hello",
-      liveActor: true,
+      origin: { kind: "human" },
       async: true,
     });
     await built.config.setPersonalModelAuth("U1", false);
@@ -57,14 +51,13 @@ for (const provider of ["anthropic", "openai"] as const) {
       assert.equal(turns.length, 1);
       assert.deepEqual(turns[0]!.providerKeys, { [provider]: `personal-${provider}` });
       assert.equal(resolveModel(turns[0]!.runtime!.modelId!)?.provider, provider);
-      assert.equal(turns[0]!.runtime!.harnessId, "pi");
     } finally {
       await built.runtime.stop();
     }
   });
 }
 
-test("disconnecting a queued personal account fails without invoking any main harness or another connected provider", async () => {
+test("disconnecting a queued personal account fails without invoking any main agent or another connected provider", async () => {
   turns.length = 0;
   const built = buildApp(testConfig({ anthropicApiKey: "company-anthropic", openaiApiKey: "company-openai" }));
   await built.userModelCredentials.setApiKey("U1", "anthropic", "personal-anthropic");
@@ -75,7 +68,7 @@ test("disconnecting a queued personal account fails without invoking any main ha
     actor: { externalId: "U1" },
     conversation: { kind: "dm", threadRef: "execute-disconnected-personal" },
     text: "hello",
-    liveActor: true,
+    origin: { kind: "human" },
     async: true,
   });
   await built.userModelCredentials.delete("U1", "openai");
@@ -91,14 +84,43 @@ test("disconnecting a queued personal account fails without invoking any main ha
   }
 });
 
+for (const connected of [true, false]) {
+  test(`a person's cron fire ${connected ? "runs on the owner's personal account" : "fails closed without the owner's connection"}`, async () => {
+    turns.length = 0;
+    const built = buildApp(testConfig({ anthropicApiKey: "company-anthropic", openaiApiKey: "company-openai" }));
+    if (connected) await built.userModelCredentials.setApiKey("U1", "openai", "personal-openai");
+    await built.config.setPersonalModelAuth("U1", true, "openai");
+    const submitted = await built.app.turn({
+      surface: "cron",
+      actor: { externalId: "U1" },
+      conversation: { kind: "dm", threadRef: `cron:owner-auth-${connected}:fire` },
+      text: "daily report",
+      origin: { kind: "automation", fire: true },
+      async: true,
+    });
+    built.runtime.start();
+    try {
+      const finished = await built.runs.waitFor(submitted.runId!, 5_000);
+      if (connected) {
+        assert.equal(finished.status, "done", JSON.stringify(finished.result));
+        assert.deepEqual(turns[0]?.providerKeys, { openai: "personal-openai" });
+      } else {
+        assert.equal(finished.status, "failed");
+        assert.match(JSON.stringify(finished), /automated task needs its owner/);
+        assert.equal(turns.length, 0);
+      }
+    } finally {
+      await built.runtime.stop();
+    }
+  });
+}
+
 for (const account of ["personal", "openai", "anthropic"] as const) {
   test(`web ${account} account honors the chosen model, effort and fast mode`, async () => {
     turns.length = 0;
     const provider = account === "anthropic" ? "anthropic" : "openai";
     const model = provider === "anthropic" ? "claude-sonnet-5" : "gpt-5.6-terra";
     const built = buildApp(testConfig({ openaiApiKey: "company-openai" }));
-    built.config.setApprovedHarnesses(["pi"]);
-    await built.config.flushScope("org:default-org");
     await built.userModelCredentials.setApiKey("U1", provider, `personal-${provider}`);
     await built.config.setPersonalModelAuth("U1", true, account === "personal" ? undefined : account);
     const submitted = await built.app.turn({
@@ -106,17 +128,15 @@ for (const account of ["personal", "openai", "anthropic"] as const) {
       actor: { externalId: "U1" },
       conversation: { kind: "dm", threadRef: `web:U1:picker-${account}` },
       text: "hello",
-      liveActor: true,
+      origin: { kind: "human" },
       async: true,
       model,
-      harness: "pi",
       thinkingLevel: "high",
       fastMode: true,
     });
     assert.ok(submitted.runId, JSON.stringify(submitted));
     const queued = await built.runs.get(submitted.runId!);
     assert.equal(queued?.request.model, model);
-    assert.equal(queued?.request.harness, "pi");
     built.runtime.start();
     try {
       const finished = await built.runs.waitFor(submitted.runId!, 5_000);
@@ -124,7 +144,6 @@ for (const account of ["personal", "openai", "anthropic"] as const) {
       assert.equal(turns.length, 1);
       assert.deepEqual(turns[0]!.providerKeys, { [provider]: `personal-${provider}` });
       assert.deepEqual(turns[0]!.runtime, {
-        harnessId: "pi",
         modelId: model,
         effortLevel: "high",
         fastMode: true,
@@ -135,31 +154,27 @@ for (const account of ["personal", "openai", "anthropic"] as const) {
   });
 }
 
-test("personal web selections reject wrong providers, harnesses, policy exclusions and disconnected keys", async () => {
+test("personal web selections reject wrong providers, policy exclusions and disconnected keys", async (t) => {
   const built = buildApp(testConfig({ openaiApiKey: "company-openai", anthropicApiKey: "company-anthropic" }));
-  built.config.setApprovedHarnesses(["pi", "claude"]);
-  await built.config.flushScope("org:default-org");
+  t.after(() => built.runtime.stop());
   await built.userModelCredentials.setApiKey("U1", "openai", "personal-openai");
   await built.config.setPersonalModelAuth("U1", true, "openai");
-  const submit = (model: string, harness = "pi") =>
+  const submit = (model: string) =>
     built.app.turn({
       surface: "web",
       actor: { externalId: "U1" },
       conversation: { kind: "dm", threadRef: `web:U1:invalid-${crypto.randomUUID()}` },
       text: "hello",
-      liveActor: true,
+      origin: { kind: "human" },
       async: true,
       model,
-      harness,
     });
-  for (const [model, harness] of [
-    ["claude-sonnet-5", "pi"],
-    ["gpt-5.6-terra", "claude"],
-    ["unknown", "pi"],
-  ])
-    assert.equal((await submit(model!, harness!)).status, "refused");
-  built.config.setWebuiModels("org:default-org", ["gpt-5.6-sol"]);
-  await built.config.flushScope("org:default-org");
+  for (const model of ["claude-sonnet-5", "unknown"])
+    assert.deepEqual(await submit(model), {
+      status: "refused",
+      reason: "Your connected AI account cannot serve this model.",
+    });
+  await built.config.setWebuiModels("org:default-org", ["gpt-5.6-sol"]);
   assert.equal((await submit("gpt-5.6-terra")).status, "refused");
   await built.userModelCredentials.delete("U1", "openai");
   assert.equal((await submit("gpt-5.6-sol")).status, "refused");
@@ -168,8 +183,6 @@ test("personal web selections reject wrong providers, harnesses, policy exclusio
 test("a queued web selection cannot fall back to another personal provider after disconnect", async () => {
   turns.length = 0;
   const built = buildApp(testConfig());
-  built.config.setApprovedHarnesses(["pi"]);
-  await built.config.flushScope("org:default-org");
   await built.userModelCredentials.setApiKey("U1", "anthropic", "personal-anthropic");
   await built.userModelCredentials.setApiKey("U1", "openai", "personal-openai");
   await built.config.setPersonalModelAuth("U1", true);
@@ -178,10 +191,9 @@ test("a queued web selection cannot fall back to another personal provider after
     actor: { externalId: "U1" },
     conversation: { kind: "dm", threadRef: "web:U1:disconnect-after-pick" },
     text: "hello",
-    liveActor: true,
+    origin: { kind: "human" },
     async: true,
     model: "gpt-5.6-terra",
-    harness: "pi",
   });
   assert.ok(submitted.runId, JSON.stringify(submitted));
   await built.userModelCredentials.delete("U1", "openai");
@@ -199,8 +211,6 @@ test("a queued web selection cannot fall back to another personal provider after
 test("web subscription selections use the namespaced model and personal OAuth on Pi", async () => {
   turns.length = 0;
   const built = buildApp(testConfig());
-  built.config.setApprovedHarnesses(["pi"]);
-  await built.config.flushScope("org:default-org");
   await built.userModelCredentials.setOAuth("U1", "openai", {
     accessToken: "personal-oauth",
     expiresAt: Date.now() + 3_600_000,
@@ -211,10 +221,9 @@ test("web subscription selections use the namespaced model and personal OAuth on
     actor: { externalId: "U1" },
     conversation: { kind: "dm", threadRef: "web:U1:oauth-picker" },
     text: "hello",
-    liveActor: true,
+    origin: { kind: "human" },
     async: true,
     model: "codex/gpt-5.6-terra",
-    harness: "pi",
     thinkingLevel: "high",
     fastMode: false,
   });
@@ -226,7 +235,6 @@ test("web subscription selections use the namespaced model and personal OAuth on
     assert.equal(turns.length, 1);
     assert.deepEqual(turns[0]!.providerKeys, { "openai-codex": "personal-oauth" });
     assert.deepEqual(turns[0]!.runtime, {
-      harnessId: "pi",
       modelId: "codex/gpt-5.6-terra",
       effortLevel: "high",
       fastMode: false,
@@ -236,59 +244,22 @@ test("web subscription selections use the namespaced model and personal OAuth on
   }
 });
 
-test("partial personal web choices queue the complete validated scoped runtime", async () => {
-  const built = buildApp(testConfig());
-  built.config.setApprovedHarnesses(["pi"]);
-  await built.config.setRuntimeSelectionLatest("org:default-org", { harnessId: "pi", modelId: "gpt-5.6-sol" });
-  await built.config.setRuntimeSelectionLatest("personal:U1", { harnessId: "pi", modelId: "gpt-5.6-terra" });
-  await built.userModelCredentials.setApiKey("U1", "openai", "personal-openai");
-  await built.config.setPersonalModelAuth("U1", true, "openai");
-  const submit = (choice: { harness?: string; model?: string }) =>
-    built.app.turn({
-      surface: "web",
-      actor: { externalId: "U1" },
-      conversation: { kind: "dm", threadRef: `web:U1:partial-${crypto.randomUUID()}` },
-      text: "hello",
-      liveActor: true,
-      async: true,
-      ...choice,
-    });
-  const first = await submit({ harness: "pi" });
-  assert.ok(first.runId, JSON.stringify(first));
-  const queued = await built.runs.get(first.runId!);
-  assert.equal(queued?.request.harness, "pi");
-  assert.equal(queued?.request.model, "gpt-5.6-terra");
-  await built.userModelCredentials.delete("U1", "openai");
-  await built.userModelCredentials.setOAuth("U1", "openai", {
-    accessToken: "personal-oauth",
-    expiresAt: Date.now() + 3_600_000,
-  });
-  await built.config.setRuntimeSelectionLatest("personal:U1", { harnessId: "pi", modelId: "codex/gpt-5.6-sol" });
-  const second = await submit({ model: "codex/gpt-5.6-terra" });
-  assert.ok(second.runId, JSON.stringify(second));
-  const oauth = await built.runs.get(second.runId!);
-  assert.equal(oauth?.request.harness, "pi");
-  assert.equal(oauth?.request.model, "codex/gpt-5.6-terra");
-});
-
-test("a company ChatGPT login feeds pi's subscription provider while personal ChatGPT OAuth turns use their own token", async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), "qm-company-chatgpt-"));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
+test("a company ChatGPT login feeds pi's subscription provider while personal ChatGPT OAuth turns use their own token", async () => {
   const claims = Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acct" } }));
   const companyToken = `e30.${claims.toString("base64url")}.sig`;
-  const authFile = join(dir, "auth.json");
-  writeFileSync(
-    authFile,
-    JSON.stringify({ auth_mode: "chatgpt", tokens: { access_token: companyToken, refresh_token: "r" } }),
-  );
-  chmodSync(authFile, 0o600);
   turns.length = 0;
-  const built = buildApp(testConfig({ harness: "pi", codexAuthFile: authFile }));
-  assert.deepEqual(await piOptions?.resolveProviderKeys?.(), { "openai-codex": companyToken });
-  assert.equal(piOptions?.companyModelId?.("gpt-5.6-sol"), "codex/gpt-5.6-sol");
-  assert.equal(piOptions?.companyModelId?.("gpt-6-astra-ultrafast"), "gpt-6-astra-ultrafast");
-  assert.equal(piOptions?.companyModelId?.("claude-opus-5"), "claude-opus-5");
-  built.config.setApprovedHarnesses(["pi"]);
+  const config = testConfig();
+  const built = buildApp(config);
+  await built.userModelCredentials.setOAuth(`org:${config.orgId}`, "openai", {
+    accessToken: companyToken,
+    refreshToken: "r",
+    expiresAt: Date.now() + 3_600_000,
+  });
+  const companyRoute = await piOptions!.routes!.route("gpt-5.6-sol");
+  assert.equal(companyRoute.keys["openai-codex"], companyToken);
+  assert.equal(companyRoute.model.id, "codex/gpt-5.6-sol");
+  assert.equal((await piOptions!.routes!.route("gpt-6-astra-ultrafast")).model.id, "gpt-6-astra-ultrafast");
+  assert.equal((await piOptions!.routes!.route("claude-opus-5")).model.id, "claude-opus-5");
   await built.userModelCredentials.setOAuth("U1", "openai", {
     accessToken: "personal-oauth",
     expiresAt: Date.now() + 3_600_000,
@@ -299,7 +270,7 @@ test("a company ChatGPT login feeds pi's subscription provider while personal Ch
     actor: { externalId: "U1" },
     conversation: { kind: "dm", threadRef: "legacy-bare-pin" },
     text: "hello",
-    liveActor: true,
+    origin: { kind: "human" },
     async: true,
   });
   assert.ok(submitted.runId, JSON.stringify(submitted));
@@ -308,8 +279,7 @@ test("a company ChatGPT login feeds pi's subscription provider while personal Ch
     const finished = await built.runs.waitFor(submitted.runId!, 5_000);
     assert.equal(finished.status, "done", JSON.stringify(finished.result));
     assert.deepEqual(turns[0]!.providerKeys, { "openai-codex": "personal-oauth" });
-    assert.equal(turns[0]!.runtime!.harnessId, "pi");
-    assert.equal(turns[0]!.runtime!.modelId, "codex/gpt-5.6-sol");
+    assert.equal(turns[0]!.runtime!.modelId, "codex/gpt-6.1-sol");
   } finally {
     await built.runtime.stop();
   }

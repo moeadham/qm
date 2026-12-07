@@ -6,10 +6,8 @@ import { createPostgresLeaderLease, createNoopLeaderLease } from "../src/persist
 const URL = process.env.DATABASE_URL;
 const skip = URL ? false : "set DATABASE_URL (a Postgres) to run the leader-lease tests";
 
-const overlappingQueryWarnings: string[] = [];
-process.on("warning", (w) => {
-  if (w.message.includes("already executing a query")) overlappingQueryWarnings.push(w.message);
-});
+const warnings: string[] = [];
+process.on("warning", (warning) => warnings.push(warning.message));
 
 function deferred(): { promise: Promise<void>; resolve: () => void } {
   let resolve!: () => void;
@@ -186,17 +184,20 @@ test(
 );
 
 test(
-  "pg lease: loops gating on different keys at once never overlap queries on the lock connection",
+  "pg lease: concurrent holds on one lease share its connection without pg's concurrent-query deprecation",
   { skip },
   async () => {
     const pg = createPgPool(URL!);
     try {
       const lease = createPostgresLeaderLease(pg);
-      const keys = ["spend:refresh", "monitor:retention", "runs:reaper", "cron:scheduler"];
-      const out = await Promise.all(keys.map((k) => lease.hold(k, async () => k)));
+      const keys = ["concurrent:a", "concurrent:b", "concurrent:c"];
+      const out = await Promise.all(keys.map((key) => lease.hold(key, async () => key)));
       assert.deepEqual(out, keys);
-      await new Promise((r) => setImmediate(r));
-      assert.deepEqual(overlappingQueryWarnings, []);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.deepEqual(
+        warnings.filter((message) => message.includes("already executing a query")),
+        [],
+      );
     } finally {
       await pg.close();
     }

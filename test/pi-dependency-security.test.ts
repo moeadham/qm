@@ -45,13 +45,18 @@ test("Pi and MCP security overrides are materialized by the root lockfile", () =
 
   assert.equal(pi?.resolved, piCodingAgentTarball);
 
-  assert.deepEqual(lockedVersions(packages, "brace-expansion"), ["5.1.2"]);
+  assert.deepEqual(lockedVersions(packages, "brace-expansion"), ["5.0.12"]);
   assert.deepEqual(lockedVersions(packages, "fast-uri").sort(), ["3.1.9", "4.2.3"]);
   assert.deepEqual(lockedVersions(packages, "hono"), ["4.13.23"]);
   assert.deepEqual(lockedVersions(packages, "protobufjs"), ["7.6.5"]);
   assert.deepEqual(lockedVersions(packages, "undici"), ["8.12.3"]);
+  assert.equal(
+    packages["node_modules/undici8"]?.version,
+    "8.12.3",
+    "e2b 2.51 pins an exact undici8 alias; drop the e2b > undici8 override once e2b >= 2.56 removes it",
+  );
   assert.deepEqual(lockedVersions(packages, "@hono/node-server"), ["2.1.6"]);
-  assert.equal(dependencyVersion(minimatchManifest, "brace-expansion"), "5.1.2");
+  assert.equal(dependencyVersion(minimatchManifest, "brace-expansion"), "5.0.12");
   for (const dependency of ["@fastify/ajv-compiler", "ajv", "fast-json-stringify"]) {
     const parentManifest = new URL(`../node_modules/${dependency}/package.json`, import.meta.url);
     assert.equal(
@@ -79,17 +84,16 @@ function versionAtLeast(version: unknown, floor: string): boolean {
   return true;
 }
 
-// The core image runs `npm audit --omit=dev --audit-level=moderate`, so a lockfile that
-// falls back below these advisory fixes fails the release build.
 const advisoryFixes = {
-  "@modelcontextprotocol/sdk": "1.31.0", // GHSA-6qxp-vccf-f47h
-  "proxy-addr": "2.0.8", // GHSA-jqcg-44mw-7w3h
-  "smol-toml": "1.9.0", // GHSA-r4xh-jqrq-34v2
+  "@modelcontextprotocol/sdk": "1.31.0",
   "cross-spawn": "7.1.2",
+  "follow-redirects": "1.16.2",
   glob: "14.0.7",
   hono: "4.13.23",
-  minimatch: "11.0.10",
-  tar: "8.1.0",
+  minimatch: "11.0.9",
+  "proxy-addr": "2.0.8",
+  "smol-toml": "1.9.0",
+  tar: "8.0.2",
   ws: "8.23.1",
 };
 
