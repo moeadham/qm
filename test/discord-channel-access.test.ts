@@ -164,6 +164,7 @@ test("with DISCORD_TRUST_SERVER_MEMBERS, an allowed Discord room admits live and
             : {
                 origin: {
                   kind: "human" as const,
+                  messageTs: "800000000000000010",
                 },
               }),
           async: true,
