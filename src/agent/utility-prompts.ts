@@ -1,5 +1,5 @@
 import type { DetectInput, DetectResult } from "./agent.ts";
-import { isAgentReply } from "../sessions/items.ts";
+import { isAgentReply, type Item } from "../sessions/items.ts";
 
 const TURN_DETECTION_PROMPT_HEAD = [
   "You decide whether an AI assistant should reply to the NEWEST message in a conversation",
@@ -112,12 +112,25 @@ function parseEmojiTokens(line: string): string[] {
 
 const DETECT_PERSONA_CAP = 2000;
 
+function spokenTexts(history: readonly Item[]): string[] {
+  const sentPosts = new Set(
+    history
+      .filter((e) => e.kind === "ToolResult" && e.body.action === "post" && e.isError !== true && e.body.ok !== false)
+      .map((e) => e.callId),
+  );
+  return history.flatMap((e) => {
+    const text =
+      e.kind === "ToolCall" && e.body.action === "post" && sentPosts.has(e.callId)
+        ? e.body.text
+        : isAgentReply(e) && e.text;
+    return typeof text === "string" && text.trim() ? [text.trim()] : [];
+  });
+}
+
 export function renderDetectPrompt(detect: DetectInput): string {
-  const recentAssistantTurns = detect.history
-    .filter(isAgentReply)
+  const recentAssistantTurns = spokenTexts(detect.history)
     .slice(-4)
-    .map((e) => `assistant (you): ${e.text ?? ""}`.trim())
-    .filter((l) => l.length > 0);
+    .map((text) => `assistant (you): ${text}`);
   const reacts = Boolean(detect.reactionGuidance?.trim());
   const parts: string[] = [];
   const persona = detect.systemPrompt.trim();

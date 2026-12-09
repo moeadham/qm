@@ -932,6 +932,30 @@ test("renderDetectPrompt uses prior assistant replies, not assembled prior user 
   assert.match(prompt, /NEWEST message:\nyes, send it/);
 });
 
+test("renderDetectPrompt shows the question the assistant posted through its surface tool", () => {
+  const at = (seq: number) => ({ sessionId: "s", seq, createdAt: seq });
+  const prompt = renderDetectPrompt({
+    session: {} as any,
+    message: "yes",
+    recentContext: "",
+    systemPrompt: "",
+    history: [
+      storedItem({ kind: "UserMessage", text: "remind me in 2 minutes to check staging" }, at(1)),
+      storedItem({ kind: "ToolCall", tool: "discord", callId: "c1", body: { action: "post", text: "draft" } }, at(2)),
+      storedItem({ kind: "ToolResult", callId: "c1", isError: true, body: { action: "post", ok: false } }, at(3)),
+      storedItem(
+        { kind: "ToolCall", tool: "discord", callId: "c2", body: { action: "post", text: "Confirming: remind you?" } },
+        at(4),
+      ),
+      storedItem({ kind: "ToolResult", callId: "c2", body: { action: "post", ok: true } }, at(5)),
+      storedItem({ kind: "AgentMessage", text: "" }, at(6)),
+    ],
+    recordModelCall() {},
+  });
+
+  assert.match(prompt, /Your earlier replies in this thread:\nassistant \(you\): Confirming: remind you\?\n\n/);
+});
+
 test("resolveConfiguredModelId: known ids pass through, unknown ids fall back to the default", () => {
   assert.equal(resolveConfiguredModelId("claude-opus-4-8"), "claude-opus-4-8");
   assert.equal(resolveConfiguredModelId(undefined), DEFAULT_AGENT_MODEL_ID);
