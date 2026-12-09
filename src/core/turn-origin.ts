@@ -17,9 +17,12 @@ export function trustedRoomSurface(
   scopeId: ScopeId,
 ): string | undefined {
   const { origin, surface, conversation } = input;
-  if (!origin || conversation.kind === "dm" || !conversation.channelRef || isSessionTurn(input)) return undefined;
+  if (!origin || conversation.kind === "dm" || !conversation.channelRef) return undefined;
   if (spokenByPerson(origin)) return surface || undefined;
-  return surface === "cron" && origin.kind === "automation" && origin.destination?.audienceScopeId === scopeId
+  return !isSessionTurn(input) &&
+    surface === "cron" &&
+    origin.kind === "automation" &&
+    origin.destination?.audienceScopeId === scopeId
     ? origin.destination.type
     : undefined;
 }

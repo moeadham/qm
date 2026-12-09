@@ -13,6 +13,8 @@ import { testConfig } from "./support/test-config.ts";
 import { testTenant } from "./support/test-tenant.ts";
 import { encodeRef, serviceCredRef } from "../src/acl/resource-ref.ts";
 import { currentSharedScopesOf } from "../src/resolution/scope-membership.ts";
+import { settle } from "./support/settle.ts";
+import type { Agent } from "../src/agent/agent.ts";
 
 test("a Discord server channel the bot has seen works like a public channel for every linked person", async () => {
   const built = buildApp(testConfig({ seedSkills: false, discordGuildIds: ["700000000000000001"] }));
@@ -214,6 +216,55 @@ test("with DISCORD_TRUST_SERVER_MEMBERS, an allowed Discord room admits live and
     } finally {
       await built.runtime.stop();
     }
+  }
+});
+
+test("with DISCORD_TRUST_SERVER_MEMBERS, a subagent's wake in an allowed Discord room can read that subagent", async () => {
+  let helper = "";
+  const reads: unknown[] = [];
+  const agent: Agent = {
+    async runTurn(turn) {
+      const tools = turn.tools.sessionSyscalls!;
+      if (turn.session.parentSessionId) return { reply: "memo found", modelCalls: 1 };
+      if (!helper) helper = await tools.open({ task: "find the memo" }).then((o) => (o.ok ? o.sessionId : o.message));
+      else reads.push(await tools.read({ target: helper }), await tools.receive!(0));
+      return { reply: "done", modelCalls: 1 };
+    },
+  };
+  const built = buildApp(
+    testConfig({
+      seedSkills: false,
+      workers: 1,
+      discordGuildIds: ["700000000000000001"],
+      discordTrustServerMembers: true,
+    }),
+    { agent },
+  );
+  try {
+    await built.discordCore.rememberChannel("600000000000000009", "700000000000000001");
+    built.runtime.start();
+    const queued = await built.app.turn({
+      surface: "discord",
+      origin: { kind: "human", messageTs: "800000000000000010" },
+      async: true,
+      actor: { externalId: "alice@default-org" },
+      conversation: {
+        kind: "channel",
+        threadRef: "discord:ch:600000000000000009:800000000000000009",
+        channelRef: "600000000000000009",
+        audience: [{ externalId: "alice@default-org" }],
+      },
+      deliveryTarget: "800000000000000009",
+      text: "find the memo",
+      skipMemory: true,
+    });
+    await built.runs.waitFor(queued.runId!, 10_000);
+    await settle(async () => reads.length > 0);
+    const [read, mail] = reads as [{ ok: boolean }, { text: string }[]];
+    assert.equal(read.ok, true, JSON.stringify(read));
+    assert.ok(mail[0]?.text.includes("memo found"), JSON.stringify(mail));
+  } finally {
+    await built.runtime.stop();
   }
 });
 
