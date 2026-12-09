@@ -512,6 +512,7 @@ test("a sandbox still stuck after a reboot is rolled back to its checkpoint", as
   await s.writeFile(h, "keep.txt", "before\n");
   await s.teardown(h);
   await s.writeFile(h, "keep.txt", "after\n");
+  fake.platformCheckpoint(h.id);
   fake.wedge(h.id, "restore");
   fake.unhealthy(h.id, "disk unreachable");
 
@@ -525,6 +526,25 @@ test("a sandbox still stuck after a reboot is rolled back to its checkpoint", as
     ["checkpoint_restored"],
   );
   assert.match(events[0]!.message, /still failing after a reboot.*restored checkpoint v1/s);
+});
+
+test("a sandbox whose checkpoint cannot be restored keeps its checkpoints and is not replaced", async () => {
+  const { events, s } = recording();
+  const h = await s.provision(scope);
+  await s.teardown(h);
+  fake.wedge(h.id, "restore");
+  fake.unhealthy(h.id, "disk unreachable");
+  fake.failRestore(h.id, "overlay manager not configured");
+
+  await assert.rejects(
+    s.run(h, "echo ignored"),
+    /checkpoint restore failed .*overlay manager not configured.*nothing was replaced/s,
+  );
+  assert.deepEqual(fake.checkpoints(h.id), ["v1"]);
+  assert.deepEqual(
+    events.map((e) => e.code),
+    ["recovery_failed"],
+  );
 });
 
 for (const checkpointed of [false, true]) {

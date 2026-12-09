@@ -403,7 +403,7 @@ function createBoundSpritesSandbox(opts: SpritesSandboxOptions, client: SpritesC
   async function latestCheckpoint(name: string): Promise<Checkpoint | undefined> {
     const list = await retrySpritesControl(() => sprite(name).listCheckpoints());
     return list
-      .filter((c) => c.id !== "Current" && !c.health)
+      .filter((c) => c.id !== "Current" && !c.health && c.comment === CHECKPOINT_COMMENT)
       .sort((a, b) => b.createTime.getTime() - a.createTime.getTime())[0];
   }
 
@@ -495,11 +495,13 @@ function createBoundSpritesSandbox(opts: SpritesSandboxOptions, client: SpritesC
       restartFailure ? `restart failed (${restartFailure})` : `still failing after a reboot (${afterRestart})`,
     );
     await confirmUnhealthy(name, steps, "nothing was rolled back or replaced");
-    const restored = await restoreLatestCheckpoint(name).then(
-      (checkpoint) => checkpoint ?? "no checkpoint to restore",
-      (e) => `checkpoint restore failed (${errMessage(e)})`,
-    );
-    if (typeof restored === "string") steps.push(restored);
+    const restored = await restoreLatestCheckpoint(name).catch((e: unknown) => {
+      throw new Error(
+        `sprites recovery ${name}: ${steps.join("; ")}; checkpoint restore failed (${errMessage(e)}), so nothing was replaced`,
+        { cause: e },
+      );
+    });
+    if (!restored) steps.push("no checkpoint to restore");
     else {
       const afterRestore = await probe(name);
       if (!afterRestore)

@@ -46,6 +46,8 @@ export interface FakeSprites {
   failNext(status: number, opts?: InjectedFailure): void;
   refuseRestart(name: string): void;
   unhealthy(name: string, reason: string, clearedBy?: "restore" | "replace"): void;
+  failRestore(name: string, reason: string): void;
+  platformCheckpoint(name: string): void;
   failCheckpoints(name: string, reason?: string): void;
   health(name: string, status: string, reason: string): void;
   refuseDelete(status?: number): void;
@@ -175,7 +177,8 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
   const sprites = new Map<string, { home: string }>();
   const policies = new Map<string, NetworkRule[]>();
   const resources = new Map<string, { limitMB: number }>();
-  const checkpoints = new Map<string, Array<{ id: string; createTime: string; dir: string }>>();
+  const checkpoints = new Map<string, Array<{ id: string; createTime: string; dir: string; comment?: string }>>();
+  const restoreFailure = new Map<string, string>();
   const execScripts: string[] = [];
   const calls: SpritesCall[] = [];
   const gateway502 = new Set<string>();
@@ -383,9 +386,8 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
       const dir = join(root, ".checkpoints", name, id);
       cpSync(ensureDir(name), dir, { recursive: true });
       const list = checkpoints.get(name) ?? [];
-      list.push({ id, createTime: new Date(Date.now() + list.length).toISOString(), dir });
+      list.push({ id, createTime: new Date(Date.now() + list.length).toISOString(), dir, comment: body.comment });
       checkpoints.set(name, list);
-      void body;
       return ndjson([
         { type: "info", data: `checkpoint ${id}` },
         { type: "complete", data: id },
@@ -394,13 +396,15 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
     if (sub === "checkpoints" && method === "GET") {
       return Response.json([
         { id: "Current", create_time: new Date().toISOString() },
-        ...(checkpoints.get(name) ?? []).map((c) => ({ id: c.id, create_time: c.createTime, comment: "qm turn end" })),
+        ...(checkpoints.get(name) ?? []).map((c) => ({ id: c.id, create_time: c.createTime, comment: c.comment })),
       ]);
     }
     const restore = /^checkpoints\/([^/]+)\/restore$/.exec(sub);
     if (restore && method === "POST") {
       const cp = (checkpoints.get(name) ?? []).find((c) => c.id === decodeURIComponent(restore[1]!));
       if (!cp) return notFound("checkpoint");
+      const failure = restoreFailure.get(name);
+      if (failure) return ndjson([{ type: "error", error: failure }]);
       const home = ensureDir(name);
       rmSync(home, { recursive: true, force: true });
       cpSync(cp.dir, home, { recursive: true });
@@ -489,6 +493,17 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
     unhealthy: (name, reason, clearedBy = "replace") => {
       unhealthy.set(name, { reason, clearedBy });
     },
+    failRestore: (name, reason) => {
+      restoreFailure.set(name, reason);
+    },
+    platformCheckpoint: (name) => {
+      const list = checkpoints.get(name) ?? [];
+      const id = `v${++checkpointSeq}`;
+      const dir = join(root, ".checkpoints", name, id);
+      cpSync(ensureDir(name), dir, { recursive: true });
+      list.push({ id, createTime: new Date(Date.now() + list.length).toISOString(), dir, comment: "pre-restore" });
+      checkpoints.set(name, list);
+    },
     failCheckpoints: (name, reason) => {
       if (reason) checkpointFailure.set(name, reason);
       else checkpointFailure.delete(name);
@@ -515,6 +530,7 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
       wedged.clear();
       refusedRestart.clear();
       unhealthy.clear();
+      restoreFailure.clear();
       health.clear();
       brokenReadback.clear();
       restarts.length = 0;
