@@ -2,28 +2,27 @@ import "./support/auto-fake-sprites.ts";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AddressInfo } from "node:net";
-import { buildApp } from "../src/wiring.ts";
+import { buildApp as buildProductionApp } from "../src/wiring.ts";
+import { stopAtEnd, testCore } from "./support/build-app.ts";
 import { createInsecureTestServer } from "../src/api/server.ts";
 import { testConfig } from "./support/test-config.ts";
 import type { userRuntimeConfigBody } from "../src/api/runtime-config.ts";
 import { resolveModel } from "../src/model/pi-models.ts";
+import { personalScope } from "../src/types.ts";
+
+const buildApp = (...args: Parameters<typeof buildProductionApp>) => stopAtEnd(buildProductionApp(...args));
 
 type Snapshot = Awaited<ReturnType<typeof userRuntimeConfigBody>>;
 
 async function setup() {
   const built = buildApp(testConfig());
-  built.config.setApprovedHarnesses(["pi", "claude"]);
-  await built.config.flushScope("org:default-org");
   const server = createInsecureTestServer(built.app, {
-    config: built.config,
-    userModelCredentials: built.userModelCredentials,
-    sessions: built.sessions,
-    harnessId: "pi",
+    ...testCore(built),
     providerKeys: { anthropic: false, openai: false, openrouter: false },
   });
   server.listen(0);
   const base = `http://localhost:${(server.address() as AddressInfo).port}`;
-  const get = async (user = "U1", scope = `personal:${user}`) => {
+  const get = async (user = "U1", scope = personalScope(user)) => {
     const response = await fetch(`${base}/v1/runtime-config?principalId=${user}&scopeId=${encodeURIComponent(scope)}`);
     assert.equal(response.status, 200);
     return response.json() as Promise<Snapshot>;
@@ -32,7 +31,7 @@ async function setup() {
     fetch(`${base}/v1/runtime-config`, {
       method: "PUT",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ principalId: "U1", scopeId: "personal:U1", ...choice }),
+      body: JSON.stringify({ principalId: "U1", scopeId: personalScope("U1"), ...choice }),
     });
   return { built, base, get, put, close: () => new Promise<void>((r) => server.close(() => r())) };
 }
@@ -41,22 +40,21 @@ test("personal API-key picker works without company keys and saves model, effort
   const s = await setup();
   try {
     await s.built.userModelCredentials.setApiKey("U1", "openai", "synthetic-openai");
-    await s.built.config.setPersonalModelAuth("U1", true, "openai");
+    await s.built.config.setPersonalModelAuth("U1", true);
     const before = await s.get();
-    assert.ok(before.modelsByHarness.pi!.includes("gpt-5.6-terra"));
-    assert.ok(before.modelsByHarness.pi!.every((id: string) => resolveModel(id)?.provider === "openai"));
-    assert.deepEqual(before.modelsByHarness.claude, []);
-    assert.ok(before.modelsByHarness.pi!.includes(before.effective.modelId));
+    assert.ok(before.models.includes("gpt-5.6-terra"));
+    assert.ok(before.models.every((id: string) => resolveModel(id)?.provider === "openai"));
+    assert.ok(before.models.includes(before.effective.modelId));
     assert.equal(before.unavailableReason, undefined);
     assert.doesNotMatch(JSON.stringify(before), /synthetic-openai/);
-    const choice = { harnessId: "pi", modelId: "gpt-5.6-terra", effortLevel: "high", fastMode: true };
+    const choice = { modelId: "gpt-5.6-terra", effortLevel: "high", fastMode: true };
     const saved = await s.put(choice);
     assert.equal(saved.status, 200);
     assert.deepEqual(((await saved.json()) as Snapshot).effective, choice);
     assert.deepEqual((await s.get()).effective, choice);
     assert.equal((await s.put({ ...choice, modelId: "claude-sonnet-5" })).status, 400);
     await s.built.userModelCredentials.delete("U1", "openai");
-    assert.deepEqual((await s.get()).modelsByHarness.pi, []);
+    assert.deepEqual((await s.get()).models, []);
     assert.equal((await s.put(choice)).status, 400);
   } finally {
     await s.close();
@@ -72,17 +70,16 @@ for (const provider of ["anthropic", "openai"] as const) {
         refreshToken: "synthetic-refresh",
         expiresAt: Date.now() + 3_600_000,
       });
-      await s.built.config.setPersonalModelAuth("U1", true, provider);
+      await s.built.config.setPersonalModelAuth("U1", true);
       const config = await s.get();
       if (provider === "anthropic") {
-        assert.deepEqual(config.modelsByHarness.pi, []);
-        assert.ok(config.modelsByHarness.claude!.includes("claude-sonnet-5"));
+        assert.ok(config.models.includes("claude-sonnet-5"));
+        assert.ok(config.models.every((id: string) => resolveModel(id)?.provider === "anthropic"));
       } else {
-        assert.ok(config.modelsByHarness.pi!.includes("codex/gpt-5.6-sol"));
-        assert.ok(!config.modelsByHarness.pi!.includes("gpt-5.6-sol"));
-        assert.deepEqual(config.modelsByHarness.claude, []);
+        assert.ok(config.models.includes("codex/gpt-5.6-sol"));
+        assert.ok(!config.models.includes("gpt-5.6-sol"));
       }
-      assert.ok(config.modelsByHarness[config.effective.harnessId]!.includes(config.effective.modelId));
+      assert.ok(config.models.includes(config.effective.modelId));
     } finally {
       await s.close();
     }
@@ -94,39 +91,36 @@ test("personal picker keeps org restrictions and shared-scope caller isolation",
   try {
     await s.built.userModelCredentials.setApiKey("U1", "openai", "synthetic-openai");
     await s.built.userModelCredentials.setApiKey("U2", "anthropic", "synthetic-anthropic");
-    await s.built.config.setPersonalModelAuth("U1", true, "openai");
-    await s.built.config.setPersonalModelAuth("U2", true, "anthropic");
+    await s.built.config.setPersonalModelAuth("U1", true);
+    await s.built.config.setPersonalModelAuth("U2", true);
     await s.built.directory.replaceGroups([
       { groupId: "room", principalId: "U1" },
       { groupId: "room", principalId: "U2" },
     ]);
-    assert.ok((await s.get("U1", "group:room")).modelsByHarness.pi!.includes("gpt-5.6-terra"));
-    assert.ok(!(await s.get("U2", "group:room")).modelsByHarness.pi!.includes("gpt-5.6-terra"));
-    await s.built.config.setRuntimeSelectionLatest("personal:U1", { harnessId: "pi", modelId: "gpt-5.6-terra" });
-    s.built.config.setWebuiModels("org:default-org", ["gpt-5.6-sol"]);
-    await s.built.config.flushScope("org:default-org");
-    assert.ok(!(await s.get()).modelsByHarness.pi!.includes("gpt-5.6-terra"));
-    assert.equal((await s.put({ harnessId: "pi", modelId: "gpt-5.6-terra" })).status, 400);
+    assert.ok((await s.get("U1", "group:room")).models.includes("gpt-5.6-terra"));
+    assert.ok(!(await s.get("U2", "group:room")).models.includes("gpt-5.6-terra"));
+    await s.built.config.setRuntimeSelection(personalScope("U1"), { modelId: "gpt-5.6-terra" });
+    await s.built.config.setWebuiModels("org:default-org", ["gpt-5.6-sol"]);
+    assert.ok(!(await s.get()).models.includes("gpt-5.6-terra"));
+    assert.equal((await s.put({ modelId: "gpt-5.6-terra" })).status, 400);
     const refused = await s.built.app.turn({
       surface: "web",
       actor: { externalId: "U1" },
       conversation: { kind: "dm", threadRef: "web:U1:excluded-saved-model" },
       text: "hello",
-      liveActor: true,
+      origin: { kind: "human" },
       async: true,
-      harness: "pi",
       model: "gpt-5.6-terra",
     });
     assert.equal(refused.status, "refused");
-    s.built.config.setWebuiModels("org:default-org", []);
-    await s.built.config.flushScope("org:default-org");
-    assert.ok((await s.get()).modelsByHarness.pi!.includes("gpt-5.6-terra"));
+    await s.built.config.setWebuiModels("org:default-org", []);
+    assert.ok((await s.get()).models.includes("gpt-5.6-terra"));
   } finally {
     await s.close();
   }
 });
 
-test("a session's model is saved for its participants only, validated against their account, and cleared with null", async () => {
+test("a session's model is saved for its participants only, validated against their account, and reset to the account's default with null", async () => {
   const s = await setup();
   try {
     await s.built.userModelCredentials.setOAuth("U1", "openai", {
@@ -134,8 +128,8 @@ test("a session's model is saved for its participants only, validated against th
       refreshToken: "synthetic-refresh",
       expiresAt: Date.now() + 3_600_000,
     });
-    await s.built.config.setPersonalModelAuth("U1", true, "openai");
-    const session = await s.built.sessions.getOrCreateByThread("web:U1:chat", "dm", "personal:U1" as never);
+    await s.built.config.setPersonalModelAuth("U1", true);
+    const session = await s.built.sessions.getOrCreateByThread("web:U1:chat", "dm", personalScope("U1"));
     await s.built.sessions.addParticipant(session.id, "U1");
     const put = (principalId: string, runtime: object | null) =>
       fetch(`${s.base}/v1/sessions/${session.id}`, {
@@ -143,18 +137,25 @@ test("a session's model is saved for its participants only, validated against th
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ principalId, runtime }),
       });
-    const astra = { harnessId: "pi", modelId: "codex/gpt-5.6-sol" };
+    const sol = { modelId: "codex/gpt-5.6-sol" };
 
-    assert.equal((await put("U2", astra)).status, 404);
-    assert.equal((await put("U1", { harnessId: "claude", modelId: "claude-sonnet-5" })).status, 400);
-    const saved = await put("U1", astra);
+    assert.equal((await put("U2", sol)).status, 404);
+    assert.equal((await put("U1", { modelId: "claude-sonnet-5" })).status, 400);
+    const saved = await put("U1", sol);
     assert.equal(saved.status, 200);
-    assert.deepEqual(((await saved.json()) as { session: { runtime?: unknown } }).session.runtime, astra);
-    assert.deepEqual((await s.built.sessions.getByThread("web:U1:chat"))?.runtime, astra);
-    assert.equal(await s.built.config.getRuntimeSelectionDurable("personal:U1" as never), null);
-    assert.equal((await put("U1", { harnessId: "pi" })).status, 400);
-    assert.equal((await put("U1", null)).status, 200);
-    assert.equal((await s.built.sessions.getByThread("web:U1:chat"))?.runtime, undefined);
+    assert.equal(
+      ((await saved.json()) as { session: { runtime?: { modelId?: string } } }).session.runtime?.modelId,
+      sol.modelId,
+    );
+    assert.equal((await s.built.sessions.getByThread("web:U1:chat"))?.runtime?.modelId, sol.modelId);
+    assert.equal(await s.built.config.getRuntimeSelectionDurable(personalScope("U1")), null);
+    assert.equal((await put("U1", {})).status, 400);
+    const reset = await put("U1", null);
+    assert.equal(reset.status, 200);
+    const defaultModel = ((await reset.json()) as { session: { runtime?: { modelId?: string } } }).session.runtime
+      ?.modelId;
+    assert.ok(defaultModel && defaultModel !== sol.modelId);
+    assert.equal((await s.built.sessions.getByThread("web:U1:chat"))?.runtime?.modelId, defaultModel);
   } finally {
     await s.close();
   }

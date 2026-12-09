@@ -48,7 +48,7 @@ test("dictation locks typing and distinguishes partial words until finalization"
     const { createComposerSurface } = await vite.ssrLoadModule("/src/composer.ts");
     const { seedRuntimeConfig } = await vite.ssrLoadModule("/src/runtime-config-store.ts");
     const { render } = await vite.ssrLoadModule("lit");
-    appState.me = { user: "tester", org: "test", speechEnabled: true };
+    appState.me = { user: "tester", personalScope: "personal:tester", org: "test", speechEnabled: false };
     const { SpeechInput } = await vite.ssrLoadModule("/src/speech.ts");
     let active!: {
       state: () => string;
@@ -94,11 +94,10 @@ test("dictation locks typing and distinguishes partial words until finalization"
     };
     seedRuntimeConfig("personal:tester", {
       scopeId: "personal:tester",
-      approvedHarnesses: ["pi"],
-      modelsByHarness: { pi: ["alpha"] },
+      models: ["alpha"],
       modelCatalog: { alpha: model },
-      orgDefault: { harnessId: "pi", modelId: "alpha", revision: 1 },
-      effective: { harnessId: "pi", modelId: "alpha" },
+      orgDefault: { modelId: "alpha", revision: 1 },
+      effective: { modelId: "alpha" },
       scopeOverride: null,
       upgradeAvailable: false,
     });
@@ -124,6 +123,7 @@ test("dictation locks typing and distinguishes partial words until finalization"
         activePendingApprovals: () => [],
         hasUnresolvedApproval: () => false,
         isStopping: () => stopping,
+        hasLiveRun: () => true,
         turnRuntime: () => null,
         drawActiveChat: draw,
         stopLiveRun: async () => {
@@ -149,6 +149,10 @@ test("dictation locks typing and distinguishes partial words until finalization"
       input.dispatchEvent(new dom.window.Event("input", { bubbles: true }));
     };
     composer!.state.draft = "Keep";
+    draw();
+    assert.equal(host.querySelector(".composer-mic"), null);
+    assert.ok(host.querySelector(".send-btn"));
+    appState.me.speechEnabled = true;
     draw();
     assert.equal(host.querySelector("select[aria-label=Microphone]"), null);
     button(".composer-mic").click();
@@ -259,6 +263,17 @@ test("dictation locks typing and distinguishes partial words until finalization"
     active.finish();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(sent.length, 2);
+
+    SpeechInput.prototype.start = function (this: any) {
+      this.state = "starting";
+      this.callbacks.state("starting");
+    };
+    draw();
+    button(".composer-mic").click();
+    const connectingCancel = button(".speech-pending-toolbar [aria-label='Cancel dictation']");
+    assert.ok(connectingCancel.classList.contains("speech-recording-cancel"));
+    connectingCancel.dispatchEvent(new dom.window.Event("mouseenter"));
+    assert.equal(document.querySelector(".qm-tooltip.visible")?.textContent, "Cancel dictation");
   } finally {
     composer?.dispose();
     await vite.close();

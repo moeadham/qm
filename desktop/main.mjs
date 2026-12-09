@@ -1,11 +1,34 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, shell, session as electronSession } from "electron";
+import {
+  app,
+  autoUpdater,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  powerMonitor,
+  shell,
+  session as electronSession,
+} from "electron";
 import { readFile, writeFile, rename } from "node:fs/promises";
+import { execFile } from "node:child_process";
+import { hostname } from "node:os";
+import { promisify } from "node:util";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { callComputer, registerComputerRuntime, stopComputer } from "./runtime.mjs";
 import { registerComputerPermissions, showComputerPermissions, focusComputerPermissions } from "./permissions.mjs";
 import { createLogin, loginCallback } from "./login.mjs";
 import { startUpdates } from "./updates.mjs";
+import {
+  configureMeetings,
+  isRecording,
+  meetingMenu,
+  meetingState,
+  quitRecording,
+  refreshMeetings,
+  startMeeting,
+  stopRecording,
+} from "./meetings.mjs";
 import { tabStep } from "./shortcuts.mjs";
 import { instanceUrl, externalUrl, browserLoginUrl, loginDestination, internalUrl } from "./url.mjs";
 
@@ -147,7 +170,30 @@ async function finishBrowserSignIn(url) {
   }
 }
 
+const ALLOWED_PERMISSIONS = new Set(["clipboard-sanitized-write", "notifications"]);
+
+function instanceRequest(pathname, method, signal, type, body) {
+  const origin = new URL(target).origin;
+  return instanceSession(target).fetch(new URL(pathname, origin).href, {
+    method,
+    signal,
+    redirect: "error",
+    credentials: "include",
+    headers: { origin, "x-qm-client": "desktop", ...(type ? { "content-type": type } : {}) },
+    body: type === "application/json" ? JSON.stringify(body) : body,
+  });
+}
+
+function openNotes(pathname) {
+  const url = new URL(pathname, target);
+  if (url.origin !== new URL(target).origin) return;
+  if (!mainWindow) return void showInstance(url.href);
+  mainWindow.show();
+  if (mainWindow.webContents.getURL() !== url.href) void mainWindow.loadURL(url.href);
+}
+
 async function showInstance(url) {
+  void refreshMeetings();
   pendingLogin?.controller.abort();
   pendingLogin = undefined;
   if (browserLoginUrl(url, new URL(url).origin)) url = loginDestination(url, url);
@@ -171,20 +217,47 @@ async function showInstance(url) {
   mainWindow = window;
   const origin = new URL(url).origin;
   const session = window.webContents.session;
-  const canWriteClipboard = (permission, requestingUrl) =>
-    permission === "clipboard-sanitized-write" && requestingUrl !== "about:blank" && internalUrl(requestingUrl, origin);
+  const allowed = (permission, requestingUrl) =>
+    ALLOWED_PERMISSIONS.has(permission) && requestingUrl !== "about:blank" && internalUrl(requestingUrl, origin);
   session.setPermissionRequestHandler((_contents, permission, callback, details) =>
-    callback(canWriteClipboard(permission, details.requestingUrl)),
+    callback(allowed(permission, details.requestingUrl)),
   );
-  session.setPermissionCheckHandler((_contents, permission, requestingOrigin) =>
-    canWriteClipboard(permission, requestingOrigin),
-  );
+  session.setPermissionCheckHandler((_contents, permission, requestingOrigin) => allowed(permission, requestingOrigin));
   let handedOff = false;
   const children = new Set();
   const configureNavigation = (page) => {
     workspaceWindows.add(page);
-    page.on("closed", () => workspaceWindows.delete(page));
+    let loaded = false;
+    let loadFailed = false;
+    let retryTimer;
+    let retryUrl;
+    let retryDelay = 1000;
     const active = () => !page.isDestroyed() && !window.isDestroyed() && mainWindow === window;
+    const retryLoad = () => {
+      if (!retryUrl || !active() || quitting) return;
+      const next = retryUrl;
+      retryUrl = undefined;
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+      void page.loadURL(next).catch((error) => console.error("QM desktop reload failed", next, error));
+    };
+    const scheduleRetry = (destination) => {
+      if (!active() || quitting || retryTimer) return;
+      retryUrl = destination && destination !== "about:blank" && internalUrl(destination, origin) ? destination : url;
+      const delay = retryDelay;
+      retryDelay = Math.min(retryDelay * 2, 15_000);
+      retryTimer = setTimeout(retryLoad, delay);
+      retryTimer.unref?.();
+    };
+    page.on("focus", retryLoad);
+    powerMonitor.on("resume", retryLoad);
+    page.on("closed", () => {
+      workspaceWindows.delete(page);
+      clearTimeout(retryTimer);
+      retryTimer = undefined;
+      retryUrl = undefined;
+      powerMonitor.off("resume", retryLoad);
+    });
     const signIn = (destination) => {
       handedOff = true;
       void beginBrowserSignIn(loginDestination(destination, url, page.webContents.getURL()), destination);
@@ -201,9 +274,31 @@ async function showInstance(url) {
         openExternal(destination);
       }
     };
-    page.webContents.on("render-process-gone", () => stopComputer());
+    page.webContents.on("render-process-gone", (_event, details) => {
+      stopComputer();
+      console.error("QM desktop renderer gone", details);
+      if (details?.reason !== "clean-exit") scheduleRetry(page.webContents.getURL());
+    });
     page.webContents.on("did-start-navigation", (_event, _url, inPlace, mainFrame) => {
-      if (mainFrame && !inPlace) stopComputer();
+      if (mainFrame && !inPlace) {
+        loadFailed = false;
+        retryUrl = undefined;
+        clearTimeout(retryTimer);
+        retryTimer = undefined;
+        stopComputer();
+      }
+    });
+    page.webContents.on("did-fail-load", (_event, errorCode, description, validatedURL, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3 || !loaded) return;
+      console.error("QM desktop load failed", errorCode, description, validatedURL);
+      loadFailed = true;
+      scheduleRetry(validatedURL);
+    });
+    page.webContents.on("did-finish-load", () => {
+      if (loadFailed) return;
+      loaded = true;
+      retryUrl = undefined;
+      retryDelay = 1000;
     });
     page.webContents.on("will-navigate", navigate);
     page.webContents.on("will-redirect", navigate);
@@ -247,6 +342,13 @@ async function showInstance(url) {
     });
   };
   configureNavigation(window);
+  window.on("close", (event) => {
+    if (quitting || process.platform !== "darwin") return;
+    event.preventDefault();
+    if (!window.isFullScreen()) return window.hide();
+    window.once("leave-full-screen", () => window.hide());
+    window.setFullScreen(false);
+  });
   window.on("closed", () => {
     stopComputer();
     for (const child of children) if (!child.isDestroyed()) child.destroy();
@@ -280,17 +382,29 @@ async function start() {
     await writeFile(`${configPath}.tmp`, JSON.stringify({ url }), { mode: 0o600 });
     await rename(`${configPath}.tmp`, configPath);
   };
-  const checkForUpdates = startUpdates(
-    async () => {
-      for (const page of workspaceWindows) if (!page.isDestroyed()) page.setEnabled(false);
-      for (const page of workspaceWindows) {
-        if (page.isDestroyed()) continue;
-        const ready = await page.webContents.executeJavaScript(`(() => {
+  const pagesReady = async () => {
+    for (const page of workspaceWindows) {
+      if (page.isDestroyed()) continue;
+      const ready = await page.webContents.executeJavaScript(`(() => {
         const event = new CustomEvent("qm:prepare-update", { cancelable: true, detail: { ready: false } });
         return window.dispatchEvent(event) && event.detail.ready;
       })()`);
-        if (!ready) return false;
-      }
+      if (!ready) return false;
+    }
+    return true;
+  };
+  let locked = false;
+  const lockWindows = (value) => {
+    if (locked === value) return;
+    locked = value;
+    for (const page of workspaceWindows) if (!page.isDestroyed()) page.setEnabled(!value);
+  };
+  const checkForUpdates = startUpdates(
+    async () => {
+      if (isRecording()) return false;
+      if (!(await pagesReady())) return false;
+      lockWindows(true);
+      if (!(await pagesReady())) return false;
       for (const page of workspaceWindows) {
         if (page.isDestroyed()) continue;
         await page.webContents.executeJavaScript('window.dispatchEvent(new Event("pagehide"))');
@@ -303,9 +417,7 @@ async function start() {
       }
       return true;
     },
-    () => {
-      for (const page of workspaceWindows) if (!page.isDestroyed()) page.setEnabled(true);
-    },
+    () => lockWindows(false),
   );
   const assertSetup = (event) => {
     if (event.sender !== setupWindow?.webContents || event.senderFrame?.url !== setupUrl) {
@@ -349,6 +461,23 @@ async function start() {
     assertWorkspace(event);
     if (!Number.isFinite(deadline)) throw new Error("Invalid computer deadline");
     return callComputer(args, deskOwner(event, clientId), deadline);
+  });
+  ipcMain.handle("qm:meeting-start", (event) => {
+    assertWorkspace(event);
+    return startMeeting();
+  });
+  ipcMain.handle("qm:meeting-stop", (event, discard) => {
+    assertWorkspace(event);
+    return stopRecording(discard === true);
+  });
+  ipcMain.handle("qm:meeting-state", (event) => {
+    assertWorkspace(event);
+    return meetingState();
+  });
+  ipcMain.handle("qm:computer-name", async (event) => {
+    assertWorkspace(event);
+    const { stdout } = await promisify(execFile)("scutil", ["--get", "ComputerName"]);
+    return stdout.trim() || hostname();
   });
   ipcMain.handle("qm:current-instance", (event) => {
     assertSetup(event);
@@ -396,6 +525,23 @@ async function start() {
           { role: "quit" },
         ],
       },
+      {
+        label: "File",
+        submenu: [
+          {
+            label: "New Session",
+            accelerator: "CmdOrCtrl+N",
+            click: () => {
+              const window = BrowserWindow.getFocusedWindow() ?? mainWindow;
+              if (window && !window.isDestroyed() && workspaceWindows.has(window)) {
+                window.show();
+                window.webContents.send("qm:new-session");
+              }
+            },
+          },
+          ...meetingMenu(),
+        ],
+      },
       { role: "editMenu" },
       {
         label: "View",
@@ -430,6 +576,13 @@ async function start() {
       { role: "windowMenu" },
     ]),
   );
+  configureMeetings({
+    request: instanceRequest,
+    openNotes,
+    publish: (state) => {
+      for (const page of workspaceWindows) if (!page.isDestroyed()) page.webContents.send("qm:meeting-state", state);
+    },
+  });
   app.on("activate", () => {
     if (focusComputerPermissions()) return;
     if (setupWindow) setupWindow.show();
@@ -444,9 +597,15 @@ async function start() {
   else showSetup();
 }
 
-app.on("before-quit", () => {
+app.on("before-quit", (event) => {
   quitting = true;
   stopComputer();
+  if (!isRecording()) return;
+  event.preventDefault();
+  void quitRecording().finally(() => app.quit());
+});
+autoUpdater.on("before-quit-for-update", () => {
+  quitting = true;
 });
 app.on("window-all-closed", () => {
   stopComputer();

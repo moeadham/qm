@@ -1,11 +1,23 @@
 import { html, nothing, render, type TemplateResult } from "lit";
-import { Box, Brain, Clock, Files, Folder, KeyRound, Repeat, Rocket, ShieldUser, Webhook, type IconNode } from "lucide";
+import {
+  Bot,
+  Box,
+  Brain,
+  Clock,
+  Files,
+  Folder,
+  KeyRound,
+  Repeat,
+  Rocket,
+  ShieldUser,
+  Webhook,
+  type IconNode,
+} from "lucide";
 import { deepLinkPath, isPlainLeftClick, UI_BASE } from "./deep-link";
 import { nextGridIndex } from "./grid-nav";
-import { setScopedSession } from "./session-scope";
 import { ADMIN_HOME_URL, appState, can, switchView } from "./shell";
 import { icon } from "./icons";
-import type { View } from "./shell-state";
+import { personasState, type View } from "./shell-state";
 
 interface Destination {
   view: View | null;
@@ -35,15 +47,16 @@ export function destinations(): Destination[] {
     to("crons", Clock, "Crons", "Work that runs on a schedule"),
     to("webhooks", Webhook, "Webhooks", "Inbound events that wake QM"),
     to("keychain", KeyRound, "Keychain", "Connected accounts and credentials"),
-    to("deploys", Rocket, "Apps", "What QM has shipped for you"),
+    to("apps", Rocket, "Apps", "What QM has shipped for you"),
     to("memory", Brain, "Memory", "What QM remembers about your work"),
     to("skills", Box, "Skills", "Reusable procedures QM can follow"),
   ];
+  if (personasState.enabled) list.push(to("personas", Bot, "Bots", "Reusable roles you can chat with"));
   if (can("loops")) list.push(to("loops", Repeat, "Loops", "Standing work QM keeps pushing forward"));
-  if (can("admin")) {
+  if (can("admin") || can("owner")) {
     list.push({
       view: null,
-      href: ADMIN_HOME_URL,
+      href: can("admin") ? ADMIN_HOME_URL : ADMIN_HOME_URL.replace(/\/history$/, "/governance"),
       glyph: ShieldUser,
       label: "Admin",
       blurb: "Org settings, people, and policy",
@@ -52,10 +65,26 @@ export function destinations(): Destination[] {
   return list;
 }
 
+const SIDEBAR_VIEWS: readonly View[] = ["personas", "apps"];
+
+type SidebarDestination = Destination & { view: View };
+
+const inSidebar = (d: Destination): d is SidebarDestination => d.view !== null && SIDEBAR_VIEWS.includes(d.view);
+
+export function sidebarDestinations(): SidebarDestination[] {
+  return destinations()
+    .filter(inSidebar)
+    .sort((a, b) => SIDEBAR_VIEWS.indexOf(a.view) - SIDEBAR_VIEWS.indexOf(b.view));
+}
+
+function browseDestinations(): Destination[] {
+  return destinations().filter((d) => !inSidebar(d));
+}
+
 export function openBrowse(): void {
   if (browseState.open) return;
   browseState.open = true;
-  const current = destinations().findIndex((d) => d.view === appState.currentView);
+  const current = browseDestinations().findIndex((d) => d.view === appState.currentView);
   browseState.sel = current >= 0 ? current : 0;
   draw();
   requestAnimationFrame(() => host?.querySelector<HTMLElement>(".browse-tile.selected")?.focus());
@@ -86,12 +115,11 @@ function go(d: Destination): void {
     location.href = d.href;
     return;
   }
-  setScopedSession(null);
   switchView(d.view);
 }
 
 function onGridKeydown(e: KeyboardEvent): void {
-  const list = destinations();
+  const list = browseDestinations();
   if (e.key === "Escape") {
     e.preventDefault();
     closeBrowse();
@@ -150,7 +178,7 @@ function paletteTpl(): TemplateResult {
           <span class="browse-title">Browse</span>
           <span class="chat-search-kbd">esc</span>
         </div>
-        <div class="browse-grid" role="group" aria-label="Destinations">${destinations().map(tile)}</div>
+        <div class="browse-grid" role="group" aria-label="Destinations">${browseDestinations().map(tile)}</div>
       </div>
     </div>
   `;

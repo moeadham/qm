@@ -1,10 +1,12 @@
 import { API } from "@discordjs/core";
+import { recordAuditInBinding } from "../audit/audit-log.ts";
 import { REST } from "@discordjs/rest";
 import { mintSignedPayload, verifySignedPayload } from "../auth/signed-token.ts";
 import { DISCORD_PRINCIPAL_PREFIX as ALIAS_PREFIX, personIds } from "../directory/person.ts";
 import type { AuditLog } from "../audit/audit-log.ts";
-import type { PrincipalLink, PrincipalLinkService } from "./principal-links.ts";
-import { isDiscordSnowflake } from "../util/message-tag.ts";
+import type { PrincipalLinkService } from "./principal-links.ts";
+import type { UserLink } from "./user-store.ts";
+import { isDiscordSnowflake } from "../discord/snowflake.ts";
 
 const TICKET_TTL_MS = 30 * 60_000;
 
@@ -14,6 +16,14 @@ export const DISCORD_LINK_CALLBACK_PATH = "/v1/discord-link/callback";
 export function discordAlias(userId: string): string {
   if (!isDiscordSnowflake(userId)) throw new Error("invalid Discord user id");
   return `${ALIAS_PREFIX}${userId}`;
+}
+
+export function discordLinkEvidence(user: { id: string; username: string }): string {
+  return `Discord OAuth user ${user.id} (${user.username})`;
+}
+
+export function discordUsernameFromEvidence(evidence: string): string | undefined {
+  return /^Discord OAuth user \d+ \((.+)\)$/.exec(evidence)?.[1];
 }
 
 export function linkedDiscordId(principalId: string): string | undefined {
@@ -116,15 +126,15 @@ export async function unlinkDiscordAccount(
   deps: {
     links: Pick<PrincipalLinkService, "unlink">;
     identity?: { refresh(force?: boolean): Promise<void> };
-    auditLog?: Pick<AuditLog, "record">;
+    auditLog?: Pick<AuditLog, "record" | "recordMany">;
   },
   discordId: string,
   actor: string,
-): Promise<PrincipalLink | null> {
+): Promise<UserLink | null> {
   const link = await deps.links.unlink(discordAlias(discordId));
   if (!link) return null;
   await deps.identity?.refresh(true);
-  deps.auditLog?.record({
+  recordAuditInBinding(deps.auditLog, {
     at: Date.now(),
     principalId: actor,
     action: "discord_link.delete",

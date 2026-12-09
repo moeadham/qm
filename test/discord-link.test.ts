@@ -8,7 +8,8 @@ import { join } from "node:path";
 import { createServer as createHttpServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createServer } from "../src/api/server.ts";
-import { buildApp, type BuiltApp } from "../src/wiring.ts";
+import type { Core } from "../src/wiring.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { signRequest } from "../src/auth/source-auth.ts";
 import { mintSignedPayload } from "../src/auth/signed-token.ts";
 import { installPrincipalLinks } from "../src/directory/person.ts";
@@ -57,16 +58,12 @@ async function headers(method: string, path: string, principal?: string): Promis
 function start(
   discordUser: () => string,
   tokenStatus: () => number = () => 200,
-): { base: string; built: BuiltApp; close: () => Promise<void> } {
+): { base: string; built: Core; close: () => Promise<void> } {
   const discord = fakeDiscord(discordUser, tokenStatus);
   const built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "discord-link-")) }));
   const server = createServer(built.app, {
+    ...testCore(built),
     signingSecret: SECRET,
-    replayDedupe: built.replayDedupe,
-    oauthFlows: built.oauthFlows,
-    auditLog: built.auditLog,
-    identity: built.identity,
-    principalLinks: built.principalLinks,
     portalUrl: "https://qm.example.test",
     oauthEnv: { DISCORD_APPLICATION_ID: "app-1", DISCORD_CLIENT_SECRET: "app-secret" } as NodeJS.ProcessEnv,
     discordApiUrl: urlOf(discord),
@@ -78,6 +75,7 @@ function start(
     close: async () => {
       await new Promise<void>((r) => server.close(() => r()));
       await new Promise<void>((r) => discord.close(() => r()));
+      await built.runtime.stop();
       installPrincipalLinks(null);
     },
   };
@@ -234,4 +232,10 @@ test("a rejected Discord code fails the link and reports why", async () => {
     errors.mock.restore();
     await srv.close();
   }
+});
+
+test("the browser reaches Discord link status and unlink through core's /api aliases", async () => {
+  const { apiAlias } = await import("../src/api/browser-session.ts");
+  assert.equal(apiAlias("GET", "/api/discord-link"), "/v1/discord-link");
+  assert.equal(apiAlias("DELETE", "/api/discord-link"), "/v1/discord-link");
 });

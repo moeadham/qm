@@ -11,8 +11,8 @@ export function brandName(): string {
   return document.querySelector<HTMLMetaElement>('meta[name="brand-self-label"]')?.content || "QM";
 }
 
-export function brandMark(): TemplateResult {
-  return html`<span class="brand-mark" aria-hidden="true"></span>`;
+export function brandMark(iconUrl?: string): TemplateResult {
+  return html`<span class="brand-mark" aria-hidden="true">${photoTpl(iconUrl)}</span>`;
 }
 
 const SWELL_PATH =
@@ -62,35 +62,6 @@ export function workingWave(): TemplateResult {
     label: "Agent is working",
     cls: "working-wave",
   });
-}
-
-export function slackMark(size = 14): TemplateResult {
-  return html`<svg
-    class="slack-mark"
-    width=${size}
-    height=${size}
-    viewBox="0 0 127 127"
-    role="img"
-    aria-label="Slack"
-    focusable="false"
-  >
-    <path
-      d="M27.2 80c0 7.3-5.9 13.2-13.2 13.2C6.7 93.2.8 87.3.8 80c0-7.3 5.9-13.2 13.2-13.2h13.2V80zm6.6 0c0-7.3 5.9-13.2 13.2-13.2 7.3 0 13.2 5.9 13.2 13.2v33c0 7.3-5.9 13.2-13.2 13.2-7.3 0-13.2-5.9-13.2-13.2V80z"
-      fill="#E01E5A"
-    />
-    <path
-      d="M47 27c-7.3 0-13.2-5.9-13.2-13.2C33.8 6.5 39.7.6 47 .6c7.3 0 13.2 5.9 13.2 13.2V27H47zm0 6.7c7.3 0 13.2 5.9 13.2 13.2 0 7.3-5.9 13.2-13.2 13.2H13.9C6.6 60.1.7 54.2.7 46.9c0-7.3 5.9-13.2 13.2-13.2H47z"
-      fill="#36C5F0"
-    />
-    <path
-      d="M99.9 46.9c0-7.3 5.9-13.2 13.2-13.2 7.3 0 13.2 5.9 13.2 13.2 0 7.3-5.9 13.2-13.2 13.2H99.9V46.9zm-6.6 0c0 7.3-5.9 13.2-13.2 13.2-7.3 0-13.2-5.9-13.2-13.2V13.8C66.9 6.5 72.8.6 80.1.6c7.3 0 13.2 5.9 13.2 13.2v33.1z"
-      fill="#2EB67D"
-    />
-    <path
-      d="M80.1 99.8c7.3 0 13.2 5.9 13.2 13.2 0 7.3-5.9 13.2-13.2 13.2-7.3 0-13.2-5.9-13.2-13.2V99.8h13.2zm0-6.6c-7.3 0-13.2-5.9-13.2-13.2 0-7.3 5.9-13.2 13.2-13.2h33.1c7.3 0 13.2 5.9 13.2 13.2 0 7.3-5.9 13.2-13.2 13.2H80.1z"
-      fill="#ECB22E"
-    />
-  </svg>`;
 }
 
 export function discordMark(size = 14): TemplateResult {
@@ -146,6 +117,7 @@ export interface MenuSelectOption {
   value: string | null;
   label: string;
   glyph?: IconNode;
+  description?: string;
   disabledHint?: string;
 }
 
@@ -187,7 +159,9 @@ export function menuSelect(props: {
         }}
       >
         <span class="menu-option-label menu-select-option"
-          >${o.glyph ? icon(o.glyph, 14) : nothing}<span>${o.label}</span></span
+          >${o.glyph ? icon(o.glyph, 14) : nothing}<span
+            >${o.label}${o.description ? html`<small class="menu-option-desc">${o.description}</small>` : nothing}</span
+          ></span
         >
         ${active ? icon(Check, 15) : nothing}
       </button>
@@ -257,6 +231,12 @@ export function initials(s: string): string {
   return (two || "?").toUpperCase();
 }
 
+export function hashOf(key: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < key.length; i++) hash = Math.imul(hash ^ key.charCodeAt(i), 16777619);
+  return hash >>> 0;
+}
+
 function avatarHue(key: string): number {
   let hash = 0;
   for (let i = 0; i < key.length; i++) hash = (hash * 31 + key.charCodeAt(i)) % 360;
@@ -264,32 +244,33 @@ function avatarHue(key: string): number {
 }
 
 export function avatarTpl(person: { key: string; name: string; avatarUrl?: string }): TemplateResult {
-  const photo = person.avatarUrl?.startsWith("https://") ? person.avatarUrl : undefined;
   return html`<span
     class="inbox-avatar"
     style=${`--avatar-hue:${avatarHue(person.key)}`}
     ${tip(person.name)}
     aria-hidden="true"
   >
-    ${initials(person.name)}
-    ${
-      photo
-        ? keyed(
-            photo,
-            html`<img
-              src=${photo}
-              alt=""
-              loading="lazy"
-              decoding="async"
-              referrerpolicy="no-referrer"
-              @error=${(event: Event) => {
-                (event.currentTarget as HTMLImageElement).hidden = true;
-              }}
-            />`,
-          )
-        : nothing
-    }
+    ${initials(person.name)} ${photoTpl(person.avatarUrl)}
   </span>`;
+}
+
+function photoTpl(url: string | undefined): ReturnType<typeof keyed> | typeof nothing {
+  const photo = url?.startsWith("https://") ? url : undefined;
+  return photo
+    ? keyed(
+        photo,
+        html`<img
+          src=${photo}
+          alt=""
+          loading="lazy"
+          decoding="async"
+          referrerpolicy="no-referrer"
+          @error=${(event: Event) => {
+            (event.currentTarget as HTMLImageElement).hidden = true;
+          }}
+        />`,
+      )
+    : nothing;
 }
 
 export function relTime(ms: number): string {
@@ -306,21 +287,6 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-const RENDERABLE_IMAGE_TYPES = new Set([
-  "image/png",
-  "image/jpeg",
-  "image/jpg",
-  "image/pjpeg",
-  "image/gif",
-  "image/webp",
-  "image/avif",
-  "image/bmp",
-  "image/apng",
-  "image/x-icon",
-  "image/vnd.microsoft.icon",
-  "image/x-ms-bmp",
-]);
-
 export function attachmentGallery<T>(
   attachments: readonly T[],
   isImage: (attachment: T) => boolean,
@@ -333,10 +299,6 @@ export function attachmentGallery<T>(
     ${images.length ? html`<div class="attachment-images">${images.map(renderAttachment)}</div>` : nothing}
     ${documents.length ? html`<div class="attachment-documents">${documents.map(renderAttachment)}</div>` : nothing}
   </div>`;
-}
-
-export function browserRenderableImage(mimeType?: string): boolean {
-  return RENDERABLE_IMAGE_TYPES.has((mimeType ?? "").split(";")[0]!.trim().toLowerCase());
 }
 
 const copyFeedback = new WeakMap<HTMLButtonElement, ReturnType<typeof setTimeout>>();
@@ -429,6 +391,11 @@ export function setFormMenuValue(control: HTMLElement | null, value: string, lab
   if (activeOption) activeOption.append(iconElement(Check, 15));
 }
 
+export function fileLabel(name: string, size?: number): TemplateResult {
+  return html`<span dir="auto">${name}</span
+    >${typeof size === "number" ? html`<small>${formatBytes(size)}</small>` : nothing}`;
+}
+
 export function chipBadge(
   glyph: IconNode,
   name: string,
@@ -437,8 +404,7 @@ export function chipBadge(
   download = false,
   mimetype?: string,
 ): TemplateResult {
-  const inner = html`${icon(glyph, 14)}<span dir="auto">${name}</span
-    >${typeof size === "number" ? html`<small>${formatBytes(size)}</small>` : nothing}`;
+  const inner = html`${icon(glyph, 14)}${fileLabel(name, size)}`;
   if (!href) return html`<span class="file-chip">${inner}</span>`;
   if (download) return html`<a class="file-chip" href=${href} download=${name}>${inner}</a>`;
   return html`<span class="file-chip-group"

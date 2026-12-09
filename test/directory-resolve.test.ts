@@ -5,29 +5,37 @@ import type { Server } from "node:http";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildApp, type BuiltApp } from "../src/wiring.ts";
+import { type Core } from "../src/wiring.ts";
+import { buildApp, testCore } from "./support/build-app.ts";
 import { signedRequestHeaders } from "../plugins/chassis/src/source-auth-sign.ts";
 import { signRequest } from "../src/auth/source-auth.ts";
 import { createServer } from "../src/api/server.ts";
 import { mintCapabilityToken, CAPABILITY_TTL_MS } from "../src/auth/capability-token.ts";
 import { CoreClient } from "./live-slack/core.ts";
 import { testConfig } from "./support/test-config.ts";
+import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
+import { personalScope } from "../src/types.ts";
 
 const SECRET = "directory-resolve-secret".repeat(3);
 
 describe("GET /v1/directory/resolve (agent looks up a teammate's mention id)", async () => {
   let server: Server;
   let base: string;
-  let built: BuiltApp;
+  let built: Core;
 
   const cap = await mintCapabilityToken(
-    { actorId: "U1", scopeId: "personal:U1", exp: Date.now() + CAPABILITY_TTL_MS },
+    { actorId: "U1", scopeId: personalScope("U1"), exp: Date.now() + CAPABILITY_TTL_MS },
     SECRET,
   );
 
   before(async () => {
     built = buildApp(testConfig({ dataDir: mkdtempSync(join(tmpdir(), "dir-resolve-")), signingSecret: SECRET }));
-    server = createServer(built.app, { signingSecret: SECRET, scheduler: built.scheduler });
+    server = createServer(built.app, {
+      ...testCore(built),
+      replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
+      signingSecret: SECRET,
+    });
     await new Promise<void>((resolve) => server.listen(0, resolve));
     base = `http://localhost:${(server.address() as AddressInfo).port}`;
     await built.app.upsertDirectory([
@@ -61,6 +69,32 @@ describe("GET /v1/directory/resolve (agent looks up a teammate's mention id)", a
       assert.equal(response.status, 200);
       assert.deepEqual(await response.json(), { member });
     }
+  });
+
+  it("channel lookup offers public channels and private ones the person is in, exact name first, then prefix matches", async () => {
+    await built.app.upsertChannels(
+      [
+        { channelId: "CPUBLIC", name: "public", isPrivate: false },
+        { channelId: "CPUB", name: "pub", isPrivate: false },
+        { channelId: "CLAUNCH", name: "launch-pub", isPrivate: false },
+        { channelId: "CSECRET", name: "pub-secret", isPrivate: true },
+        { channelId: "COTHER", name: "pub-other-team", isPrivate: true },
+      ],
+      [
+        { channelId: "CSECRET", principalId: "carol@acme.com" },
+        { channelId: "COTHER", principalId: "alice@acme.com" },
+      ],
+    );
+    const path = `/v1/directory/channels?principalId=${encodeURIComponent("carol@acme.com")}&q=%23pub`;
+    assert.equal((await fetch(`${base}${path}`)).status, 401);
+    const response = await fetch(`${base}${path}`, { headers: signedRequestHeaders(SECRET, "GET", path) });
+    assert.equal(response.status, 200);
+    const { channels } = (await response.json()) as { channels: Array<{ scopeId: string; isPrivate: boolean }> };
+    assert.deepEqual(
+      channels.map((channel) => channel.scopeId),
+      ["channel:CPUB", "channel:CSECRET", "channel:CPUBLIC", "channel:CLAUNCH"],
+    );
+    assert.equal(channels.find((channel) => channel.scopeId === "channel:CSECRET")?.isPrivate, true);
   });
 
   it("resolves a name to a single match carrying the slackId needed to @-mention", async () => {
@@ -148,7 +182,8 @@ describe("GET /v1/directory/resolve (agent looks up a teammate's mention id)", a
     assert.equal((await post(body)).status, 200);
     assert.equal(await built.directory.channelPrivacy("C_OTHER"), false);
     assert.equal(await built.directory.channelMember("C_LIVE", "U1"), true);
-    assert.equal((await post({ ...body, channelsSyncedAt: 20 })).status, 409);
+    assert.equal((await post({ ...body, channelsSyncedAt: 20, channelMembers: [] })).status, 200);
+    assert.equal(await built.directory.channelMember("C_LIVE", "U1"), true);
     for (const invalid of [
       { ...body, channelsSyncedAt: undefined },
       { ...body, channelMembers: undefined },
@@ -161,10 +196,10 @@ describe("GET /v1/directory/resolve (agent looks up a teammate's mention id)", a
 describe("a deployment without the Slack surface (the directory store is never populated)", async () => {
   let server: Server;
   let base: string;
-  let built: BuiltApp;
+  let built: Core;
 
   const cap = await mintCapabilityToken(
-    { actorId: "dana@acme.com", scopeId: "personal:dana@acme.com", exp: Date.now() + CAPABILITY_TTL_MS },
+    { actorId: "dana@acme.com", scopeId: personalScope("dana@acme.com"), exp: Date.now() + CAPABILITY_TTL_MS },
     SECRET,
   );
 
@@ -176,10 +211,14 @@ describe("a deployment without the Slack surface (the directory store is never p
         emailAuthPrincipals: ["dana@acme.com"],
       }),
     );
-    server = createServer(built.app, { signingSecret: SECRET, scheduler: built.scheduler });
+    server = createServer(built.app, {
+      ...testCore(built),
+      replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
+      signingSecret: SECRET,
+    });
     await new Promise<void>((resolve) => server.listen(0, resolve));
     base = `http://localhost:${(server.address() as AddressInfo).port}`;
-    const session = await built.sessions.getOrCreateByThread("web:1", "dm", "personal:rex@acme.com");
+    const session = await built.sessions.getOrCreateByThread("web:1", "dm", personalScope("rex@acme.com"));
     await built.sessions.addParticipant(session.id, "rex@acme.com");
   });
 
@@ -211,6 +250,19 @@ describe("a deployment without the Slack surface (the directory store is never p
     assert.deepEqual(
       (await matchesOf("rex")).map((m) => m.principalId),
       ["rex@acme.com"],
+    );
+  });
+
+  it("lists a signed-in person under the name stored at sign-in, and finds them by it", async () => {
+    const oidc = "oidc:issuer:ruth";
+    const session = await built.sessions.getOrCreateByThread("web:2", "dm", personalScope(oidc));
+    await built.sessions.addParticipant(session.id, oidc);
+    await built.users.setDisplayName(oidc, "Ruth Founder");
+    const res = await get(`/v1/directory/resolve?q=${encodeURIComponent("ruth f")}`);
+    const { matches } = (await res.json()) as { matches: Array<{ principalId: string; displayName: string }> };
+    assert.deepEqual(
+      matches.map((m) => [m.principalId, m.displayName]),
+      [[oidc, "Ruth Founder"]],
     );
   });
 
@@ -250,11 +302,12 @@ describe("qualification membership readiness with signed portal identity enforce
       [{ channelId: "CQA", principalId: "qa@example.com" }],
     );
     const server = createServer(app.app, {
+      ...testCore(app),
+      replayDedupe: createPostgresReplayDedupe(testDatabaseUrl()),
       signingSecret: SECRET,
       portalIdentitySecret: portalSecret,
       capabilitySecret: "readiness-capability-key-distinct-from-source",
       requireSignedPortalIdentity: true,
-      identity: app.identity,
     });
     await new Promise<void>((resolve) => server.listen(0, resolve));
     const base = `http://localhost:${(server.address() as AddressInfo).port}`;

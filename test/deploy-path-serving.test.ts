@@ -10,10 +10,15 @@ import { createInsecureTestServer } from "../src/api/server.ts";
 import { createDeployStore } from "../src/deploy/deploy-store.ts";
 import { createDeployService } from "../src/deploy/deploy-service.ts";
 import { createAclStore } from "../src/acl/acl-store.ts";
-import { createDirectoryStore } from "../src/directory/directory-store.ts";
 import { createIdentityService } from "../src/identity/identity-service.ts";
-import { createMemorySessionStore } from "../src/sessions/memory-session-store.ts";
 import { scopeId } from "../src/types.ts";
+import { singleProcessDeps } from "./support/single-process.ts";
+import { createPostgresDirectoryStore } from "../src/directory/postgres-directory-store.ts";
+import { createPostgresSessionStore } from "../src/sessions/postgres-session-store.ts";
+import { testDatabaseUrl, testDeployBackings, testMap } from "./support/test-database.ts";
+import { createPostgresGrantStore } from "../src/acl/postgres-grant-store.ts";
+import { companyTest } from "./support/app-handle.ts";
+import { testCore } from "./support/build-app.ts";
 
 const auditLog = { record() {}, events: async () => [], tail: async () => [] };
 
@@ -34,7 +39,7 @@ function httpGet(
 }
 
 async function fixture(
-  deps: Parameters<typeof createInsecureTestServer>[1],
+  deps: Partial<Parameters<typeof createInsecureTestServer>[1]>,
   upstreamContentType = "text/html; charset=utf-8",
   upstreamHeaders: Record<string, string> = {},
 ) {
@@ -44,8 +49,10 @@ async function fixture(
   });
   upstream.listen(0);
   const upstreamPort = (upstream.address() as AddressInfo).port;
-  const deployStore = createDeployStore();
+  const backings = testDeployBackings();
+  const deployStore = createDeployStore(backings);
   const deploy = createDeployService({
+    ...singleProcessDeps(),
     deployStore,
     provider: {
       profile: { managedScaleToZero: false },
@@ -53,15 +60,15 @@ async function fixture(
       destroy: async () => {},
     },
     auditLog,
-    acl: createAclStore(),
+    acl: createAclStore(createPostgresGrantStore(testDatabaseUrl())),
     deployDir: mkdtempSync(join(tmpdir(), "path-serving-")),
   });
   const app = createApp({
     deploy,
-    acl: createAclStore(),
-    directory: createDirectoryStore(),
-    sessions: createMemorySessionStore(),
-    identity: createIdentityService(),
+    acl: createAclStore(createPostgresGrantStore(testDatabaseUrl())),
+    directory: createPostgresDirectoryStore(testDatabaseUrl()),
+    sessions: createPostgresSessionStore(backings.databaseUrl),
+    identity: createIdentityService(testMap(), { externalMembers: testMap() }),
   } as unknown as Parameters<typeof createApp>[0]);
   await app.deploy({
     ownerScopeId: scopeId("personal", "alice@example.com"),
@@ -70,7 +77,7 @@ async function fixture(
     files: [],
     name: "mysite",
   });
-  const server = createInsecureTestServer(app, deps);
+  const server = createInsecureTestServer(app, { ...testCore(), ...deps });
   server.listen(0);
   const port = (server.address() as AddressInfo).port;
   const close = async () => {
@@ -131,7 +138,27 @@ test("subdomain serving stays unsandboxed — each app already has its own origi
   }
 });
 
-test("a /d/ document navigation upgrades to the app's subdomain once one is configured", async () => {
+test("a company without an app handle keeps /d/ document navigations in place", async () => {
+  const f = await fixture({
+    deployAppsDomain: "apps.example.com",
+    deployGateSecret: "gate-secret",
+    deployAppsSessionSecret: "portal-session-secret",
+    deployAppsLoginUrl: "https://portal.example.com",
+  });
+  try {
+    const nav = await httpGet(f.port, "/d/mysite/", {
+      "x-as-principal": "alice@example.com",
+      "sec-fetch-dest": "document",
+      Accept: "text/html",
+    });
+    assert.equal(nav.status, 200);
+    assert.equal(nav.body, "UPSTREAM OK");
+  } finally {
+    await f.close();
+  }
+});
+
+companyTest("a /d/ document navigation upgrades to the app's subdomain once one is configured", async () => {
   const f = await fixture({
     deployAppsDomain: "apps.example.com",
     deployGateSecret: "gate-secret",
@@ -145,7 +172,7 @@ test("a /d/ document navigation upgrades to the app's subdomain once one is conf
       Accept: "text/html",
     });
     assert.equal(nav.status, 302);
-    assert.equal(nav.headers.location, "https://mysite.apps.example.com/page?a=1");
+    assert.equal(nav.headers.location, "https://acme1-mysite.apps.example.com/page?a=1");
 
     const sub = await httpGet(f.port, "/d/mysite/app.js", { "x-as-principal": "alice@example.com" });
     assert.equal(sub.status, 200, "subresource fetches keep proxying so open tabs never break");

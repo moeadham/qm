@@ -1,6 +1,6 @@
-import { redactSecrets } from "../harness/redact-secrets.ts";
-import { safeClip } from "../surfaces/safe-cut.ts";
-import type { ToolCallView } from "../surfaces/surface-core-client.ts";
+import { redactSecrets } from "../../plugins/chassis/src/redact-secrets.ts";
+import { safeClip } from "../slack/safe-cut.ts";
+import type { ToolCallView } from "../surfaces/turn-flow.ts";
 import { escapeMarkdown } from "./approval-cards.ts";
 
 const TOOL_ARGS_LIMIT = 300;

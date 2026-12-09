@@ -1,17 +1,17 @@
 import { MessageFlags } from "@discordjs/core";
 import { userFacingFailureClause } from "../core/failure-copy.ts";
 import { isSubagentThreadRef } from "../sessions/session-syscalls.ts";
-import { renderConversationView, type RecentMessage } from "../surfaces/conversation.ts";
-import { closeOpenFence, safeClip } from "../surfaces/safe-cut.ts";
+import { MAX_RECENT_MESSAGES, renderConversationView, type RecentMessage } from "../slack/conversation.ts";
+import { closeOpenFence, safeClip } from "../slack/safe-cut.ts";
 import {
   hasRunDelivery,
   turnFailureText,
   type CoreTurnBody,
-  type TurnFlow,
+  type FollowingTurnFlow,
   type TurnHooks,
 } from "../surfaces/turn-flow.ts";
 import type { ActorAssertion, TurnOrigin, TurnResult } from "../types.ts";
-import { errMessage, reportFailure, reportFailureAs, swallowAs } from "../util/errors.ts";
+import { errMessage, reportFailure, reportFailureAs, swallow, swallowAs } from "../util/errors.ts";
 import {
   DISCORD_MESSAGE_LIMIT,
   discordDisplayName,
@@ -27,28 +27,24 @@ import {
 } from "./api.ts";
 import { activityHeader, activityKind, toolCallLine, type ActivityKind } from "./activity-status.ts";
 import type { DiscordCoreClient, WatchableRun } from "./core.ts";
-import type { ToolCallView } from "../surfaces/surface-core-client.ts";
+import type { ToolCallView } from "../surfaces/turn-flow.ts";
 import { downloadDiscordFile, receiveDiscordFiles, sendDiscordFiles } from "./files.ts";
 import { emojiCharFor } from "../slack/emoji-map.ts";
 import type { ThreadTracker } from "../slack/message-gating.ts";
 import { alignMarkdownTables } from "../slack/mrkdwn.ts";
-import { extractReactions, stripReactionDirectives } from "../slack/reactions.ts";
-
-const MAX_REACTIONS = 5;
+import {
+  extractReactions,
+  reactionInstruction,
+  stripReactionDirectives,
+  withinReactionBudget,
+} from "../surfaces/reactions.ts";
+import { AWAITING_APPROVAL } from "../surfaces/approval-cards.ts";
 
 interface VoiceNote {
   transcript?: string;
   note?: string;
   downloaded?: { url: string; bytes: Uint8Array };
 }
-
-export const DISCORD_REACTION_INSTRUCTION =
-  "When the user explicitly asks you to add an emoji reaction, actually react by writing the directive " +
-  "`[[react: name1 name2]]` in your reply, using emoji short-names with NO colons (e.g. `[[react: eyes white_check_mark]]`, " +
-  "`[[react: +1]]`, `[[react: tada]]`). Typing an emoji into your prose does nothing; only the directive adds a real " +
-  "Discord reaction. The directive is stripped from what the user sees and the reactions (up to 5) go on the message " +
-  "you're answering, so a reply can be just the directive. To react to a different message, use your surface tool's " +
-  "react action with that message's id.";
 
 function triggerMessageId(origin: TurnOrigin | undefined): string | undefined {
   if (origin?.kind === "human") return origin.messageTs;
@@ -58,7 +54,6 @@ function triggerMessageId(origin: TurnOrigin | undefined): string | undefined {
 
 const THREAD_CHANNEL_TYPES = new Set([10, 11, 12]);
 const TYPING_REFRESH_MS = 8_000;
-const CONTEXT_MESSAGES = 20;
 const THREAD_NAME_LIMIT = 90;
 const THREAD_ALREADY_EXISTS = 160004;
 const CHANNEL_CACHE_LIMIT = 5_000;
@@ -124,7 +119,7 @@ export function threadRefForChannel(channel: DiscordChannel): string | undefined
 export function createDiscordBot(deps: {
   api: DiscordApi;
   core: DiscordCoreClient;
-  flow: TurnFlow;
+  flow: FollowingTurnFlow;
   guildIds: ReadonlySet<string>;
   self: { id: string; username: string };
   threads: ThreadTracker;
@@ -234,11 +229,19 @@ export function createDiscordBot(deps: {
   }
 
   async function threadContext(place: Place, trigger: DiscordMessage): Promise<Partial<CoreTurnBody>> {
-    const raw = await (
+    let contextNote: string | undefined;
+    const fetched = await (
       place.openedFrom
-        ? api.recentMessages(place.openedFrom, CONTEXT_MESSAGES, trigger.id)
-        : api.recentMessages(place.channelId, CONTEXT_MESSAGES)
-    ).catch(swallowAs("discord: thread history", [] as DiscordMessage[]));
+        ? api.recentMessages(place.openedFrom, MAX_RECENT_MESSAGES + 1, trigger.id)
+        : api.recentMessages(place.channelId, MAX_RECENT_MESSAGES + 1)
+    ).catch((error: unknown) => {
+      swallow("discord: thread history", error);
+      contextNote = "Discord context could not be read; earlier messages may be missing.";
+      return [] as DiscordMessage[];
+    });
+    if (fetched.length > MAX_RECENT_MESSAGES)
+      contextNote = "Discord history is truncated; older messages may be absent.";
+    const raw = fetched.slice(0, MAX_RECENT_MESSAGES);
     const nameById = new Map<string, string>([[self.id, self.username]]);
     for (const m of raw) nameById.set(m.author.id, discordDisplayName(m.author));
     const messages: RecentMessage[] = raw
@@ -252,13 +255,12 @@ export function createDiscordBot(deps: {
         ...(m.author.id === self.id ? { isSelf: true } : {}),
       }));
     const rendered = renderConversationView({
-      channel: { kind: "channel", ...(place.channelName ? { name: place.channelName } : {}) },
-      members: [],
+      channel: { kind: "channel" },
       messages,
       here: place.openedFrom ? { kind: "top-level" } : { kind: "thread", youOpenedIt: place.youOpenedIt === true },
-      files: [],
-      omittedFiles: [],
       nameById,
+      refOf: (id) => id,
+      ...(contextNote ? { contextNote } : {}),
     });
     return {
       ...(rendered.header ? { conversationHeader: rendered.header } : {}),
@@ -351,7 +353,7 @@ export function createDiscordBot(deps: {
     const channelId = await messageHomeChannel({ channel: channelOf }, threadId, messageId).catch(
       swallowAs("discord: reaction channel", threadId),
     );
-    for (const name of names.slice(0, MAX_REACTIONS)) {
+    for (const name of names) {
       const emoji = emojiCharFor(name);
       if (emoji) await api.react(channelId, messageId, emoji).catch(swallowAs("discord: react", undefined));
     }
@@ -362,7 +364,7 @@ export function createDiscordBot(deps: {
     if (result.status === "refused" || result.status === "failed")
       return addressed ? `⚠️ ${userFacingFailureClause(result)}` : "";
     if (result.status !== "pending_approval" || !addressed) return "";
-    if (!result.pendingApprovals?.length) return result.reason ?? "This conversation is waiting on a pending approval.";
+    if (!result.pendingApprovals?.length) return result.reason ?? AWAITING_APPROVAL;
     return dm ? "" : "I sent you a DM to approve before I continue.";
   }
 
@@ -384,7 +386,13 @@ export function createDiscordBot(deps: {
         ? Promise.resolve(new Response(new Uint8Array(downloaded.bytes)))
         : fetch(url, init);
     const { attachments, issues } = files.length
-      ? await receiveDiscordFiles(files, (bytes) => core.stageBlob(bytes), discordDisplayName(m.author), reuse)
+      ? await receiveDiscordFiles(
+          files,
+          (bytes) => core.stageBlob(bytes),
+          discordDisplayName(m.author),
+          m.channel_id,
+          reuse,
+        )
       : { attachments: [], issues: [] };
     const notes = [...issues, ...(voice.note ? [voice.note] : [])];
     return {
@@ -400,7 +408,7 @@ export function createDiscordBot(deps: {
     if (!transcribe || !audio || !mimetype || !((m.flags ?? 0) & MessageFlags.IsVoiceMessage)) return {};
     let downloaded: VoiceNote["downloaded"];
     try {
-      const bytes = await downloadDiscordFile({ id: audio.id, name: audio.filename, url_private: audio.url });
+      const bytes = await downloadDiscordFile({ id: audio.id, name: audio.filename, url: audio.url });
       downloaded = { url: audio.url, bytes };
       const spoken = await transcribe(bytes, audio.filename, mimetype);
       return { downloaded, ...(spoken ? { transcript: `(voice note) ${spoken}` } : {}) };
@@ -461,7 +469,7 @@ export function createDiscordBot(deps: {
         location: place.kind === "dm" ? "a Discord direct message with the user" : "a Discord thread",
         details: { channel: place.channelId },
         botHandle: self.username,
-        ...(place.kind === "dm" ? { instructions: DISCORD_REACTION_INSTRUCTION } : {}),
+        ...(place.kind === "dm" ? { instructions: reactionInstruction("Discord ", false) } : {}),
       },
       redeliveryKey: messageKey,
       ...(await inboundFiles(m, spoken)),
@@ -534,8 +542,8 @@ export function createDiscordBot(deps: {
 
   async function watchRun(run: WatchableRun): Promise<void> {
     const { runId } = run;
-    if ((await core.activeRunForThread(run.threadRef)) !== runId) return;
     if (abandoned.has(runId) || flow.inFlightRuns.has(runId) || submitting.has(run.threadRef)) return;
+    if ((await core.activeRunForThread(run.threadRef)) !== runId) return;
     if (run.kind === "reply") {
       await converse(
         run.target,
@@ -643,10 +651,10 @@ export function createDiscordBot(deps: {
       if (result.steered) return { result, accepted };
       const extracted = extractReactions(quiet && result.status !== "ok" ? "" : replyText(result, typing, turn.dm));
       const reply = extracted.text.trim();
-      const reactions = [
-        ...(result.status === "react" ? (result.reactions ?? []) : []),
-        ...extracted.reactions.filter((d) => !d.target && !d.targetId).flatMap((d) => d.names),
-      ];
+      const reactions = withinReactionBudget([
+        { names: result.status === "react" ? (result.reactions ?? []) : [] },
+        ...extracted.reactions.filter((d) => !d.target && !d.targetId),
+      ]).flatMap((d) => d.names);
       const trigger = triggerMessageId(turn.origin);
       if (reactions.length && trigger) await reactTo(channelId, trigger, reactions);
       const runId = queuedRunId;

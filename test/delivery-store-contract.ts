@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { DeliveryStore } from "../src/delivery/delivery-store.ts";
+import { currentTenant, withTenant } from "../src/tenants/context.ts";
 
 export async function exerciseDeliveryStore(store: DeliveryStore): Promise<void> {
   const d = await store.enqueue({
@@ -16,6 +17,26 @@ export async function exerciseDeliveryStore(store: DeliveryStore): Promise<void>
   });
   assert.equal(dup.id, d.id, "same idempotency key returns the original delivery");
   assert.equal(dup.text, "hello");
+
+  const threaded = await store.enqueue({
+    destination: { type: "slack", target: "C1" },
+    text: "reply",
+    idempotencyKey: "fire-threaded",
+    provenance: {
+      trigger: "conversation",
+      surface: "slack",
+      fireKey: "k",
+      sourceScopeId: "channel:C1",
+      sourceThreadRef: "ch:C1:1.0",
+    },
+  });
+  assert.deepEqual(
+    (await store.pending("slack", "ch:C1:1.0")).map((p) => p.id),
+    [threaded.id],
+    "pending can be narrowed to one source thread",
+  );
+  assert.deepEqual(await store.pending("slack", "ch:C1:2.0"), []);
+  await store.ack(threaded.id, 1);
 
   const other = await store.enqueue({
     destination: { type: "principal", target: "U-alice", onBehalfOf: "U-carol" },
@@ -176,28 +197,6 @@ export async function exerciseDeliveryStore(store: DeliveryStore): Promise<void>
       sourceThreadRef: "agent:main:cron:legacy",
     },
   });
-  const sentCounts = await store.sentCountsBySourceSessions([
-    { sessionId: "source-session", threadRef: "agent:main:cron:c1" },
-    { sessionId: "shadow-session", threadRef: "agent:main:cron:hb-1" },
-    { sessionId: "legacy-session", threadRef: "agent:main:cron:legacy" },
-    { sessionId: "silent-session", threadRef: "agent:main:cron:c9" },
-  ]);
-  assert.equal(
-    sentCounts.get("source-session"),
-    1,
-    "a row naming another session never counts for a page session sharing its thread",
-  );
-  assert.equal(sentCounts.get("shadow-session"), undefined, "shadow rows never count as sent");
-  assert.equal(sentCounts.get("legacy-session"), 1, "rows without sourceSessionId fall back to threadRef");
-  assert.equal(sentCounts.get("silent-session"), undefined, "sessions with no deliveries stay absent");
-  assert.equal((await store.sentCountsBySourceSessions([])).size, 0);
-
-  const runCounts = await store.sentRunCountsByCron(["c1", "hb-1", "legacy", "c9"]);
-  assert.equal(runCounts.get("c1"), 2, "distinct delivering runs per cron (session id or legacy threadRef)");
-  assert.equal(runCounts.get("legacy"), 1, "legacy provenance counts by threadRef");
-  assert.equal(runCounts.get("hb-1"), undefined, "shadow rows never count as delivered runs");
-  assert.equal(runCounts.get("c9"), undefined, "crons with no deliveries stay absent");
-  assert.equal((await store.sentRunCountsByCron([])).size, 0);
 
   const contested = await store.enqueue({
     destination: { type: "group", target: "C-race" },
@@ -242,6 +241,19 @@ export async function exerciseDeliveryStore(store: DeliveryStore): Promise<void>
     "existing keys cover enqueued rows and ack tombstones alike",
   );
   assert.deepEqual(await store.existingKeys([]), new Set());
+
+  assert.deepEqual(await store.enqueueMany([]), []);
+  const batched = await store.enqueueMany([
+    { destination: { type: "slack", target: "C1" }, text: "b1", idempotencyKey: "batch-1" },
+    { destination: { type: "slack", target: "C1" }, text: "b1-dup", idempotencyKey: "batch-1" },
+    { destination: { type: "slack", target: "C1" }, text: "existing", idempotencyKey: "fire-1" },
+    { destination: { type: "slack", target: "C2" }, text: "b2", idempotencyKey: "batch-2" },
+  ]);
+  assert.equal(batched.length, 4);
+  assert.equal(batched[0]!.id, batched[1]!.id);
+  assert.equal(batched[0]!.text, "b1");
+  assert.equal(batched[2]!.id, d.id);
+  assert.equal(batched[3]!.text, "b2");
 }
 
 export async function exerciseDeliveryExpiry(makeStore: (opts: { maxAgeMs: number }) => DeliveryStore): Promise<void> {
@@ -310,28 +322,6 @@ export async function exerciseDeliveryExpiry(makeStore: (opts: { maxAgeMs: numbe
   const delivered = await store.get(lateAck.id);
   assert.notEqual(delivered?.deliveredAt, null, "a post that actually landed wins over the expiry");
   assert.equal(delivered?.expiredAt, undefined, "the expiry mark is cleared once delivered");
-
-  const gone = await store.enqueue({
-    destination: { type: "discord", target: "channel-deleted" },
-    text: "its channel was deleted",
-    idempotencyKey: "expire-gone",
-  });
-  assert.equal((await store.claimPending("discord", 1)).length, 1);
-  await store.expire(gone.id, Date.now(), "discord error 10003");
-  await new Promise((r) => setTimeout(r, 20));
-  assert.deepEqual(await store.claimPending("discord", 60_000), [], "an expired row is never handed out again");
-  const goneRow = await store.get(gone.id);
-  assert.equal(goneRow?.deliveredAt, null, "expiring is not delivering");
-  assert.ok((goneRow?.expiredAt ?? 0) > 0, "the give-up is recorded on the row");
-
-  const landed = await store.enqueue({
-    destination: { type: "discord", target: "channel-live" },
-    text: "already posted",
-    idempotencyKey: "expire-landed",
-  });
-  await store.ack(landed.id, Date.now());
-  await store.expire(landed.id, Date.now(), "discord error 10003");
-  assert.equal((await store.get(landed.id))?.expiredAt, undefined, "a delivered row is never expired");
 }
 
 export async function exerciseDeliveryExpiryRevive(
@@ -339,36 +329,29 @@ export async function exerciseDeliveryExpiryRevive(
 ): Promise<void> {
   const store = makeStore({ maxAgeMs: 300 });
 
-  const consent = await store.enqueue({
+  const notice = await store.enqueue({
     destination: { type: "slack", target: "C-gone" },
-    text: "please approve this cron",
-    idempotencyKey: "consent-notice:trigger-1",
+    text: "scheduled notice",
+    idempotencyKey: "notice:trigger-1",
     provenance: {
       trigger: "cron",
       surface: "cron",
-      fireKey: "consent-notice:trigger-1",
+      fireKey: "notice:trigger-1",
       sourceScopeId: "personal:U-owner",
       sourceThreadRef: "agent:main:cron:t1",
-      sourceSessionId: "consent-session",
+      sourceSessionId: "notice-session",
     },
   });
   await new Promise((r) => setTimeout(r, 400));
   assert.deepEqual(await store.claimPending("slack", 60_000), [], "the overaged notice is swept, not handed out");
-  assert.ok(((await store.get(consent.id))?.expiredAt ?? 0) > 0);
-  assert.equal(
-    (await store.sentCountsBySourceSessions([{ sessionId: "consent-session", threadRef: "agent:main:cron:t1" }])).get(
-      "consent-session",
-    ),
-    undefined,
-    "dropped rows never count as sent",
-  );
+  assert.ok(((await store.get(notice.id))?.expiredAt ?? 0) > 0);
 
   const revived = await store.enqueue({
     destination: { type: "slack", target: "C-restored" },
-    text: "please approve this cron (retry)",
-    idempotencyKey: "consent-notice:trigger-1",
+    text: "scheduled notice (retry)",
+    idempotencyKey: "notice:trigger-1",
   });
-  assert.equal(revived.id, consent.id, "the once-ever key still owns one row");
+  assert.equal(revived.id, notice.id, "the once-ever key still owns one row");
   assert.equal(revived.deliveredAt, null);
   assert.equal(revived.expiredAt, undefined, "a dropped once-ever notice re-enqueues instead of deadlocking");
   assert.equal(revived.destination.target, "C-restored", "the revived row carries the fresh destination");
@@ -382,7 +365,7 @@ export async function exerciseDeliveryExpiryRevive(
   const dedup = await store.enqueue({
     destination: { type: "slack", target: "C-x" },
     text: "same key after delivery",
-    idempotencyKey: "consent-notice:trigger-1",
+    idempotencyKey: "notice:trigger-1",
   });
   assert.notEqual(dedup.deliveredAt, null, "a delivered key stays a dedup hit — no re-send after success");
 
@@ -417,4 +400,62 @@ export async function exerciseDeliveryExpiryRevive(
   const raced = (await store.pending("slack")).filter((d) => d.idempotencyKey === "race-1");
   assert.equal(raced.length, 1, "exactly one copy joins the queue");
   await store.ack(raced[0]!.id, Date.now());
+}
+
+export async function exerciseDeliveryFail(makeStore: (opts: { maxAgeMs: number }) => DeliveryStore): Promise<void> {
+  const store = makeStore({ maxAgeMs: 60_000 });
+  const card = await store.enqueue({
+    destination: { type: "principal", target: "U-bot" },
+    text: "Approval needed",
+    idempotencyKey: "command-approval:a1:1",
+  });
+  const failed = await store.fail(card.id, "cannot_dm_bot", Date.now());
+  assert.equal(failed?.failedReason, "cannot_dm_bot");
+  assert.ok((failed?.expiredAt ?? 0) > 0, "a failed row leaves the live queue");
+  assert.equal(await store.fail(card.id, "cannot_dm_bot", Date.now()), null, "failing twice reports nothing new");
+  assert.deepEqual(await store.claimPending("principal", 60_000), [], "a failed row is never handed out");
+  const again = await store.enqueue({
+    destination: { type: "principal", target: "U-bot" },
+    text: "Approval needed",
+    idempotencyKey: "command-approval:a1:1",
+  });
+  assert.equal(again.id, card.id);
+  assert.equal(again.failedReason, "cannot_dm_bot", "re-enqueuing the same key does not revive a failed row");
+  assert.deepEqual(await store.claimPending("principal", 60_000), []);
+  for (const k of ["ack", "ackByKey", "recordRecipientThread"] as const) {
+    const { id } = await store.enqueue({ destination: { type: "principal", target: "" }, text: "", idempotencyKey: k });
+    await store.fail(id, "cannot_dm_bot", 1);
+    if (k === "ack") await store.ack(id, 2);
+    else await (k === "ackByKey" ? store.ackByKey(k, 2) : store[k](id, "T", 2));
+    assert.equal((await store.get(id))?.failedReason, undefined, `${k} leaves the delivered row refused`);
+  }
+}
+
+export async function exerciseDeliveryPosted(store: DeliveryStore): Promise<void> {
+  const post = async (key: string, destination: Record<string, unknown>, ts: string) => {
+    const d = await store.enqueue({
+      destination: { type: "slack", target: "C7", ...destination },
+      text: key,
+      idempotencyKey: `posted-${key}`,
+    });
+    await store.ack(d.id, 1, undefined, ts);
+    return d.id;
+  };
+  const through = async (target: string, ts: string) => {
+    const d = await withTenant(currentTenant(), (tenant) => store.posted(tenant, target, ts));
+    return d ? [d.text, d.destination.account ?? null] : null;
+  };
+  await post("own app", { account: { id: "persona:a" } }, "7.1");
+  await post("named when it was made", { account: { id: "default", workspace: "T1" } }, "7.2");
+  await post("shared bot", { target: "C7:7.0" }, "7.3");
+  await post("an edit of the first", { edit: { messageTs: "7.1" }, account: { id: "persona:b" } }, "7.1");
+  await post("same ts in another channel", { target: "C8", account: { id: "persona:a" } }, "7.3");
+
+  assert.deepEqual(await through("C7", "7.1"), ["own app", { id: "persona:a" }]);
+  assert.deepEqual(await through("C7:9.9", "7.1"), ["own app", { id: "persona:a" }]);
+  assert.deepEqual(await through("C7", "7.2"), ["named when it was made", { id: "default", workspace: "T1" }]);
+  assert.deepEqual(await through("C7", "7.3"), ["shared bot", null]);
+  assert.deepEqual(await through("C8", "7.3"), ["same ts in another channel", { id: "persona:a" }]);
+  assert.equal(await through("C9", "7.1"), null);
+  assert.equal(await through("C7", "8.0"), null);
 }

@@ -1,106 +1,214 @@
-// Generic Model Context Protocol (MCP) client — HTTP transport only.
-//
-// Speaks JSON-RPC 2.0 over a single POST endpoint, accepting both plain JSON
-// and SSE-framed responses (the two response shapes the spec's streamable
-// HTTP transport allows). Supports three auth modes: none, static bearer
-// token, and OAuth2 client-credentials minted against `<base>/token`.
-//
-// This is the transport layer only: no registry, no tool injection, no
-// policy. See mcp-tool-service.ts for the layer that turns registered
-// servers into agent tools.
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { ClientCredentialsProvider } from "@modelcontextprotocol/sdk/client/auth-extensions.js";
+import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { OAuthError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
+import { McpError, type CallToolResult, type Implementation } from "@modelcontextprotocol/sdk/types.js";
+import { LRUCache } from "lru-cache";
+import { z } from "zod";
+import { boundedResponse } from "../util/bytes.ts";
+import { reportFailure, swallowAs } from "../util/errors.ts";
+import { publicFetch, type AddressFetch } from "../util/network.ts";
+import { trimTrailingSlashes } from "../util/text.ts";
 
-const TOKEN_SKEW_MS = 60_000;
-const MCP_ACCEPT = "application/json, text/event-stream";
+const MAX_TOOLS = 5_000;
+const LISTING_TTL_MS = 60_000;
+const LISTING_CACHE_MAX = 1_000;
+const CALL_TIMEOUT_MS = 300_000;
+const OAUTH_DENIALS: ReadonlySet<string> = new Set([
+  "invalid_client",
+  "invalid_grant",
+  "unauthorized_client",
+  "invalid_token",
+  "insufficient_scope",
+  "access_denied",
+]);
 
-interface McpHttpResponse {
-  ok: boolean;
-  status: number;
-  text(): Promise<string>;
-  headers?: { get(name: string): string | null };
-}
-
-export type McpFetch = (
-  url: string,
-  init: { method: string; headers: Record<string, string>; body: string },
-) => Promise<McpHttpResponse>;
-
-const realFetch: McpFetch = (url, init) => fetch(url, { ...init, redirect: "error" });
-
-function endpointUrl(mcpUrl: string): string {
-  const trimmed = mcpUrl.replace(/\/+$/g, "");
-  return new URL(trimmed).pathname === "/" ? `${trimmed}/mcp` : trimmed;
-}
-
-function hostOf(base: string): string {
-  try {
-    return new URL(base).host;
-  } catch {
-    return base;
+export class McpCallError extends Error {
+  readonly status: number | undefined;
+  readonly code: string | undefined;
+  readonly unsent: boolean;
+  readonly warnings: string[];
+  constructor(
+    message: string,
+    detail: { status?: number; code?: string; unsent?: boolean; warnings?: string[]; cause?: unknown },
+  ) {
+    super(message, { cause: detail.cause });
+    this.status = detail.status;
+    this.code = detail.code;
+    this.unsent = detail.unsent ?? false;
+    this.warnings = detail.warnings ?? [];
   }
 }
 
-function safeJson(text: string): unknown {
+export function mcpResultText(result: CallToolResult): string {
+  const text = result.content
+    .flatMap((c) => (c.type === "text" ? [c.text] : []))
+    .join("\n")
+    .trim();
+  return text || (result.structuredContent == null ? "" : JSON.stringify(result.structuredContent));
+}
+
+export function metaWarnings(result: CallToolResult): string[] {
+  const warnings: unknown[] = Array.isArray(result._meta?.warnings) ? result._meta.warnings : [];
+  return warnings.map((warning) => `warning: ${JSON.stringify(warning)}`);
+}
+
+export interface McpEnvelope {
+  code?: string;
+  status?: string;
+}
+
+export const providerCode = (value: unknown): string | undefined =>
+  typeof value === "string" && /^[\w.:-]{1,64}$/.test(value) ? value : undefined;
+
+function envelopeOf(value: unknown): McpEnvelope {
+  if (!value || typeof value !== "object") return {};
+  const { code, status, error } = value as { code?: unknown; status?: unknown; error?: { code?: unknown } };
+  const nested = error && typeof error === "object" ? error.code : undefined;
+  const found = providerCode(typeof code === "string" ? code : nested);
+  return {
+    ...(found ? { code: found } : {}),
+    ...(typeof status === "string" ? { status } : {}),
+  };
+}
+
+export const mcpEnvelope = (result: CallToolResult): McpEnvelope => envelopeOf(result.structuredContent);
+
+function jsonOf(text: string): unknown {
   try {
     return JSON.parse(text);
   } catch {
-    return null;
+    return undefined;
   }
 }
 
-interface McpEnvelope {
-  result?: unknown;
-  error?: { message?: string };
-  id?: unknown;
+function errorCode(result: CallToolResult): string | undefined {
+  return [result.structuredContent, ...result.content.map((c) => (c.type === "text" ? jsonOf(c.text) : undefined))]
+    .map((value) => envelopeOf(value).code)
+    .find((code) => code !== undefined);
 }
 
-function parseSseEnvelopes(body: string): McpEnvelope[] {
-  const out: McpEnvelope[] = [];
-  for (const frame of body.split(/\r?\n\r?\n/)) {
-    const data = frame
-      .split(/\r?\n/)
-      .filter((line) => line.startsWith("data:"))
-      .map((line) => line.slice(5).replace(/^ /, ""))
-      .join("\n");
-    if (!data) continue;
-    const parsed = safeJson(data) as McpEnvelope | null;
-    if (parsed) out.push(parsed);
-  }
-  return out;
+function httpStatus(error: unknown): number | undefined {
+  if (error instanceof StreamableHTTPError && (error.code ?? 0) > 0) return error.code;
+  if (error instanceof UnauthorizedError) return 401;
+  if (error instanceof OAuthError && OAUTH_DENIALS.has(error.errorCode)) return 401;
+  return undefined;
 }
 
-function parseMcpEnvelope(text: string, contentType: string | null | undefined, id?: unknown): McpEnvelope | null {
-  const isSse = !!contentType && contentType.toLowerCase().includes("text/event-stream");
-  if (isSse) {
-    const envelopes = parseSseEnvelopes(text);
-    const carries = (e: McpEnvelope): boolean => e.result !== undefined || e.error !== undefined;
-    return (
-      (id !== undefined ? envelopes.find((e) => e.id === id && carries(e)) : undefined) ??
-      envelopes.find(carries) ??
-      null
-    );
-  }
-  return safeJson(text) as McpEnvelope | null;
-}
-
-export interface McpToolResult {
-  content?: Array<{ type?: string; text?: string }>;
-  structuredContent?: unknown;
-  isError?: boolean;
-}
-
-export function mcpResultText(result: McpToolResult): string {
-  if (!Array.isArray(result.content)) return "";
-  return result.content
-    .filter((c) => c?.type === "text")
-    .map((c) => String(c.text ?? ""))
-    .join("\n")
-    .trim();
-}
-
-interface McpRemoteTool {
+export interface McpRemoteTool {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  annotations?: { readOnlyHint?: boolean; destructiveHint?: boolean };
+}
+
+export interface McpServerText {
+  about?: string;
+  instructions?: string;
+}
+
+export interface McpListing extends McpServerText {
+  tools: McpRemoteTool[];
+}
+
+function serverText(client: Client): McpServerText {
+  const about = client.getServerVersion()?.description?.trim();
+  const instructions = client.getInstructions()?.trim();
+  return { ...(about ? { about } : {}), ...(instructions ? { instructions } : {}) };
+}
+
+interface ToolListing<T> {
+  label: string;
+  list(): Promise<T>;
+}
+
+export type ToolListings<T extends object = McpRemoteTool[]> = LRUCache<string, T, ToolListing<T>>;
+
+export function failedListings(): LRUCache<string, true> {
+  return new LRUCache<string, true>({ max: LISTING_CACHE_MAX, ttl: LISTING_TTL_MS });
+}
+
+export function toolListings<T extends object = McpRemoteTool[]>(): ToolListings<T> {
+  return new LRUCache<string, T, ToolListing<T>>({
+    max: LISTING_CACHE_MAX,
+    ttl: LISTING_TTL_MS,
+    allowStale: true,
+    ignoreFetchAbort: true,
+    noDeleteOnFetchRejection: true,
+    fetchMethod: (_key, _stale, { context, options }) =>
+      context.list().catch((error: unknown) => {
+        if (options.allowStale) reportFailure(context.label, error);
+        throw error;
+      }),
+  });
+}
+
+const skillsPageSchema = z.object({
+  skills: z.array(
+    z.object({
+      uri: z.string(),
+      frontmatter: z.object({ name: z.string() }),
+      resources: z.union([
+        z.literal("dynamic"),
+        z.array(z.object({ uri: z.string(), digest: z.string(), size: z.number() })),
+      ]),
+    }),
+  ),
+  nextCursor: z.string().optional(),
+});
+
+export interface McpSkillEntry {
+  uri: string;
+  name: string;
+  digest: string;
+  size: number;
+}
+
+export interface McpSkill extends McpSkillEntry {
+  text: string;
+}
+
+interface McpSkillLimits {
+  maxFiles: number;
+  maxTotalBytes: number;
+}
+
+async function listSkillEntries(client: Client, limits: McpSkillLimits, signal: AbortSignal): Promise<McpSkillEntry[]> {
+  const entries: McpSkillEntry[] = [];
+  let cursor: string | undefined;
+  do {
+    const page = await client.request(
+      { method: "skills/list", params: cursor === undefined ? {} : { cursor } },
+      skillsPageSchema,
+      { signal },
+    );
+    for (const skill of page.skills) {
+      const file = Array.isArray(skill.resources) ? skill.resources.find((r) => r.uri === skill.uri) : undefined;
+      if (!file)
+        throw new Error(`mcp skills/list gave ${skill.uri} no digest for its SKILL.md, so it cannot be verified`);
+      entries.push({ uri: skill.uri, name: skill.frontmatter.name, digest: file.digest, size: file.size });
+    }
+    if (entries.length > limits.maxFiles) throw new Error(`mcp skills/list lists more than ${limits.maxFiles} skills`);
+    cursor = page.nextCursor;
+  } while (cursor);
+  const totalBytes = entries.reduce((sum, entry) => sum + entry.size, 0);
+  if (totalBytes > limits.maxTotalBytes)
+    throw new Error(`mcp skills/list lists ${totalBytes} bytes of skills, over ${limits.maxTotalBytes}`);
+  return entries;
+}
+
+async function readSkillEntries(client: Client, entries: McpSkillEntry[], signal: AbortSignal): Promise<McpSkill[]> {
+  const skills: McpSkill[] = [];
+  for (const entry of entries) {
+    const { contents } = await client.readResource({ uri: entry.uri }, { signal });
+    const file = contents.find((content) => content.uri === entry.uri && "text" in content);
+    if (!file || !("text" in file)) throw new Error(`mcp resources/read returned no text for ${entry.uri}`);
+    if (Buffer.byteLength(file.text, "utf8") !== entry.size)
+      throw new Error(`mcp resources/read returned ${entry.uri} at a size other than its listed ${entry.size} bytes`);
+    skills.push({ ...entry, text: file.text });
+  }
+  return skills;
 }
 
 export type McpAuth =
@@ -108,102 +216,173 @@ export type McpAuth =
   | { mode: "bearer"; token: string }
   | { mode: "client-credentials"; clientId: string; clientSecret: string };
 
+export type McpCallResult = CallToolResult & { toolsChanged?: true };
+
 export interface McpClient {
-  readonly base: string;
-  readonly host: string;
-  listTools(): Promise<McpRemoteTool[]>;
-  callTool(name: string, args: Record<string, unknown>): Promise<McpToolResult>;
+  listTools(opts?: { headers?: Record<string, string>; signal?: AbortSignal }): Promise<McpListing>;
+  callTool(
+    name: string,
+    args: Record<string, unknown>,
+    headers?: Record<string, string>,
+    signal?: AbortSignal,
+  ): Promise<McpCallResult>;
 }
 
-interface CachedToken {
-  accessToken: string;
-  expiresAt: number;
+export interface McpSkillClient {
+  listSkills(limits: McpSkillLimits): Promise<McpSkillEntry[]>;
+  readSkills(limits: McpSkillLimits): Promise<McpSkill[]>;
 }
 
 export function createMcpClient(opts: {
   url: string;
   auth: McpAuth;
-  fetchImpl?: McpFetch;
-  now?: () => number;
-}): McpClient {
-  const fetchImpl = opts.fetchImpl ?? realFetch;
-  const now = opts.now ?? (() => Date.now());
-  const endpoint = endpointUrl(opts.url);
-  const base = endpoint.replace(/\/mcp$/g, "");
-  const host = hostOf(base);
-  let cached: CachedToken | null = null;
-  let rpcId = 0;
+  fetch?: AddressFetch;
+  maxResponseBytes?: number;
+  checkServer?: (info?: Implementation) => void;
+}): McpClient & McpSkillClient {
+  const trimmed = trimTrailingSlashes(opts.url);
+  const endpoint = new URL(new URL(trimmed).pathname === "/" ? `${trimmed}/mcp` : trimmed);
+  const { auth, maxResponseBytes } = opts;
+  const fetchFn = opts.fetch ?? publicFetch;
+  const authProvider =
+    auth.mode === "client-credentials"
+      ? new ClientCredentialsProvider({
+          clientId: auth.clientId,
+          clientSecret: auth.clientSecret,
+          expectedIssuer: new URL("/", endpoint).href,
+        })
+      : undefined;
 
-  async function mintToken(clientId: string, clientSecret: string): Promise<string> {
-    if (cached && now() < cached.expiresAt - TOKEN_SKEW_MS) return cached.accessToken;
-    const res = await fetchImpl(`${base}/token`, {
-      method: "POST",
-      headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-      body: new URLSearchParams({
-        grant_type: "client_credentials",
-        client_id: clientId,
-        client_secret: clientSecret,
-      }).toString(),
-    });
-    if (!res.ok) throw new Error(`mcp token mint failed (HTTP ${res.status})`);
-    const body = (safeJson(await res.text()) ?? {}) as { access_token?: unknown; expires_in?: unknown };
-    const accessToken = typeof body.access_token === "string" ? body.access_token : "";
-    if (!accessToken) throw new Error("mcp token mint returned no access_token");
-    const expiresIn = typeof body.expires_in === "number" ? body.expires_in : 0;
-    cached = { accessToken, expiresAt: expiresIn > 0 ? now() + expiresIn * 1000 : Infinity };
-    return accessToken;
-  }
-
-  async function authHeaders(): Promise<Record<string, string>> {
-    const auth = opts.auth;
-    if (auth.mode === "none") return {};
-    if (auth.mode === "bearer") return { authorization: `Bearer ${auth.token}` };
-    return { authorization: `Bearer ${await mintToken(auth.clientId, auth.clientSecret)}` };
-  }
-
-  async function rpc(method: string, params: Record<string, unknown>): Promise<unknown> {
-    const id = ++rpcId;
-    const res = await fetchImpl(endpoint, {
-      method: "POST",
-      headers: {
-        ...(await authHeaders()),
-        "content-type": "application/json",
-        accept: MCP_ACCEPT,
+  async function session<T>(
+    op: string,
+    work: (client: Client, signal: AbortSignal) => Promise<T>,
+    extraHeaders: Record<string, string> = {},
+    signal?: AbortSignal,
+    onToolsChanged?: () => void,
+  ): Promise<T> {
+    const headers = { ...extraHeaders, ...(auth.mode === "bearer" ? { authorization: `Bearer ${auth.token}` } : {}) };
+    const overflow = new AbortController();
+    const stop = signal ? AbortSignal.any([signal, overflow.signal]) : overflow.signal;
+    let detached = false;
+    const transport = new StreamableHTTPClientTransport(endpoint, {
+      ...(authProvider ? { authProvider } : {}),
+      ...(Object.keys(headers).length ? { requestInit: { headers } } : {}),
+      fetch: async (url, init) => {
+        const target = new URL(url);
+        if (endpoint.protocol === "https:" && target.protocol !== "https:")
+          throw new Error(
+            `${endpoint.origin} sent QM to ${target.origin}, and an https server's requests stay on https`,
+          );
+        const response = await fetchFn(url, {
+          ...init,
+          redirect: "error",
+          signal: AbortSignal.any(
+            [init?.signal, detached ? AbortSignal.timeout(CALL_TIMEOUT_MS) : stop].filter((s): s is AbortSignal => !!s),
+          ),
+        });
+        if (maxResponseBytes === undefined) return response;
+        return boundedResponse(response, maxResponseBytes, () => {
+          const error = new Error(`${new URL(url).origin} sent a response larger than ${maxResponseBytes} bytes`);
+          overflow.abort(error);
+          return error;
+        });
       },
-      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
     });
-    if (!res.ok) throw new Error(`mcp ${method} failed (HTTP ${res.status})`);
-    const parsed = parseMcpEnvelope(await res.text(), res.headers?.get("content-type"), id);
-    if (!parsed) throw new Error(`mcp ${method} returned non-JSON`);
-    if (parsed.error) throw new Error(`mcp ${method} error: ${parsed.error.message ?? "unknown"}`);
-    return parsed.result ?? {};
+    const client = new Client(
+      { name: "qm", version: "1.0.0" },
+      onToolsChanged
+        ? { listChanged: { tools: { autoRefresh: false, debounceMs: 0, onChanged: onToolsChanged } } }
+        : undefined,
+    );
+    let opened = false;
+    try {
+      await client.connect(transport, { signal: stop });
+      opts.checkServer?.(client.getServerVersion());
+      opened = true;
+      return await work(client, stop);
+    } catch (e) {
+      const status = httpStatus(e);
+      const rpcCode = e instanceof McpError ? envelopeOf(e.data).code : undefined;
+      throw new McpCallError(`mcp ${op} failed${status ? ` (HTTP ${status})` : ""}`, {
+        ...(status ? { status } : {}),
+        ...(e instanceof OAuthError ? { code: e.errorCode } : {}),
+        ...(rpcCode ? { code: rpcCode } : {}),
+        ...(opened ? {} : { unsent: true }),
+        cause: e,
+      });
+    } finally {
+      detached = stop.aborted;
+      const end = async () => {
+        await transport.terminateSession().catch(swallowAs("mcp: end session", undefined));
+        await client.close();
+      };
+      if (detached) void end().catch(swallowAs("mcp: close", undefined));
+      else await end();
+    }
   }
 
   return {
-    base,
-    host,
-    async listTools() {
-      const result = (await rpc("tools/list", {})) as { tools?: unknown };
-      if (!Array.isArray(result.tools)) return [];
-      const out: McpRemoteTool[] = [];
-      for (const raw of result.tools) {
-        const t = raw as { name?: unknown; description?: unknown; inputSchema?: unknown };
-        if (typeof t.name !== "string" || !t.name) continue;
-        out.push({
-          name: t.name,
-          description: typeof t.description === "string" ? t.description : "",
-          inputSchema:
-            t.inputSchema && typeof t.inputSchema === "object"
-              ? (t.inputSchema as Record<string, unknown>)
-              : { type: "object", properties: {} },
+    listTools: (opts) =>
+      session(
+        "tools/list",
+        async (client, signal) => {
+          const tools: McpRemoteTool[] = [];
+          const cursors = new Set<string>();
+          let cursor: string | undefined;
+          let bytes = 0;
+          do {
+            const page = await client.listTools(cursor === undefined ? undefined : { cursor }, { signal });
+            for (const t of page.tools) {
+              const tool = {
+                name: t.name,
+                description: t.description ?? "",
+                inputSchema: t.inputSchema,
+                ...(t.annotations ? { annotations: t.annotations } : {}),
+              };
+              bytes += Buffer.byteLength(JSON.stringify(tool));
+              tools.push(tool);
+            }
+            if (maxResponseBytes !== undefined && bytes > maxResponseBytes)
+              throw new Error(`${endpoint.origin} listed tools larger than ${maxResponseBytes} bytes in all`);
+            cursor = page.nextCursor;
+            if (cursor && cursors.has(cursor))
+              throw new Error(`${endpoint.origin} sent the same tool list cursor twice`);
+            if (cursor) cursors.add(cursor);
+          } while (cursor && tools.length < MAX_TOOLS);
+          if (cursor || tools.length > MAX_TOOLS)
+            console.warn(
+              `[mcp] ${endpoint.origin} lists more than ${MAX_TOOLS} tools; QM keeps the first ${MAX_TOOLS}`,
+            );
+          return { tools: tools.slice(0, MAX_TOOLS), ...serverText(client) };
+        },
+        opts?.headers,
+        opts?.signal,
+      ),
+    listSkills: (limits) => session("skills/list", (client, signal) => listSkillEntries(client, limits, signal)),
+    readSkills: (limits) =>
+      session("skills/list", async (client, signal) =>
+        readSkillEntries(client, await listSkillEntries(client, limits, signal), signal),
+      ),
+    async callTool(name, args, headers, signal) {
+      let toolsChanged = false;
+      const result = (await session(
+        "tools/call",
+        (client, stop) =>
+          client.callTool({ name, arguments: args }, undefined, { timeout: CALL_TIMEOUT_MS, signal: stop }),
+        headers,
+        signal,
+        () => {
+          toolsChanged = true;
+        },
+      )) as CallToolResult;
+      if (result.isError) {
+        const code = errorCode(result);
+        throw new McpCallError(`mcp tool ${name} error: ${mcpResultText(result) || "(no detail)"}`, {
+          ...(code ? { code } : {}),
+          warnings: metaWarnings(result),
         });
       }
-      return out;
-    },
-    async callTool(name, args) {
-      const result = (await rpc("tools/call", { name, arguments: args })) as McpToolResult;
-      if (result.isError) throw new Error(`mcp tool ${name} error: ${mcpResultText(result) || "(no detail)"}`);
-      return result;
+      return toolsChanged ? { ...result, toolsChanged: true } : result;
     },
   };
 }

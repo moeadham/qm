@@ -1,12 +1,14 @@
 import { continueInPrivate } from "./private-continuation.ts";
+import { withTenant } from "../tenants/context.ts";
+import { perTenant } from "../tenants/cache.ts";
 import { externalSlackNamespace, type ExternalSlackAccess } from "./external-access.ts";
 import { registerKeychainApprovalActions } from "./keychain-approvals.ts";
 import { registerDeployAccessActions } from "./deploy-access.ts";
-import { SlackPluginStartCleanupError } from "../surfaces/surface-runtime.ts";
+import { SlackPluginStartCleanupError } from "../surfaces/slack-runtime.ts";
 import { createSlackRateLimitNotice } from "./rate-limit-notice.ts";
 import { createSlackHistoryReader } from "./history.ts";
 import { reportFailure, swallow, swallowAs } from "../util/errors.ts";
-import { createEnvelopeStaging } from "../surfaces/envelope-staging.ts";
+import { createEnvelopeStaging } from "./envelope-staging.ts";
 import { createSweeper } from "../util/sweeper.ts";
 import bolt from "@slack/bolt";
 import { WebClient } from "@slack/web-api";
@@ -31,32 +33,44 @@ import { createApprovals } from "./approvals.ts";
 import { createTurnHandler } from "./turn-handler.ts";
 import { registerSlackEvents } from "./events.ts";
 import { createSurfaceContextFulfiller } from "./surface-context.ts";
-import { createDeliveryPoller } from "./deliveries.ts";
+import { createSlackDeliverer } from "./deliveries.ts";
 import { createDeferredAckReceiver } from "./deferred-ack.ts";
 import { createHttpEventsReceiver } from "./http-events.ts";
-import { envelopeKey, parseChannelPage, parseLogLevel } from "./payloads.ts";
+import { parseChannelPage, parseLogLevel } from "./payloads.ts";
 import type { SlackCoreClient, SurfaceContextRequest } from "../api/slack-core-client.ts";
 import type { AuthTestResponse } from "@slack/web-api";
+import type { SlackStatusCard } from "./session-status.ts";
+import { trimTrailingSlashes } from "../util/text.ts";
 const { App } = bolt;
 
 export type { SlackCoreClient };
 export type { SlackPluginConfig };
 export { normalizeSlackApiUrl, slackAccountConfigsFromEnv, slackPluginConfigFromEnv };
 
-const slackAccountClients = new Map<
-  string,
-  {
-    client: any;
-    teamId: string;
-    policy?: ExternalSlackAccess;
-    inFlightRuns?: { add(id: string): void; delete(id: string): void };
-  }
->();
+const slackAccountClients = perTenant(
+  () =>
+    new Map<
+      string,
+      {
+        client: any;
+        deliveryClient: WebClient;
+        teamId: string;
+        policy?: ExternalSlackAccess;
+        inFlightRuns?: { add(id: string): void; delete(id: string): void; has(id: string): boolean };
+        threads?: ReturnType<typeof createThreadTracker>;
+        card?: (channel: string, threadTs: string) => SlackStatusCard | undefined;
+        ids?: BotIdentity;
+        personaId?: string;
+      }
+    >(),
+);
 
 export async function startSlackPlugin(
   cfg: SlackPluginConfig,
   core: SlackCoreClient,
+  tenant: string,
 ): Promise<{ stop(): Promise<void> }> {
+  const accounts = slackAccountClients();
   const EVENTS_MODE = cfg.eventsMode ?? "socket";
   if (!cfg.botToken) {
     throw new Error("Slack plugin needs botToken (SLACK_BOT_TOKEN, xoxb-…)");
@@ -73,17 +87,23 @@ export async function startSlackPlugin(
   const APP_TOKEN = cfg.appToken;
   const SLACK_API_URL = cfg.apiUrl ? normalizeSlackApiUrl(cfg.apiUrl) : undefined;
   const TRUSTED_FILE_HOST = SLACK_API_URL ? new URL(SLACK_API_URL).hostname : undefined;
-  const CLIENT_OPTIONS = { ...NO_RETRY, ...(SLACK_API_URL ? { slackApiUrl: SLACK_API_URL } : {}) } as const;
+  const CLIENT_OPTIONS = {
+    ...NO_RETRY,
+    attachOriginalToWebAPIRequestError: false,
+    ...(SLACK_API_URL ? { slackApiUrl: SLACK_API_URL } : {}),
+  } as const;
   const IDENTITY_TOKENS: Record<string, string | undefined> = {
     copilot: cfg.copilotBotToken,
   };
+  const DELIVERY_CLIENT_OPTIONS = { ...CLIENT_OPTIONS, rejectRateLimitedCalls: true } as const;
+  const deliveryClient = new WebClient(BOT_TOKEN, DELIVERY_CLIENT_OPTIONS);
   const identityClients = new Map<string, WebClient>();
   function clientForIdentity(identity: string): WebClient {
     const token = IDENTITY_TOKENS[identity];
     if (!token) throw new Error(`no token for post identity "${identity}" (set its *_BOT_TOKEN env)`);
     let c = identityClients.get(identity);
     if (!c) {
-      c = new WebClient(token, { ...CLIENT_OPTIONS });
+      c = new WebClient(token, DELIVERY_CLIENT_OPTIONS);
       identityClients.set(identity, c);
     }
     return c;
@@ -127,22 +147,6 @@ export async function startSlackPlugin(
     return ackOverrideCache.names;
   }
 
-  const INTERNAL_OVERRIDES_CACHE_MS = 60_000;
-  let internalOverridesCache: { members: ReadonlySet<string>; fetchedAt: number } | undefined;
-  async function internalOverrides(): Promise<ReadonlySet<string>> {
-    if (internalOverridesCache && Date.now() - internalOverridesCache.fetchedAt < INTERNAL_OVERRIDES_CACHE_MS) {
-      return internalOverridesCache.members;
-    }
-    try {
-      const members = new Set(await core.internalMemberOverrides());
-      internalOverridesCache = { members, fetchedAt: Date.now() };
-      return members;
-    } catch (err) {
-      swallow("slack: internal-member-overrides read", err);
-      return internalOverridesCache?.members ?? new Set();
-    }
-  }
-
   const EXTERNAL_PARTICIPANTS_CACHE_MS = 30_000;
   let externalParticipantsCache: { on: boolean; fetchedAt: number } | undefined;
   async function externalParticipantsEnabled(): Promise<boolean> {
@@ -165,10 +169,7 @@ export async function startSlackPlugin(
 
   const stagingAccount = cfg.installationId ? `${ACCOUNT_LABEL}:${cfg.installationId}` : ACCOUNT_LABEL;
   const staging = core.stagedEnvelopes
-    ? createEnvelopeStaging(core.stagedEnvelopes, {
-        account: stagingAccount,
-        keyFor: (body) => envelopeKey(stagingAccount, body),
-      })
+    ? createEnvelopeStaging(core.stagedEnvelopes, { account: stagingAccount })
     : undefined;
   const receiver = () => {
     if (cfg.receiverFactory) return cfg.receiverFactory(staging);
@@ -189,11 +190,13 @@ export async function startSlackPlugin(
   };
   const app = new App({
     token: BOT_TOKEN,
+    deferInitialization: true,
     ignoreSelf: false,
     receiver: receiver(),
     logLevel: parseLogLevel(cfg.logLevel),
     clientOptions: { ...CLIENT_OPTIONS },
   });
+  app.use(({ next }) => withTenant(tenant, next));
   if (cfg.externalAccess)
     app.use(async ({ body, next }) => {
       const envelope = body as unknown as { team_id?: string; team?: { id?: string } };
@@ -227,25 +230,37 @@ export async function startSlackPlugin(
   const deduper = createDeduper(1000);
   const threads = createThreadTracker();
 
-  const flow = createTurnFlow(core, "slack-plugin");
+  const flow = createTurnFlow(core, "slack");
   const ackEmoji = createAckEmojiPicker(core, { candidatesOverride: ackEmojiOverride });
   const directory = createDirectory({
     ...(cfg.externalAccess ? { externalAccess: cfg.externalAccess } : {}),
     core,
     ids,
     coreSingleton: CORE_SINGLETON && !cfg.externalAccess,
-    internalOverrides,
     ...(cfg.userSnapshotTtlMs ? { userSnapshotTtlMs: cfg.userSnapshotTtlMs } : {}),
     ...(cfg.channelMembersTtlMs ? { channelMembersTtlMs: cfg.channelMembersTtlMs } : {}),
     ...(cfg.maxPrivateChannels ? { maxPrivateChannels: cfg.maxPrivateChannels } : {}),
     ...(cfg.userCacheTtlMs ? { userCacheTtlMs: cfg.userCacheTtlMs } : {}),
   });
+  const siblings = (): BotIdentity[] =>
+    [...accounts.values()].flatMap((a) =>
+      a.ids && a.ids !== ids && a.teamId === ids.ownTeamId && (a.personaId || cfg.personaId) ? [a.ids] : [],
+    );
   const mirror = cfg.externalAccess
-    ? { pushSurfaceEvents: async () => {}, mirrorMessageEvent: async () => {} }
-    : createMirror({ core, ids, directory, externalParticipantsEnabled });
+    ? { mirrorMessageEvent: async () => {}, mirrorDeletionEvent: async () => {}, present: async () => {} }
+    : createMirror({
+        account: ACCOUNT_LABEL,
+        core,
+        ids,
+        directory,
+        externalParticipantsEnabled,
+        siblings,
+      });
   const historyRateLimitOptions = {
     managed: Boolean(cfg.installationId && cfg.sharedServiceUrl?.trim()),
-    ...(cfg.webUiPublicUrl ? { setupUrl: `${cfg.webUiPublicUrl.replace(/\/$/, "")}/admin/?setup=slack` } : {}),
+    ...(cfg.webUiPublicUrl
+      ? { setupUrl: `${cfg.webUiPublicUrl.replace(/\/$/, "")}/settings/slack-settings?setup=slack` }
+      : {}),
   };
   const rateLimitNotice = createSlackRateLimitNotice({
     ...historyRateLimitOptions,
@@ -271,22 +286,35 @@ export async function startSlackPlugin(
     historyLimit: cfg.historyLimit,
     core,
     ids,
+    siblings,
+    directory,
+    externalParticipantsEnabled,
+    externalAccess: !!cfg.externalAccess,
     historyClient,
-    source: cfg.contextSource ?? "live",
     ...historyRateLimitOptions,
   });
   const serializer = createConversationSerializer({
     readHistory,
     historyRateLimitOptions,
     ids,
+    siblings,
     directory,
     externalParticipantsEnabled,
     ...(cfg.recentMessages ? { recentMessages: cfg.recentMessages } : {}),
   });
-  const approvals = createApprovals({ core, flow, directory, threads, externalAccess: !!cfg.externalAccess });
+  const approvals = createApprovals({
+    ...(cfg.personaId ? { personaId: cfg.personaId } : {}),
+    core,
+    flow,
+    directory,
+    threads,
+    externalAccess: !!cfg.externalAccess,
+    ...(cfg.webUiPublicUrl ? { webUiPublicUrl: cfg.webUiPublicUrl } : {}),
+  });
   registerKeychainApprovalActions(app, { core, directory, webUiPublicUrl: cfg.webUiPublicUrl });
   registerDeployAccessActions(app, { core, directory });
   const ensureHeader = createSurfaceHeaderEnsurer({
+    appPersonaId: cfg.personaId,
     headerFacts: (scope) => core.surfaceHeaderFacts(scope as Parameters<typeof core.surfaceHeaderFacts>[0]),
     channelPinEnabled: (scope) =>
       core.channelHeaderPinEnabled(scope as Parameters<typeof core.channelHeaderPinEnabled>[0]),
@@ -306,9 +334,6 @@ export async function startSlackPlugin(
         return;
       }
       if (!scope.startsWith("org:")) return;
-      // The org-wide default changed: re-ensure every channel the bot is in. The
-      // ensurer re-reads each scope's effective setting, so explicit per-channel
-      // overrides come out unchanged.
       void (async () => {
         try {
           for await (const res of app.client.paginate("conversations.list", {
@@ -328,27 +353,39 @@ export async function startSlackPlugin(
         }
       })();
     });
-  const statusClient = new WebClient(BOT_TOKEN, {
-    ...CLIENT_OPTIONS,
-    timeout: 5_000,
-    rejectRateLimitedCalls: true,
-  });
+  const statusClient = Object.assign(
+    new WebClient(BOT_TOKEN, { ...CLIENT_OPTIONS, timeout: 5_000, rejectRateLimitedCalls: true }),
+    { personaId: cfg.personaId },
+  );
   const statusAccount = () => `${ids.ownTeamId}:${ids.botUserId}`;
+  const statusCard = (channel: string, threadTs: string) =>
+    core.sessionStatus?.card(statusClient, statusAccount(), channel, threadTs);
   let statusSync: Promise<void> | undefined;
   const reconcileStatus = () => {
-    statusSync ??= core.sessionStatus
-      ?.reconcile(statusClient, statusAccount())
-      .catch(swallowAs("slack: session status reconciliation", undefined))
+    statusSync ??= Promise.all([
+      core.sessionStatus
+        ?.reconcile(statusClient, statusAccount())
+        .catch(swallowAs("slack: session status reconciliation", undefined)),
+      CORE_SINGLETON || cfg.externalAccess
+        ? core.taskAcknowledgements
+            ?.reconcile(statusClient)
+            .catch(swallowAs("slack: task ack reconciliation", undefined))
+        : undefined,
+    ])
+      .then(() => undefined)
       .finally(() => {
         statusSync = undefined;
       });
     return statusSync;
   };
-  const statusSweep = createSweeper(reconcileStatus, 60_000, { label: "slack session status", immediate: true });
+  const statusSweep = createSweeper(reconcileStatus, 5_000, { label: "slack session status", immediate: true });
   const handler = createTurnHandler({
     accountId: ACCOUNT_LABEL,
+    ...(cfg.personaId ? { personaId: cfg.personaId } : {}),
+    siblings,
     ...(cfg.externalAccess ? { externalAccess: cfg.externalAccess } : {}),
-    continuePrivate: (runId, task) => continueInPrivate(core, runId, task, (id) => slackAccountClients.get(id)),
+    continuePrivate: (runId, task) =>
+      continueInPrivate(core, runId, task, (id) => slackAccountClients().get(id), cfg.webUiPublicUrl),
     onEngaged: (runId, channel, threadTs) => {
       void core.sessionStatus
         ?.start(statusClient, statusAccount(), runId, channel, threadTs)
@@ -360,6 +397,7 @@ export async function startSlackPlugin(
     onSettled: () => {
       void reconcileStatus();
     },
+    card: statusCard,
     rateLimitNotice,
     readHistory,
     core,
@@ -377,6 +415,7 @@ export async function startSlackPlugin(
     ...(devIntrospection ? { markEvent: () => devIntrospection.markEvent() } : {}),
     botToken: BOT_TOKEN,
     ...(TRUSTED_FILE_HOST ? { trustedFileHost: TRUSTED_FILE_HOST } : {}),
+    ...(cfg.webUiPublicUrl ? { webUiPublicUrl: cfg.webUiPublicUrl } : {}),
     ensureHeader,
   });
   approvals.registerActions(app);
@@ -388,7 +427,7 @@ export async function startSlackPlugin(
       threadTs?: string;
       text?: string;
       senderSlackId?: string;
-      isDirectMessage?: boolean;
+      isDirectMessage: boolean;
     },
   ): void => {
     void (async () => {
@@ -397,19 +436,20 @@ export async function startSlackPlugin(
         try {
           const actor = await directory.classifyActor(client, msg.senderSlackId);
           if (actor.externalId.includes("@")) senderEmail = actor.externalId;
-        } catch {
+        } catch (e) {
+          swallow("slack: classify inbox message sender", e);
           senderEmail = undefined;
         }
       }
       await core.inboxSlackMessage({
         channel: msg.channel,
         ts: msg.ts,
-        ...(msg.isDirectMessage !== undefined ? { isDirectMessage: msg.isDirectMessage } : {}),
+        isDirectMessage: msg.isDirectMessage,
         ...(msg.threadTs ? { threadTs: msg.threadTs } : {}),
         ...(msg.text ? { text: msg.text } : {}),
         ...(senderEmail ? { senderEmail } : {}),
       });
-    })().catch(() => {});
+    })().catch((e) => swallow("slack: forward message to inbox", e));
   };
   registerSlackEvents(app, {
     handler,
@@ -417,11 +457,14 @@ export async function startSlackPlugin(
     directory,
     ids,
     deduper,
+    externalParticipantsEnabled,
     ...(!cfg.externalAccess ? { inboxMessage } : {}),
     ...(allowActor ? { allowActor } : {}),
+    ...(cfg.personaId ? { personaId: cfg.personaId } : {}),
+    siblings,
     ...(denyResponder ? { denyResponder } : {}),
     ...(cfg.webUiPublicUrl ? { webUiPublicUrl: cfg.webUiPublicUrl } : {}),
-    ...((cfg.contextSource ?? "live") === "mirror"
+    ...(!cfg.externalAccess
       ? { backfillHistory: (client: unknown, channel: string) => readHistory(client, channel) }
       : {}),
     ensureHeader,
@@ -435,37 +478,43 @@ export async function startSlackPlugin(
     core,
     directory,
     serializer,
+    externalParticipantsEnabled,
+    externalAccess: !!cfg.externalAccess,
     botToken: BOT_TOKEN,
     ...(TRUSTED_FILE_HOST ? { trustedFileHost: TRUSTED_FILE_HOST } : {}),
     ...(cfg.userToken ? { userToken: cfg.userToken } : {}),
     clientOptions: CLIENT_OPTIONS,
   });
-  const deliveries = createDeliveryPoller({
+  const deliveries = createSlackDeliverer({
     clientForAccount: (id, teamId) => {
-      const account = slackAccountClients.get(id);
+      const account = slackAccountClients().get(id);
       if (!account || (teamId && account.teamId !== teamId)) return undefined;
-      return account.client;
+      return account.deliveryClient;
     },
+    forAccount: (id) => slackAccountClients().get(id),
     externalNamespace: (id) => {
-      const account = slackAccountClients.get(id);
+      const account = slackAccountClients().get(id);
       return account?.policy ? externalSlackNamespace(account.teamId, account.policy) : undefined;
     },
-    continuePrivate: (runId, task) => continueInPrivate(core, runId, task, (id) => slackAccountClients.get(id)),
+    continuePrivate: (runId, task) =>
+      continueInPrivate(core, runId, task, (id) => slackAccountClients().get(id), cfg.webUiPublicUrl),
     core,
     flow,
     threads,
     clientForIdentity,
     webUiPublicUrl: cfg.webUiPublicUrl,
+    card: statusCard,
   });
 
   let auth: AuthTestResponse;
   try {
+    await app.init();
     auth = await app.client.auth.test();
     ids.ownTeamId = auth.team_id ?? "";
     ids.botUserId = auth.user_id ?? "";
     ids.ownBotId = auth.bot_id ?? "";
     ids.botHandle = typeof auth.user === "string" ? auth.user : "";
-    ids.ownWorkspaceUrl = typeof auth.url === "string" ? auth.url.replace(/\/+$/, "") : "";
+    ids.ownWorkspaceUrl = typeof auth.url === "string" ? trimTrailingSlashes(auth.url) : "";
     if (!ids.ownTeamId || !ids.botUserId) {
       throw new Error("auth.test returned no team_id/user_id — refusing to start (cannot classify members safely)");
     }
@@ -478,17 +527,22 @@ export async function startSlackPlugin(
       }
     }
     await directory.getUserSnapshot(app.client);
-    if (slackAccountClients.has(ACCOUNT_LABEL)) throw new Error(`Duplicate Slack account id: ${ACCOUNT_LABEL}`);
-    slackAccountClients.set(ACCOUNT_LABEL, {
+    if (accounts.has(ACCOUNT_LABEL)) throw new Error(`Duplicate Slack account id: ${ACCOUNT_LABEL}`);
+    accounts.set(ACCOUNT_LABEL, {
       client: app.client,
+      deliveryClient,
       inFlightRuns: flow.inFlightRuns,
+      threads,
+      card: statusCard,
+      ids,
       teamId: ids.ownTeamId,
+      ...(cfg.personaId ? { personaId: cfg.personaId } : {}),
       ...(cfg.externalAccess ? { policy: cfg.externalAccess } : {}),
     });
     await app.start();
     replaySweeper?.start();
   } catch (err) {
-    if (slackAccountClients.get(ACCOUNT_LABEL)?.client === app.client) slackAccountClients.delete(ACCOUNT_LABEL);
+    if (accounts.get(ACCOUNT_LABEL)?.client === app.client) accounts.delete(ACCOUNT_LABEL);
     stopped = true;
     await devIntrospection?.close().catch(swallowAs("slack: dev-introspection close on failed start", undefined));
     try {
@@ -527,44 +581,11 @@ export async function startSlackPlugin(
     emojiCatalogTimer = setInterval(publishEmojiCatalog, EMOJI_CATALOG_REFRESH_MS);
   }
 
-  let deliveriesPollInFlight = false;
-  let deliveriesPollAgain = false;
-  let followerRetry: ReturnType<typeof setTimeout> | undefined;
-  const drainDeliveries = (): void => {
-    if (stopped) return;
-    if (deliveriesPollInFlight) {
-      deliveriesPollAgain = true;
-      return;
-    }
-    deliveriesPollInFlight = true;
-    void deliveries
-      .pollDeliveries(app.client)
-      .then((ranAsLeader) => {
-        if (!ranAsLeader && !stopped && !followerRetry) {
-          followerRetry = setTimeout(() => {
-            followerRetry = undefined;
-            drainDeliveries();
-          }, 5_000);
-          followerRetry.unref?.();
-        }
-      })
-      .catch(swallowAs("slack: delivery drain", undefined))
-      .finally(() => {
-        deliveriesPollInFlight = false;
-        if (deliveriesPollAgain) {
-          deliveriesPollAgain = false;
-          drainDeliveries();
-        }
-      });
-  };
   statusSweep.start();
-  let unsubscribeDeliveries = (): void => {};
-  let deliveriesTimer: NodeJS.Timeout | undefined;
-  if (CORE_SINGLETON || cfg.externalAccess) {
-    unsubscribeDeliveries = core.onDeliveryEnqueued(drainDeliveries);
-    deliveriesTimer = setInterval(drainDeliveries, 60_000);
-    drainDeliveries();
-  }
+  const stopServingDeliveries =
+    CORE_SINGLETON || cfg.externalAccess
+      ? core.serveDeliveries(tenant, (d) => deliveries.deliver(deliveryClient, d))
+      : () => {};
 
   const contextRequestsInFlight = new Set<string>();
 
@@ -593,13 +614,11 @@ export async function startSlackPlugin(
         return;
       }
       stopped = true;
-      if (slackAccountClients.get(ACCOUNT_LABEL)?.client === app.client) slackAccountClients.delete(ACCOUNT_LABEL);
+      if (accounts.get(ACCOUNT_LABEL)?.client === app.client) accounts.delete(ACCOUNT_LABEL);
       await statusSweep.stop();
       await replaySweeper?.stop();
-      if (deliveriesTimer) clearInterval(deliveriesTimer);
       if (emojiCatalogTimer) clearInterval(emojiCatalogTimer);
-      if (followerRetry) clearTimeout(followerRetry);
-      unsubscribeDeliveries();
+      stopServingDeliveries();
       unsubscribeContextRequests();
       try {
         await app.stop();

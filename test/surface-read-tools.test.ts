@@ -5,39 +5,51 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
 import type { TurnRequest } from "../src/types.ts";
+import type { SurfaceContextResult } from "../src/reach/reach.ts";
 import { testConfig } from "./support/test-config.ts";
-import { createAgentTools, type ToolContextRef } from "../src/harness/agent-tools.ts";
+import { createAgentTools, type ToolContextRef } from "../src/agent/agent-tools.ts";
 
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
-function freshApp(slackContextSource?: "live" | "shadow" | "mirror") {
+function freshApp() {
   const dataDir = mkdtempSync(join(tmpdir(), "ap-readtools-"));
-  return buildApp(testConfig({ dataDir, ...(slackContextSource ? { slackContextSource } : {}) }));
+  return buildApp(testConfig({ dataDir }));
 }
 
 const actor = { externalId: "U1", displayName: "Ada" };
 const mate = { externalId: "U2", displayName: "Bob", type: "internal" as const };
 
-function mention(text: string, channel: string, root: string): TurnRequest {
+function mention(text: string, channel: string, root: string, audience: any[] = [actor, mate]): TurnRequest {
+  const publishMembers = audience.some((p) => p.type === "guest") ? undefined : audience;
+  const threadRef = `ch:${channel}:${root}`;
   return {
     surface: "slack",
     actor,
-    conversation: { kind: "channel", threadRef: `ch:${channel}:${root}`, channelRef: channel, audience: [actor, mate] },
+    conversation: { kind: "channel", threadRef, channelRef: channel, audience, publishMembers },
     deliveryTarget: `${channel}:${root}`,
     text,
-    liveActor: true,
+    origin: { kind: "human" },
     async: true,
   };
 }
 
-function startFulfiller(app: any, messages: unknown[]) {
+async function joinChannel(built: ReturnType<typeof freshApp>, channelId: string): Promise<void> {
+  const people = [actor, mate].map((p) => ({ principalId: p.externalId, displayName: p.displayName }));
+  await built.app.upsertDirectory(people.map((p) => ({ ...p, type: "internal" as const })));
+  await built.app.upsertChannels(
+    [{ channelId, name: channelId }],
+    people.map(({ principalId }) => ({ channelId, principalId })),
+  );
+}
+
+function startFulfiller(app: any, messages: unknown[], extra: Partial<SurfaceContextResult> = {}) {
   let running = true;
   const loop = (async () => {
     while (running) {
       const pending = await app.pendingContextRequests("slack");
-      for (const r of pending) await app.fulfillContextRequest(r.id, { result: { messages } });
+      for (const r of pending) await app.fulfillContextRequest(r.id, { result: { messages, ...extra } });
       await sleep(20);
     }
   })();
@@ -52,9 +64,9 @@ async function subToolResult(built: any, root: string, tool: string, deadlineMs 
   while (Date.now() < deadline) {
     const sub = await built.sessions.getByThread(`ch:${root}`);
     if (sub) {
-      const entries = await built.sessions.getEntries(sub.id);
-      const hit = entries.find((e: any) => e.type === "assistant" && typeof e.payload?.text === "string");
-      if (hit) return hit.payload.text as string;
+      const items = await built.sessions.getItems(sub.id);
+      const hit = items.find((item: any) => item.kind === "AgentMessage" && item.variant === null && item.text);
+      if (hit) return hit.text as string;
     }
     await sleep(50);
   }
@@ -91,14 +103,19 @@ test("whats_new returns POINTERS (counts of new-here + other active threads), ne
   const built = freshApp();
   built.runtime.start();
   const root = "C10:1000.1";
-  const stop = startFulfiller(built.app, [
-    { ts: "1000.1", author: "Ann", text: "the anchor message" },
-    { ts: "1000.2", author: "Bob", text: "here 1", threadTs: "1000.1" },
-    { ts: "1000.3", author: "Cat", text: "here 2", threadTs: "1000.1" },
-    { ts: "2000.2", author: "Dee", text: "other 1", threadTs: "2000.1" },
-    { ts: "2000.3", author: "Eve", text: "other 2", threadTs: "2000.1" },
-    { ts: "3000.1", author: "Fay", text: "a top-level channel post" },
-  ]);
+  const stop = startFulfiller(
+    built.app,
+    [
+      { ts: "1000.1", author: "Ann", text: "the anchor message" },
+      { ts: "1000.2", author: "Bob", text: "here 1", threadTs: "1000.1" },
+      { ts: "1000.3", author: "you", text: "here 2 from a person named you", threadTs: "1000.1" },
+      { ts: "1000.4", author: "you", text: "the agent's own reply", threadTs: "1000.1" },
+      { ts: "2000.2", author: "Dee", text: "other 1", threadTs: "2000.1" },
+      { ts: "2000.3", author: "Eve", text: "other 2", threadTs: "2000.1" },
+      { ts: "3000.1", author: "Fay", text: "a top-level channel post" },
+    ],
+    { selfTs: ["1000.4"] },
+  );
   try {
     await built.app.turn(mention("!whats_new", "C10", "1000.1"));
     const reply = await subToolResult(built, root, "whats_new");
@@ -110,7 +127,7 @@ test("whats_new returns POINTERS (counts of new-here + other active threads), ne
 });
 
 test("enabled mirror search uses the current channel and returns author/snippet pointers without a live pull", async () => {
-  const built = freshApp("mirror");
+  const built = freshApp();
   built.runtime.start();
   const root = "C11:1100.1";
   await built.surfaceCache.ingest([
@@ -124,55 +141,6 @@ test("enabled mirror search uses the current channel and returns author/snippet 
     assert.match(reply, /search\(cache\) 1 hit/);
     assert.deepEqual(await built.app.pendingContextRequests("slack"), []);
     assert.match(reply, /first=Bob:the budget doc/);
-  } finally {
-    await built.runtime.stop();
-  }
-});
-
-test("read_members lists the current container's roster (its resolved audience), by display name", async () => {
-  const built = freshApp();
-  built.runtime.start();
-  const root = "C12:1200.1";
-  try {
-    await built.app.turn(mention("!read_members", "C12", "1200.1"));
-    const reply = await subToolResult(built, root, "read_members");
-    assert.match(reply, /members: /);
-    assert.match(reply, /Ada/);
-    assert.match(reply, /Bob/);
-  } finally {
-    await built.runtime.stop();
-  }
-});
-
-test("read_file returns text content for a text blob and a POINTER (never bytes) for a binary blob", async () => {
-  const built = freshApp();
-  built.runtime.start();
-  try {
-    const textBlob = await built.blobTransfer.put(Buffer.from("hello from the shared file"));
-    const binBlob = await built.blobTransfer.put(Buffer.from([0x00, 0x01, 0x02, 0x00, 0xff]));
-    const jpegLike = await built.blobTransfer.put(
-      Buffer.from([
-        0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0xff, 0xdb, 0xc0, 0xa1, 0xb2, 0xc3, 0xd4, 0xe5,
-        0xf6, 0x87,
-      ]),
-    );
-
-    await built.app.turn(mention(`!read_file ${textBlob.blobId}`, "C13", "1300.1"));
-    const txt = await subToolResult(built, "C13:1300.1", "read_file");
-    assert.match(txt, /file: hello from the shared file/);
-
-    await built.app.turn(mention(`!read_file ${binBlob.blobId}`, "C14", "1400.1"));
-    const bin = await subToolResult(built, "C14:1400.1", "read_file");
-    assert.match(bin, /file-pointer:/);
-    assert.doesNotMatch(bin, /hello from the shared file/);
-
-    await built.app.turn(mention(`!read_file ${jpegLike.blobId}`, "C16", "1600.1"));
-    const jpg = await subToolResult(built, "C16:1600.1", "read_file");
-    assert.match(jpg, /file-pointer:/);
-
-    await built.app.turn(mention("!read_file deadbeefdeadbeefdeadbeefdeadbeef", "C15", "1500.1"));
-    const gone = await subToolResult(built, "C15:1500.1", "read_file");
-    assert.match(gone, /couldn't read file/);
   } finally {
     await built.runtime.stop();
   }
@@ -247,7 +215,7 @@ test("whats_new action appends the mirror-coverage window when known", async () 
 });
 
 test("search/whats_new surface the mirror coverage window end-to-end once the mirror has ingested history (§4.1/§4.2)", async () => {
-  const built = freshApp("mirror");
+  const built = freshApp();
   built.runtime.start();
   const root = "C30:3000.1";
   await built.app.ingestSurfaceEvents(
@@ -286,7 +254,7 @@ test("search source=slack routes through the live-search seam; an unconfigured p
     while (running) {
       for (const r of await built.app.pendingContextRequests("slack")) {
         const body = (r as any).query?.searchAll
-          ? { messages: [], note: "live-search-unconfigured" }
+          ? { messages: [], liveSearch: "unconfigured" as const }
           : { messages: [] };
         await built.app.fulfillContextRequest(r.id, { result: body });
       }
@@ -294,6 +262,7 @@ test("search source=slack routes through the live-search seam; an unconfigured p
     }
   })();
   try {
+    await joinChannel(built, "C31");
     await built.app.turn(mention("!search source=slack budget", "C31", "3100.1"));
     const reply = await subToolResult(built, root, "search");
     assert.match(reply, /live search isn't configured/);
@@ -304,27 +273,38 @@ test("search source=slack routes through the live-search seam; an unconfigured p
   }
 });
 
-test("search source=slack with no connected login for the asker tells the agent to offer a connect link (§4.3)", async () => {
+test("search source=slack with no connected login for the asker tells the agent to offer a connect link, and a Slack bot's turn never searches live (§4.3)", async () => {
   const built = freshApp();
   built.runtime.start();
   const root = "C32:3200.1";
   let running = true;
+  const liveQueries: any[] = [];
   const loop = (async () => {
     while (running) {
       for (const r of await built.app.pendingContextRequests("slack")) {
         const q = (r as any).query ?? {};
+        if (q.searchAll) liveQueries.push(q);
         const body =
-          q.searchAll && !q.viewerToken ? { messages: [], note: "live-search-unconnected" } : { messages: [] };
+          q.searchAll && !q.viewerToken ? { messages: [], liveSearch: "unconnected" as const } : { messages: [] };
         await built.app.fulfillContextRequest(r.id, { result: body });
       }
       await sleep(20);
     }
   })();
   try {
+    await joinChannel(built, "C32");
     await built.app.turn(mention("!search source=slack budget", "C32", "3200.1"));
     const reply = await subToolResult(built, root, "search");
     assert.match(reply, /no connected one/, "the miss explains the missing login");
     assert.match(reply, /self-connect|Connectors page/, "and points at the session-gated self-connect page");
+    await built.app.turn({ ...mention("!search source=slack budget", "C33", "3300.1"), botActor: true });
+    assert.match(await subToolResult(built, "C33:3300.1", "search"), /a Slack bot's turn cannot use it/);
+    const gm = mention("!search source=slack budget", "C34", "3400.1", [actor, { externalId: "G1", type: "guest" }]);
+    await built.app.turn(gm);
+    assert.match(await subToolResult(built, "C34:3400.1", "search"), /all-internal conversation/);
+    assert.equal(liveQueries.length, 1);
+    assert.equal(liveQueries[0].searchRoom?.kind, "public");
+    assert.equal(liveQueries[0].viewerSlackId, "U1");
   } finally {
     running = false;
     await loop;
@@ -376,4 +356,106 @@ test("successful Slack reads preserve partial-context and rate-limit guidance in
     assert.ok(output.includes(expected!), action);
     assert.ok(output.includes(guidance), action);
   }
+});
+
+test("external Slack accounts disable in-process surface-context and mirror reads", async () => {
+  const { createSurfaceToolDeps } = await import("../src/surfaces/surface-tools.ts");
+  const fail = async () => {
+    throw new Error("should not query internal surface");
+  };
+  const extPol = { companyDomains: ["a.co"], companyTeamIds: ["T1"], serviceCredentials: [] };
+  const mk = (surface: string, surfaceContext: any, account?: { id: string }, key = "partner", extra?: any) =>
+    createSurfaceToolDeps({
+      tenant: { id: "t1" } as any,
+      deps: {
+        externalSlackPolicies: { [key]: extPol },
+        surfaceContext,
+        surfaceCache: { search: fail },
+        surfaces: new Map([[surface, { capabilities: { mirrored: true, nativeActor: true } }]]),
+      } as any,
+      input: { surface, surfaceTools: true, origin: { kind: "human" } } as any,
+      actor: { id: "u1" } as any,
+      conversation: { kind: "dm", audience: [] } as any,
+      session: { id: "s1" } as any,
+      scopeId: "personal:u1" as any,
+      strictReadOnly: false,
+      defaultDestination: {
+        type: surface,
+        target: "D1",
+        audienceScopeId: "personal:u1",
+        ...(account ? { account } : {}),
+      },
+      blobTransfer: {} as any,
+      fileRegistration: {} as any,
+      provision: fail as any,
+      openStored: fail as any,
+      postProvenance: () => ({}) as any,
+      postKeys: {} as any,
+      spine: {} as any,
+      ...extra,
+    })!;
+  const deps = mk("slack", { pull: fail, searchLive: fail }, { id: "partner" });
+  const defExt = mk("slack", { pull: fail, searchLive: fail }, undefined, "default");
+  const cross = mk("slack", { pull: fail, searchLive: fail }, undefined, "partner", {
+    defaultDestination: { type: "slack", target: "C2:1" },
+  });
+  assert.equal((await deps.readThread!()).ok, false);
+  assert.equal((await defExt.readThread!()).ok, false);
+  assert.equal((await deps.whatsNew!()).ok, false);
+  assert.equal((await deps.search!("q", { source: "slack" })).ok, false);
+  assert.equal((await deps.search!("q", { source: "mirror" })).ok, false);
+  const blocked = await cross.readThread!();
+  assert.deepEqual([blocked.ok, /all-internal audience/.test(blocked.message ?? "")], [false, true]);
+  assert.equal((await cross.search!("q", { source: "mirror" })).ok, false);
+  let pulled = 0;
+  const nonSlack = mk("partner-chat", { pull: async () => (++pulled, { messages: [] }) }, { id: "partner" });
+  assert.equal((await nonSlack.readThread!()).ok, true);
+  assert.equal(pulled, 1);
+});
+
+test("searching a Discord conversation reads Discord itself, since nothing mirrors it", async () => {
+  const { createSurfaceToolDeps } = await import("../src/surfaces/surface-tools.ts");
+  const { createDiscordSurface } = await import("../src/discord/surface.ts");
+  const fail = async () => {
+    throw new Error("should not search the surface cache");
+  };
+  const pulls: unknown[] = [];
+  const deps = createSurfaceToolDeps({
+    tenant: { id: "t1" } as any,
+    deps: {
+      surfaceContext: {
+        pull: async (_source: string, query: unknown) => (
+          pulls.push(query),
+          {
+            messages: [
+              { ts: "1300000000000000001", author: "alice", text: "the deploy plan", time: "2026-01-01 10:00Z" },
+            ],
+          }
+        ),
+      },
+      surfaceCache: { search: fail, containerState: fail, bots: fail },
+      surfaces: new Map([["discord", createDiscordSurface({ deliveries: {} as any })]]),
+    } as any,
+    input: { surface: "discord", surfaceTools: true, origin: { kind: "human" } } as any,
+    actor: { id: "u1" } as any,
+    conversation: { kind: "dm", audience: [] } as any,
+    session: { id: "s1" } as any,
+    scopeId: "personal:u1" as any,
+    strictReadOnly: false,
+    defaultDestination: { type: "discord", target: "D1", audienceScopeId: "personal:u1" },
+    blobTransfer: {} as any,
+    fileRegistration: {} as any,
+    provision: fail as any,
+    openStored: fail as any,
+    postProvenance: () => ({}) as any,
+    postKeys: {} as any,
+    spine: {} as any,
+  })!;
+  const result = await deps.search!("deploy");
+  assert.equal(result.ok, true);
+  assert.equal(pulls.length, 1);
+  assert.deepEqual(
+    (result as { hits?: Array<{ snippet: string }> }).hits?.map((hit) => hit.snippet),
+    ["the deploy plan"],
+  );
 });

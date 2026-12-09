@@ -1,9 +1,14 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { createErrorLog } from "../src/admin/error-log.ts";
-import { createDeliveryStore } from "../src/delivery/delivery-store.ts";
 import { createTurnStream } from "../src/runs/turn-stream.ts";
 import { createSurfaceCoreClient, type SurfaceCoreClientDeps } from "../src/surfaces/surface-core-client.ts";
+import { createRunWaiter } from "../src/surfaces/run-wait.ts";
+import { withTenant } from "../src/tenants/context.ts";
+
+const watchSession = () => ({
+  changed: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+  close() {},
+});
 
 test("waitRun reports each new reply snapshot once while the run streams, then returns the result", async () => {
   const stream = createTurnStream();
@@ -11,7 +16,7 @@ test("waitRun reports each new reply snapshot once while the run streams, then r
   let polls = 0;
   const core = createSurfaceCoreClient("discord", {
     runs: {
-      onTerminal() {},
+      watchSession,
       get: async () => {
         polls++;
         if (polls === 1) stream.publish("r1", "Hel");
@@ -29,48 +34,41 @@ test("waitRun reports each new reply snapshot once while the run streams, then r
   stream.end("r1");
 });
 
-test("expiring a delivery whose target is gone stops it being claimed and leaves an operator-visible error", async () => {
-  const deliveries = createDeliveryStore();
-  const errors = createErrorLog();
+test("failing a delivery whose target is gone leaves an operator-visible error naming it", async () => {
+  const recorded: Array<{ code: string; scopeLabel?: string; message: string }> = [];
+  const failed: Array<[string, string]> = [];
   const core = createSurfaceCoreClient("discord", {
-    runs: { onTerminal() {} },
-    deliveries,
-    errors,
+    app: {
+      failDelivery: async (id: string, reason: string) => {
+        failed.push([id, reason]);
+        return { id, destination: { type: "discord", target: "deleted-channel" } };
+      },
+    },
+    errors: { record: (_tenant: unknown, event: (typeof recorded)[number]) => void recorded.push(event) },
   } as unknown as SurfaceCoreClientDeps);
-  const row = await deliveries.enqueue({
-    destination: { type: "discord", target: "deleted-channel" },
-    text: "hello",
-    idempotencyKey: "gone",
-  });
-  await core.expireDelivery(row.id, "discord error 10003");
-  assert.deepEqual(await deliveries.claimPending("discord", 60_000), []);
-  const [event] = await errors.list();
-  assert.equal(event?.code, "delivery_target_gone");
-  assert.equal(event?.scopeLabel, "discord:deliveries");
-  assert.ok(event?.message.includes(row.id) && event.message.includes("discord error 10003"), event?.message);
+  await withTenant("00000000-0000-4000-8000-000000000001", () => core.failDelivery("d1", "discord error 10003"));
+  assert.deepEqual(failed, [["d1", "discord error 10003"]]);
+  assert.equal(recorded[0]?.code, "delivery_failed");
+  assert.equal(recorded[0]?.scopeLabel, "discord:deliveries");
+  assert.ok(recorded[0]?.message.includes("d1") && recorded[0].message.includes("discord error 10003"));
 });
 
 test("waitRun reports each new tool call once with its raw arguments", async () => {
   let polls = 0;
-  const entries = [
+  const items = [
     {
       seq: 3,
-      type: "tool_call",
-      payload: {
-        tool: "bash",
-        callId: "c1",
-        step: { id: "s" },
-        command: "ls -la",
-        retrySafe: true,
-        rerun: { tool: "bash", input: { command: "ls -la" } },
-      },
+      kind: "ToolCall",
+      tool: "bash",
+      callId: "c1",
+      body: { command: "ls -la", retrySafe: true, rerun: { tool: "bash", input: { command: "ls -la" } } },
     },
-    { seq: 4, type: "tool_result", payload: { tool: "bash", callId: "c1", result: "ok" } },
-    { seq: 5, type: "tool_call", payload: { tool: "read", callId: "c2", path: "README.md" } },
+    { seq: 4, kind: "ToolResult", tool: "bash", callId: "c1", body: { result: "ok" } },
+    { seq: 5, kind: "ToolCall", tool: "read", callId: "c2", body: { path: "README.md" } },
   ];
   const core = createSurfaceCoreClient("discord", {
     runs: {
-      onTerminal() {},
+      watchSession,
       get: async () => {
         polls++;
         return { id: "r1", status: polls < 4 ? "running" : "done", attempts: 1 };
@@ -79,8 +77,8 @@ test("waitRun reports each new tool call once with its raw arguments", async () 
     turnStream: createTurnStream(),
     app: {
       getRun: async () => ({ result: { status: "ok", reply: "Done" } }),
-      getRunToolEntries: async (_runId: string, _viewer: string | undefined, afterSeq?: number) =>
-        entries.slice(0, polls === 1 ? 1 : 3).filter((e) => e.seq > (afterSeq ?? -1)),
+      getRunToolItems: async (_runId: string, _viewer: string | undefined, afterSeq?: number) =>
+        items.slice(0, polls === 1 ? 1 : 3).filter((e) => e.seq > (afterSeq ?? -1)),
     },
   } as unknown as SurfaceCoreClientDeps);
   const seen: unknown[] = [];
@@ -96,14 +94,14 @@ test("waitRun signals once when a pending run starts running", async () => {
   let polls = 0;
   const core = createSurfaceCoreClient("discord", {
     runs: {
-      onTerminal() {},
+      watchSession,
       get: async () => ({ id: "r1", status: statuses[Math.min(polls++, statuses.length - 1)], attempts: 1 }),
       activeForThread: async () => null,
     },
     turnStream: createTurnStream(),
     app: {
       getRun: async () => ({ result: { status: "ok", reply: "Done" } }),
-      getRunToolEntries: async () => [],
+      getRunToolItems: async () => [],
     },
   } as unknown as SurfaceCoreClientDeps);
   const seen: string[] = [];
@@ -115,7 +113,7 @@ function queuedBehind(ahead: () => { status: string; leaseExpiresAt: number } | 
   let status = "pending";
   const core = createSurfaceCoreClient("discord", {
     runs: {
-      onTerminal() {},
+      watchSession,
       get: async () => ({ id: "r1", sessionId: "t1", status, attempts: 0 }),
       activeForThread: async () => {
         const run = ahead();
@@ -127,7 +125,7 @@ function queuedBehind(ahead: () => { status: string; leaseExpiresAt: number } | 
     turnStream: createTurnStream(),
     app: {
       getRun: async () => ({ result: { status: "ok", reply: "Done" } }),
-      getRunToolEntries: async () => [],
+      getRunToolItems: async () => [],
     },
   } as unknown as SurfaceCoreClientDeps);
   return { core, finish: () => (status = "done") };
@@ -174,4 +172,39 @@ test("waitRun rides out a failed lookup of the run ahead of a queued run", async
   finish();
   t.mock.timers.tick(1_000);
   assert.deepEqual(await waiting, { status: "ok", reply: "Done" });
+});
+
+test("a waiter not given the run ahead still hands off a queued run after the stall budget, whatever else the thread runs", async (t) => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"] });
+  let lookupsAhead = 0;
+  const waitRun = createRunWaiter({
+    runs: {
+      watchSession,
+      get: async () => ({ id: "r1", sessionId: "t1", status: "pending", attempts: 0 }),
+      activeForThread: async () => (
+        lookupsAhead++,
+        { id: "r0", sessionId: "t1", status: "running", attempts: 1, leaseExpiresAt: Date.now() + 30_000 }
+      ),
+    } as never,
+    turnStream: createTurnStream(),
+    getRun: async () => null,
+  });
+  const failure = await followFor(t, 400, waitRun("r1"));
+  assert.equal((failure as { code?: string } | undefined)?.code, "run_stalled");
+  assert.equal(lookupsAhead, 0);
+});
+
+test("failing an approval card's delivery says the approval never reached its requester", async () => {
+  const recorded: Array<{ message: string }> = [];
+  const core = createSurfaceCoreClient("discord", {
+    app: {
+      failDelivery: async (id: string) => ({
+        id,
+        destination: { type: "principal", target: "alice@example.com", commandApprovalId: "req1" },
+      }),
+    },
+    errors: { record: (_tenant: unknown, event: (typeof recorded)[number]) => void recorded.push(event) },
+  } as unknown as SurfaceCoreClientDeps);
+  await withTenant("00000000-0000-4000-8000-000000000001", () => core.failDelivery("d1", "discord error 50007"));
+  assert.match(recorded[0]!.message, /approval req1 never reached its requester/);
 });

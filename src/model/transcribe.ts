@@ -1,5 +1,7 @@
-import type { CustomProviderStore } from "./custom-provider-store.ts";
+import type { CustomProviderStore } from "./model-credential-store.ts";
 import { httpFailure } from "../util/errors.ts";
+
+export const TRANSCRIBE_TIMEOUT_MS = 600_000;
 
 export type Transcribe = (audio: Uint8Array, filename: string, mimetype: string) => Promise<string>;
 
@@ -28,7 +30,7 @@ export function createTranscriber(
       method: "POST",
       headers: { authorization: `Bearer ${apiKey}` },
       body: form,
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(TRANSCRIBE_TIMEOUT_MS),
     });
     if (!res.ok) throw new Error(`transcription failed: ${await httpFailure(res)}`);
     const data = (await res.json()) as { text?: unknown };

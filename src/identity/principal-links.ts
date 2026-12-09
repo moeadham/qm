@@ -1,23 +1,20 @@
-import { createMemoryAdvisoryLock, type AdvisoryLock } from "../persistence/advisory-lock.ts";
-import { createMemoryMap, type DurableMap } from "../persistence/durable-map.ts";
+import { perTenant } from "../tenants/cache.ts";
+import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
+import { createTtlRefresh } from "../util/async.ts";
 import { foldPrincipalId, requiresPrincipalLink, type PrincipalLinkResolver } from "../directory/person.ts";
-
-export interface PrincipalLink {
-  principalId: string;
-  canonicalId: string;
-  evidence: string;
-  label?: string;
-  linkedBy: string;
-  createdAt: number;
-}
+import { isSystemActor } from "../types.ts";
+import { asError, reportFailure, reportFailureAs } from "../util/errors.ts";
+import type { UserLink, UserLinkStore } from "./user-store.ts";
+import DataLoader from "dataloader";
 
 interface PrincipalLinkInput {
   principalId: unknown;
   canonicalId: unknown;
   evidence: unknown;
-  label?: string;
   linkedBy: string;
 }
+
+export const APP_IS_NOT_A_PERSON = "that principal is a Slack bot or app, not a person, so it cannot be linked to one";
 
 export class PrincipalLinkError extends Error {
   readonly status: number;
@@ -28,9 +25,9 @@ export class PrincipalLinkError extends Error {
 }
 
 export interface PrincipalLinkService extends PrincipalLinkResolver {
-  list(): Promise<PrincipalLink[]>;
-  link(input: PrincipalLinkInput): Promise<PrincipalLink>;
-  unlink(principalId: string): Promise<PrincipalLink | null>;
+  list(): Promise<UserLink[]>;
+  link(input: PrincipalLinkInput): Promise<UserLink>;
+  unlink(principalId: string): Promise<UserLink | null>;
   refresh(force?: boolean): Promise<void>;
 }
 
@@ -42,20 +39,51 @@ function validId(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0 && value.trim().length <= MAX_ID_LENGTH;
 }
 
-export function createPrincipalLinkService(
-  backing?: DurableMap<PrincipalLink>,
-  lock: AdvisoryLock = createMemoryAdvisoryLock(),
-): PrincipalLinkService {
-  const store = backing ?? createMemoryMap<PrincipalLink>();
-  const byAlias = new Map<string, PrincipalLink>();
-  const byCanonical = new Map<string, PrincipalLink[]>();
-  let refreshedAt = 0;
-  let refreshP: Promise<void> | null = null;
+export function createPrincipalLinkService(store: UserLinkStore, lock: AdvisoryLock): PrincipalLinkService {
+  const links = perTenant(() => ({
+    byAlias: new Map<string, UserLink>(),
+    byCanonical: new Map<string, UserLink[]>(),
+    userOf: new Map<string, string>(),
+    primaryOf: new Map<string, string>(),
+    claimed: new Set<string>(),
+    ensure: new DataLoader<string, string | undefined>(
+      async (keys) => {
+        try {
+          const users = await store.ensure(keys);
+          return keys.map((key) => users.get(key));
+        } catch (error) {
+          if (keys.length === 1) throw error;
+          reportFailure(
+            `principal links: could not record ${keys.length} users together, so each is recorded alone`,
+            error,
+          );
+          return Promise.all(
+            keys.map((key) =>
+              store.ensure([key]).then(
+                (users) => users.get(key),
+                (failure: unknown) => asError(failure),
+              ),
+            ),
+          );
+        }
+      },
+      { cache: false },
+    ),
+    refresh: createTtlRefresh(REFRESH_TTL_MS, async () => index(await store.links())),
+  }));
 
-  function index(rows: PrincipalLink[]): void {
+  function index(rows: UserLink[]): void {
+    const { byAlias, byCanonical, userOf, primaryOf } = links();
     byAlias.clear();
     byCanonical.clear();
+    userOf.clear();
+    primaryOf.clear();
     for (const row of rows) {
+      userOf.set(foldPrincipalId(row.principalId), row.userId);
+      if (row.principalId === row.canonicalId) {
+        primaryOf.set(row.userId, row.canonicalId);
+        continue;
+      }
       byAlias.set(foldPrincipalId(row.principalId), row);
       const key = foldPrincipalId(row.canonicalId);
       const list = byCanonical.get(key) ?? [];
@@ -64,33 +92,34 @@ export function createPrincipalLinkService(
     }
   }
 
-  async function refresh(force = false): Promise<void> {
-    if (refreshP && !force) return refreshP;
-    while (refreshP) await refreshP;
-    if (!force && Date.now() - refreshedAt < REFRESH_TTL_MS) return Promise.resolve();
-    refreshP = store
-      .all()
-      .then(index)
-      .then(() => {
-        refreshedAt = Date.now();
-      })
-      .finally(() => {
-        refreshP = null;
-      });
-    return refreshP;
-  }
+  const refresh = (force?: boolean): Promise<void> => links().refresh(force);
 
   return {
     canonical(key) {
-      return byAlias.get(key)?.canonicalId;
+      return links().byAlias.get(key)?.canonicalId ?? links().primaryOf.get(key);
+    },
+    userId(key) {
+      const { userOf, primaryOf } = links();
+      return userOf.get(key) ?? (primaryOf.has(key) ? key : undefined);
+    },
+    claim(key, userId) {
+      const { userOf, primaryOf, claimed, ensure } = links();
+      if (isSystemActor(key) || claimed.has(key)) return;
+      claimed.add(key);
+      userOf.set(key, userId);
+      primaryOf.set(userId, key);
+      void ensure
+        .load(key)
+        .catch(reportFailureAs(`principal links: could not record the user for ${key}`, undefined))
+        .finally(() => claimed.delete(key));
     },
     aliases(key) {
-      return (byCanonical.get(key) ?? []).map((row) => row.principalId);
+      return (links().byCanonical.get(key) ?? []).map((row) => row.principalId);
     },
     refresh,
     async list() {
       await refresh(true);
-      return [...byAlias.values()].sort(
+      return [...links().byAlias.values()].sort(
         (a, b) => a.createdAt - b.createdAt || a.principalId.localeCompare(b.principalId),
       );
     },
@@ -101,24 +130,25 @@ export function createPrincipalLinkService(
             400,
             `principalId and canonicalId must be non-empty ids of at most ${MAX_ID_LENGTH} characters`,
           );
+        const principalId = input.principalId.trim();
+        const canonicalId = input.canonicalId.trim();
+        const aliasKey = foldPrincipalId(principalId);
+        const canonicalKey = foldPrincipalId(canonicalId);
+        if (isSystemActor(aliasKey) || isSystemActor(canonicalKey))
+          throw new PrincipalLinkError(400, "a system actor is QM itself, not a person, so it cannot be linked to one");
         const evidence = typeof input.evidence === "string" ? input.evidence.trim() : "";
         if (!evidence || evidence.length > MAX_EVIDENCE_LENGTH)
           throw new PrincipalLinkError(400, `evidence must say how the two identities were verified as one person`);
-        const principalId = input.principalId.trim();
-        const canonicalId = input.canonicalId.trim();
-        const label = input.label?.trim().slice(0, MAX_ID_LENGTH);
-        const aliasKey = foldPrincipalId(principalId);
-        const canonicalKey = foldPrincipalId(canonicalId);
         if (aliasKey === canonicalKey) throw new PrincipalLinkError(400, "a principal cannot be linked to itself");
         if (requiresPrincipalLink(canonicalId))
           throw new PrincipalLinkError(400, `${canonicalId} is a linked sign-in and cannot be a canonical principal`);
         await refresh(true);
-        const existing = byAlias.get(aliasKey);
+        const existing = links().byAlias.get(aliasKey);
         if (existing) {
           if (foldPrincipalId(existing.canonicalId) === canonicalKey) return existing;
           throw new PrincipalLinkError(409, `${principalId} is already linked to ${existing.canonicalId}`);
         }
-        const canonicalIsAlias = byAlias.get(canonicalKey);
+        const canonicalIsAlias = links().byAlias.get(canonicalKey);
         if (canonicalIsAlias)
           throw new PrincipalLinkError(
             400,
@@ -126,19 +156,18 @@ export function createPrincipalLinkService(
           );
         if (
           requiresPrincipalLink(principalId) &&
-          (byCanonical.get(canonicalKey) ?? []).some((row) => requiresPrincipalLink(row.principalId))
+          (links().byCanonical.get(canonicalKey) ?? []).some((row) => requiresPrincipalLink(row.principalId))
         )
           throw new PrincipalLinkError(409, `${canonicalId} already has a linked Discord account; unlink it first`);
-        if (byCanonical.has(aliasKey))
+        if (links().byCanonical.has(aliasKey))
           throw new PrincipalLinkError(
             400,
             `${principalId} is the canonical principal of other links; unlink those first`,
           );
-        const stored = await store.putIfAbsent(aliasKey, {
-          principalId,
-          canonicalId,
+        const stored = await store.link({
+          principalId: aliasKey,
+          canonicalId: canonicalKey,
           evidence,
-          ...(label ? { label } : {}),
           linkedBy: input.linkedBy,
           createdAt: Date.now(),
         });
@@ -150,7 +179,7 @@ export function createPrincipalLinkService(
     },
     async unlink(principalId) {
       return lock.withLock("principal-links", async () => {
-        const row = await store.take(foldPrincipalId(principalId));
+        const row = await store.unlink(foldPrincipalId(principalId));
         await refresh(true);
         return row;
       });

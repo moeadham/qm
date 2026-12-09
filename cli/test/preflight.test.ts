@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type Server, type Socket } from "node:net";
+import { doctorCommon } from "../src/backends/doctor.ts";
 import type { QmConfig } from "../src/config.ts";
 import { CliError } from "../src/log.ts";
 import {
@@ -187,6 +188,55 @@ test("email preflight fails check on rejected SMTP credentials and warns on stra
   }
 });
 
+test("email preflight warns instead of failing when a STARTTLS relay does not offer STARTTLS", async () => {
+  const smtp = await fakeSmtp("right");
+  const config = {
+    ...CONFIG,
+    env: { auth: { AUTH_EMAIL_TRANSPORT: "smtp", SMTP_PORT: String(smtp.port), SMTP_TLS: "starttls" } },
+  };
+  try {
+    const lines = await quietAsync(() =>
+      emailTransportPreflight(
+        config,
+        new Map([
+          ["AUTH_EMAIL_FROM", "QM <noreply@example.com>"],
+          ["SMTP_HOST", "127.0.0.1"],
+          ["SMTP_USERNAME", "user"],
+          ["SMTP_PASSWORD", "right"],
+        ]),
+      ),
+    );
+    assert.ok(lines.some((line) => line.includes("could not verify the SMTP credentials")));
+    assert.ok(!lines.some((line) => line.includes("credentials accepted")));
+  } finally {
+    await smtp.close();
+  }
+});
+
+test("doctor reports an SMTP relay reachable when it answers and unreachable when it does not", async () => {
+  const smtp = await fakeSmtp("right");
+  const relay = (port: number): QmConfig => ({
+    ...CONFIG,
+    env: { auth: { AUTH_EMAIL_TRANSPORT: "smtp", SMTP_PORT: String(port), AUTH_ALLOWED_EMAIL_DOMAIN: "example.com" } },
+  });
+  const secrets = new Map([
+    ["SMTP_HOST", "127.0.0.1"],
+    ["SMTP_USERNAME", "user"],
+    ["SMTP_PASSWORD", "right"],
+    ["AUTH_EMAIL_FROM", "noreply@example.com"],
+  ]);
+  try {
+    const lines = await quietAsync(() => doctorCommon(relay(smtp.port), secrets));
+    assert.ok(lines.some((line) => line.includes(`SMTP relay 127.0.0.1:${smtp.port}: reachable`)));
+  } finally {
+    await smtp.close();
+  }
+  await assert.rejects(
+    quietAsync(() => doctorCommon(relay(smtp.port), secrets)),
+    (e: unknown) => e instanceof CliError && e.message.includes("is unreachable"),
+  );
+});
+
 test("email preflight warns when SMTP values are set but the transport is resend", async () => {
   const config = { ...CONFIG, env: { auth: { AUTH_EMAIL_TRANSPORT: "resend" } } };
   const lines = await quietAsync(() =>
@@ -224,7 +274,7 @@ test("missing email credentials disable email without failing deployment checks"
   }
 });
 
-test("email preflight resolves mail aliases and direct settings while rejecting workload conflicts", async () => {
+test("email preflight rejects conflicting aliases and resolves settings supplied directly in config", async () => {
   const aliased = {
     ...CONFIG,
     env: { auth: { AUTH_EMAIL_TRANSPORT: "resend" } },
@@ -236,15 +286,8 @@ test("email preflight resolves mail aliases and direct settings while rejecting 
     ["AUTH_SENDER", "noreply@example.com"],
     ["MAIL_KEY", "re_configured"],
   ]);
-  assert.equal(emailTransportConfigured(aliased, secrets), true);
-  await assert.doesNotReject(emailTransportPreflight(aliased, secrets));
-  const conflict: QmConfig = {
-    ...aliased,
-    services: ["core", "auth", "portal"],
-    secretEnv: { ...aliased.secretEnv, portal: { AUTH_EMAIL_FROM: "OTHER_SENDER" } },
-  };
-  assert.throws(() => emailTransportConfigured(conflict, secrets), /would receive env AUTH_EMAIL_FROM from both/);
-  await assert.rejects(emailTransportPreflight(conflict, secrets), /would receive env AUTH_EMAIL_FROM from both/);
+  assert.throws(() => emailTransportConfigured(aliased, secrets), /would receive env AUTH_EMAIL_FROM from both/);
+  await assert.rejects(emailTransportPreflight(aliased, secrets), /would receive env AUTH_EMAIL_FROM from both/);
   const direct = {
     ...CONFIG,
     env: { auth: { AUTH_EMAIL_TRANSPORT: "resend", AUTH_EMAIL_FROM: "noreply@example.com" } },

@@ -1,10 +1,12 @@
 import { openDesktopBrowser } from "../../chassis/src/desktop-browser";
 import { LitElement, html, nothing } from "lit";
 import { ArrowUpRight, Check, Link2, UserRound } from "lucide";
-import { slackMark } from "./ui";
+import { slackMark } from "./slack-mark";
 import { icon } from "./icons";
 import "./slack-account.css";
 import { withBase } from "./core-bridge";
+import { errMessage } from "../../chassis/src/errors";
+import { reportHandledError } from "./browser-errors";
 
 interface SlackAttempt {
   user: string;
@@ -28,9 +30,14 @@ export class SlackAccount extends LitElement {
     error: { state: true },
     connected: { state: true },
     label: { state: true },
+    checked: { state: true },
+    pending: { type: Boolean },
   };
   user = "";
   reply = false;
+  pending = false;
+  private checked = false;
+  private retry: ReturnType<typeof setTimeout> | undefined;
   private busy = false;
   private error = "";
   private connected = false;
@@ -50,6 +57,7 @@ export class SlackAccount extends LitElement {
 
   disconnectedCallback(): void {
     super.disconnectedCallback();
+    clearTimeout(this.retry);
     window.removeEventListener("focus", this.refreshStatus);
     document.removeEventListener("visibilitychange", this.refreshStatus);
   }
@@ -68,6 +76,7 @@ export class SlackAccount extends LitElement {
     } catch {
       this.attempt = null;
     }
+    this.checked = Boolean(state) || url.searchParams.get("connect") === "slack";
     if (state) {
       const cancelled = url.searchParams.has("error");
       for (const key of ["slackReturn", "status", "error", "connectedAccountId"]) url.searchParams.delete(key);
@@ -83,6 +92,10 @@ export class SlackAccount extends LitElement {
         return;
       }
       void this.complete();
+    } else if (url.searchParams.get("connect") === "slack") {
+      url.searchParams.delete("connect");
+      history.replaceState(history.state, "", url);
+      void this.connect();
     } else void this.status();
   }
 
@@ -97,13 +110,15 @@ export class SlackAccount extends LitElement {
         cache: "no-store",
         signal: AbortSignal.timeout(10_000),
       });
-      if (!response.ok) return;
+      if (!response.ok) throw new Error("Slack status unavailable");
       const result = await response.json();
       this.nativeOAuth = result.nativeOAuth === true;
       this.connected = result.connected === true;
       this.label = [result.user, result.workspace].filter(Boolean).join(" · ");
-    } catch {
-      return;
+      this.checked = true;
+    } catch (error) {
+      reportHandledError("slack_account_status", error);
+      if (this.isConnected && !this.checked) this.retry = setTimeout(this.refreshStatus, 3000);
     }
   }
 
@@ -112,7 +127,7 @@ export class SlackAccount extends LitElement {
     this.busy = true;
     this.error = "";
     try {
-      if (await openDesktopBrowser(withBase("/settings"))) return;
+      if (await openDesktopBrowser(withBase("/settings?connect=slack"))) return;
       await this.status();
       if (this.nativeOAuth) {
         const response = await fetch(withBase("/api/connectors/slack/start"), {
@@ -156,7 +171,7 @@ export class SlackAccount extends LitElement {
       sessionStorage.setItem("qm-slack-account", JSON.stringify(this.attempt));
       location.assign(url.href);
     } catch (error) {
-      this.error = error instanceof Error ? error.message : "Could not connect Slack.";
+      this.error = errMessage(error, "Could not connect Slack.");
     } finally {
       this.busy = false;
     }
@@ -180,20 +195,27 @@ export class SlackAccount extends LitElement {
       this.clearAttempt();
       this.dispatchEvent(new CustomEvent("slack-linked", { bubbles: true }));
     } catch (error) {
-      this.error = error instanceof Error ? error.message : "Could not verify your Slack account.";
+      this.error = errMessage(error, "Could not verify your Slack account.");
     } finally {
       this.busy = false;
     }
   }
 
   protected render() {
+    const waiting = this.pending || !this.checked;
     return html`<section class="slack-account" aria-label="Your Slack account">
       ${
         this.connected && !this.reply
           ? html`<div class="slack-connected" role="status">
               ${icon(Check, 14)}<span>Your Slack account is linked${this.label ? ` · ${this.label}` : ""}</span>
             </div>`
-          : html`<button class="welcome-slack" type="button" ?disabled=${this.busy} @click=${() => void this.connect()}>
+          : html`<button
+              class=${waiting ? "welcome-slack pending" : "welcome-slack"}
+              type="button"
+              aria-busy=${waiting ? "true" : "false"}
+              ?disabled=${this.busy || waiting}
+              @click=${() => void this.connect()}
+            >
               <div class="slack-link-icon" aria-hidden="true">
                 <span class="slack-link-person">${icon(UserRound, 17)}</span>
                 <span class="slack-link-service">${slackMark(18)}</span>

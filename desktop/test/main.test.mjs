@@ -13,6 +13,20 @@ mock.module("../permissions.mjs", {
   },
 });
 
+let recording = false;
+mock.module("../meetings.mjs", {
+  namedExports: {
+    configureMeetings() {},
+    refreshMeetings: async () => {},
+    meetingMenu: () => [],
+    meetingState() {},
+    startMeeting() {},
+    stopRecording() {},
+    isRecording: () => recording,
+    quitRecording: async () => {},
+  },
+});
+
 const tick = () => new Promise((resolve) => setImmediate(resolve));
 
 test(
@@ -61,7 +75,12 @@ test(
       },
       fetch: (url, options) => new Promise((resolve) => requests.push({ url, options, resolve })),
     };
+    let menu = [];
+    const updater = new EventEmitter();
     class BrowserWindow extends EventEmitter {
+      static getFocusedWindow() {
+        return windows.at(-1);
+      }
       constructor(options) {
         super();
         this.options = options;
@@ -102,10 +121,16 @@ test(
     mock.module("electron", {
       namedExports: {
         app,
-        autoUpdater: {},
+        autoUpdater: updater,
         BrowserWindow,
         ipcMain: { handle: (name, handler) => handlers.set(name, handler) },
-        Menu: { buildFromTemplate: (template) => template, setApplicationMenu() {} },
+        Menu: {
+          buildFromTemplate: (template) => template,
+          setApplicationMenu: (template) => {
+            menu = template;
+          },
+        },
+        powerMonitor: new EventEmitter(),
         shell: {
           openExternal: async (url) => {
             opened.push(url);
@@ -130,7 +155,8 @@ test(
         ["clipboard-sanitized-write", undefined, false],
         ["clipboard-read", "https://old.example/", false],
         ["media", "https://old.example/", false],
-        ["notifications", "https://old.example/", false],
+        ["notifications", "https://old.example/", true],
+        ["notifications", "https://evil.example/", false],
       ]) {
         assert.equal(session.checkPermission(windows[0].webContents, permission, requestingUrl), allowed);
         let granted;
@@ -167,6 +193,10 @@ test(
       input("Tab", true);
       assert.equal(reserved, true);
       assert.deepEqual(sent, [["qm:cycle-tab", 1]]);
+      const newSession = menu.flatMap((item) => item.submenu ?? []).find((item) => item.label === "New Session");
+      assert.equal(newSession.accelerator, "CmdOrCtrl+N");
+      newSession.click();
+      assert.deepEqual(sent.at(-1), ["qm:new-session"]);
       const frame = { url: "https://old.example/", origin: "https://old.example" };
       windows[0].webContents.mainFrame = frame;
       const browserEvent = { sender: windows[0].webContents, senderFrame: frame };
@@ -241,20 +271,36 @@ test(
       assert.equal(opened[1].includes("test-token"), false);
       assert.equal(windows[3].isDestroyed(), true);
       const active = windows.at(-1);
-      const ready = Promise.withResolvers();
+      let answers = [false];
       active.webContents.executeJavaScript = async (source) =>
-        source.includes("qm:prepare-update") ? ready.promise : true;
-      const preparing = prepareUpdate();
-      assert.equal(active.enabled, false, "input is disabled before asking the renderer for readiness");
-      ready.resolve(false);
-      assert.equal(await preparing, false);
+        source.includes("qm:prepare-update") ? (answers.shift() ?? true) : true;
+      recording = true;
+      assert.equal(await prepareUpdate(), false, "a meeting recording defers restart");
+      assert.equal(active.enabled, undefined, "a deferred recording leaves input alone");
+      assert.deepEqual(answers, [false], "a recording defers before the page is asked");
+      recording = false;
+      assert.equal(await prepareUpdate(), false);
+      resumeUpdate();
+      assert.equal(active.enabled, undefined, "a busy page defers the update without its window being touched");
+      answers = [true, false];
+      assert.equal(await prepareUpdate(), false);
+      assert.equal(active.enabled, false, "input is disabled before the page is asked a second time");
       resumeUpdate();
       assert.equal(active.enabled, true, "a deferred update restores input");
-      active.webContents.executeJavaScript = async () => true;
       assert.equal(await prepareUpdate(), true);
       assert.equal(active.enabled, false, "prepared windows remain quiescent until restart");
       assert.equal(JSON.parse(await readFile(path.join(directory, "instance.json"), "utf8")).url, active.url);
       resumeUpdate();
+      const platform = Object.getOwnPropertyDescriptor(process, "platform");
+      const closeOnMac = (window) => {
+        let kept = false;
+        Object.defineProperty(process, "platform", { value: "darwin" });
+        window.emit("close", { preventDefault: () => (kept = true) });
+        Object.defineProperty(process, "platform", platform);
+        return kept;
+      };
+      active.isFullScreen = () => false;
+      assert.equal(closeOnMac(active) && active.visible === false && !active.isDestroyed(), true);
       const child = new BrowserWindow({});
       child.url = "https://new.example/file.pdf";
       active.webContents.emit("did-create-window", child);
@@ -270,6 +316,21 @@ test(
       );
       assert.equal(blockedChild, true);
       assert.equal(active.isDestroyed(), false);
+      active.webContents.emit("did-finish-load");
+      let reloads = 0;
+      const origLoad = active.loadURL.bind(active);
+      active.loadURL = async (u) => {
+        reloads++;
+        return origLoad(u);
+      };
+      active.webContents.emit("did-fail-load", {}, -106, "ERR_INTERNET_DISCONNECTED", "https://new.example/s/1", true);
+      active.webContents.emit("did-finish-load");
+      active.emit("focus");
+      assert.equal(reloads, 1);
+      assert.equal(active.url, "https://new.example/s/1");
+      active.webContents.emit("render-process-gone", {}, { reason: "crashed" });
+      active.emit("focus");
+      assert.equal(reloads, 2);
       active.webContents.emit("will-redirect", { preventDefault() {} }, "https://new.example/auth/login");
       assert.equal(child.isDestroyed(), true);
       const cancelled = windows.at(-1);
@@ -278,6 +339,8 @@ test(
       await tick();
       assert.equal(requests.length, 2);
       assert.deepEqual(errors, []);
+      updater.emit("before-quit-for-update");
+      assert.equal(closeOnMac(active), false);
     } finally {
       if (original === undefined) delete process.env.QM_DESKTOP_URL;
       else process.env.QM_DESKTOP_URL = original;

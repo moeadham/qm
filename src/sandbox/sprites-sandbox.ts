@@ -1,12 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
-import { setTimeout as wait } from "node:timers/promises";
 import type { Readable } from "node:stream";
 import { APIError, SpritesClient, type Checkpoint, type SpriteCheck, type StreamMessage } from "@fly/sprites";
-import { createMemoryMap, type DurableMap } from "../persistence/durable-map.ts";
-import { createMemoryAdvisoryLock, type AdvisoryLock } from "../persistence/advisory-lock.ts";
-import type { WorkspaceStore } from "../workspace/workspace-store.ts";
-import { jitteredBackoffMs, retryAfterMs, withAbort, withTimeout } from "../util/async.ts";
+import type { DurableMap } from "../persistence/durable-map.ts";
+import type { AdvisoryLock } from "../persistence/advisory-lock.ts";
+import { retryAfterMs, retryOperation, sleep, withTimeout } from "../util/async.ts";
 import { swallow, errMessage } from "../util/errors.ts";
 import { shq } from "../util/shell.ts";
 import { createExecProcessSessions, processSessionDir, type ExecProcessIo } from "./exec-process-session.ts";
@@ -14,15 +12,18 @@ import {
   createBackendBlobStaging,
   createExecExport,
   createExecFileOps,
+  tempPathBeside,
   type BlobStagingOptions,
 } from "./exec-file-ops.ts";
 import type { CredentialPathSpec } from "../credentials/resident-paths.ts";
 import { ephemeralCredLinkPaths } from "../credentials/resident-paths.ts";
 import { SandboxRecoveredError, visibleNotInstalled, visibleTools } from "./sandbox.ts";
 import { createExecSandboxBase, sandboxScopeName } from "./exec-sandbox-base.ts";
+import { tenantSpritesSandbox } from "./tenant-sandbox-shape.ts";
 import { withConnectorSdk, type ConnectorSdkBundle } from "./connector-sdk.ts";
 import { createLayerToolInstaller } from "./layer-tool-install.ts";
 import {
+  attemptSnapshot,
   createHomeSnapshotOps,
   HOME_SNAPSHOT_PRUNE,
   snapshotDue,
@@ -33,7 +34,6 @@ import type { LayerInstallFile } from "../deployment/load-layer.ts";
 import type {
   AgentComputerProfile,
   ComputerStatus,
-  ExecPressure,
   ExecResult,
   Sandbox,
   SandboxHandle,
@@ -53,19 +53,10 @@ const KEEPALIVE_EXPIRE = "5m";
 const KEEPALIVE_RENEW_SEC = 60;
 const SPRITE_CPUS = 8;
 const SPRITE_DISK_GB = 100;
-const PRESSURE_RECORD_FULL60 = 75;
-const PRESSURE_CLEAR_FULL60 = 40;
 
-function parsePressure(ioFull10Raw: string, ioFull60Raw: string, load1Raw: string): ExecPressure | undefined {
-  const ioFull10 = Number.parseFloat(ioFull10Raw);
-  const ioFull60 = Number.parseFloat(ioFull60Raw);
-  const load1 = Number.parseFloat(load1Raw);
-  if (!Number.isFinite(ioFull60) || ioFull60 < 0) return undefined;
-  return {
-    ioFull10: Number.isFinite(ioFull10) && ioFull10 >= 0 ? ioFull10 : ioFull60,
-    ioFull60,
-    load1: Number.isFinite(load1) && load1 >= 0 ? load1 : 0,
-  };
+function withoutSdkUrl(message: string): string {
+  const url = message.lastIndexOf(" (url: ");
+  return url < 0 ? message : message.slice(0, url);
 }
 
 export function spritesErrorDetail(e: unknown): string {
@@ -78,30 +69,20 @@ export function spritesErrorDetail(e: unknown): string {
   return parts.join("; ");
 }
 
-export async function retrySpritesControl<T>(operation: () => Promise<T>, timeoutMs = 60_000): Promise<T> {
-  const signal = AbortSignal.timeout(timeoutMs);
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await withAbort(operation, signal);
-    } catch (error) {
-      signal.throwIfAborted();
-      if (!(error instanceof APIError) || ![429, 500, 502, 503, 504].includes(error.statusCode ?? 0) || attempt >= 4)
-        throw error;
-      const seconds = error.getRetryAfterSeconds();
-      const delay = seconds === undefined ? undefined : retryAfterMs(new Headers({ "retry-after": String(seconds) }));
-      try {
-        await wait(delay ?? jitteredBackoffMs(attempt), undefined, { signal });
-      } catch (error) {
-        signal.throwIfAborted();
-        throw error;
-      }
-    }
-  }
+export function retrySpritesControl<T>(operation: () => Promise<T>, timeoutMs = 60_000): Promise<T> {
+  return retryOperation(operation, "idempotent", {
+    timeoutMs,
+    statusOf: (error) => (error instanceof APIError ? error.statusCode : undefined),
+    networkError: (error) => error instanceof Error && error.message.startsWith("Network error: "),
+    retryAfterMsOf: (error) => {
+      const seconds = error instanceof APIError ? error.getRetryAfterSeconds() : undefined;
+      return seconds === undefined ? undefined : retryAfterMs(new Headers({ "retry-after": String(seconds) }));
+    },
+  });
 }
 
 const isMissing = (e: unknown): boolean => e instanceof APIError && e.statusCode === 404;
 
-const RESTORE_TIMEOUT_MS = 120_000;
 const PROBE_TIMEOUT_SEC = 30;
 const PROBE_WINDOW_MS = 45_000;
 const RECOVERY_COOLDOWN_MS = 10 * 60_000;
@@ -118,8 +99,7 @@ class SpritesExecTransportError extends Error {
   }
 }
 
-const wedged = (e: unknown): boolean =>
-  e instanceof SpritesExecTransportError && !e.submitted && e.reason === "TypeError";
+const wedged = (e: unknown): boolean => e instanceof SpritesExecTransportError && !e.submitted;
 
 type Recovery = {
   code: "sandbox_rebooted" | "checkpoint_restored" | "sandbox_replaced";
@@ -133,13 +113,17 @@ export function processKeepaliveScript(processId: string): string {
   const api = "curl -sf --unix-socket /.sprite/api.sock -H 'Content-Type: application/json'";
   const loop = [
     `P="${processSessionDir(processId)}"`,
-    `while [ ! -f "$P/code" ] && kill -0 "$(cat "$P/pid" 2>/dev/null)" 2>/dev/null; do`,
+    `while [ ! -s "$P/code" ] && kill -0 "$(cat "$P/pid" 2>/dev/null)" 2>/dev/null; do`,
     `  ${api} -X PUT -d '{"expire":"${KEEPALIVE_EXPIRE}"}' http://sprite/v1/tasks/${task} >/dev/null 2>&1 || true`,
-    `  i=0; while [ $i -lt ${KEEPALIVE_RENEW_SEC} ] && [ ! -f "$P/code" ]; do sleep 1; i=$((i+1)); done`,
+    `  i=0; while [ $i -lt ${KEEPALIVE_RENEW_SEC} ] && [ ! -s "$P/code" ]; do sleep 1; i=$((i+1)); done`,
     `done`,
     `${api} -X DELETE http://sprite/v1/tasks/${task} >/dev/null 2>&1 || true`,
   ].join("\n");
   return `LOOP=${shq(loop)}; if command -v setsid >/dev/null 2>&1; then setsid sh -c "$LOOP" >/dev/null 2>&1 & else sh -c "$LOOP" >/dev/null 2>&1 & fi; echo OK`;
+}
+
+export interface StoredSprite extends SnapshotBookkeeping {
+  pending?: boolean;
 }
 
 export interface SpritesSandboxOptions extends BlobStagingOptions {
@@ -149,12 +133,11 @@ export interface SpritesSandboxOptions extends BlobStagingOptions {
   defaultTimeoutSec?: number;
   egressProxyUrl?: string;
   egressProxyAdditionalUrls?: string[];
-  memoryMb?: number;
   checkpointIntervalMs?: number;
   probeWindowMs?: number;
   snapshots?: HomeSnapshotStore;
-  initializationStore?: DurableMap<{ pending: boolean }>;
-  advisoryLock?: AdvisoryLock;
+  initializationStore: DurableMap<StoredSprite>;
+  advisoryLock: AdvisoryLock;
   extraTools?: string[];
   credentialPaths?: CredentialPathSpec[];
   connectorSdk?: () => Promise<ConnectorSdkBundle>;
@@ -168,13 +151,25 @@ interface RawExec {
   stderr: Buffer;
 }
 
-export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSandboxOptions = {}): Sandbox {
+export function createSpritesSandbox(opts: SpritesSandboxOptions): Sandbox {
   if (!opts.token) throw new Error("SANDBOX_BACKEND=sprites requires SPRITES_TOKEN");
-  const client = new SpritesClient(opts.token, opts.baseUrl ? { baseURL: opts.baseUrl } : {});
+  const clients = new Map<string, SpritesClient>();
+  const clientFor = (token: string): SpritesClient => {
+    let found = clients.get(token);
+    if (!found) clients.set(token, (found = new SpritesClient(token, opts.baseUrl ? { baseURL: opts.baseUrl } : {})));
+    return found;
+  };
+  return tenantSpritesSandbox({ token: opts.token, namePrefix: opts.namePrefix ?? "qm" }, (shape) =>
+    createBoundSpritesSandbox(opts, clientFor(shape.token), shape.namePrefix),
+  );
+}
+
+function createBoundSpritesSandbox(opts: SpritesSandboxOptions, client: SpritesClient, prefix: string): Sandbox {
+  const nameFor = (scope: string, scratch = false): string =>
+    sandboxScopeName(scratch ? `${prefix}-scratch` : prefix, scope);
   const sprite = (name: string) => client.sprite(name);
-  const prefix = opts.namePrefix ?? "qm";
-  const initializationStore = opts.initializationStore ?? createMemoryMap<{ pending: boolean }>();
-  const advisoryLock = opts.advisoryLock ?? createMemoryAdvisoryLock();
+  const initializationStore = opts.initializationStore;
+  const advisoryLock = opts.advisoryLock;
   const inLifecycle = new AsyncLocalStorage<true>();
   const withLifecycle = <T>(name: string, fn: () => Promise<T>): Promise<T> =>
     advisoryLock.withLock(`sprites-lifecycle:${name}`, () => inLifecycle.run(true, fn));
@@ -187,10 +182,9 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
   const probeWindowMs = opts.probeWindowMs ?? PROBE_WINDOW_MS;
 
   const ensured = new Set<string>();
-  const resourcesApplied = new Set<string>();
+  const sizeByName = new Map<string, number>();
+  const appliedSize = new Map<string, number>();
   const egressPolicyByName = new Map<string, string>();
-  const pressureEpisodes = new Set<string>();
-  const checkpointBooks = new Map<string, SnapshotBookkeeping>();
 
   const reportError = (category: string, code: string, message: string, scopeLabel?: string): void => {
     try {
@@ -222,13 +216,7 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
       const fail = (detail: string): void => {
         reject(new SpritesExecTransportError(submissionStarted, detail));
       };
-      cmd.on("error", (e) => {
-        const detail =
-          /^(?:WebSocket error: )?(TypeError|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|connection reset by peer|Received network error or non-101 status code|WebSocket closed before open)\b/.exec(
-            errMessage(e),
-          )?.[1] ?? "unknown transport error";
-        fail(detail);
-      });
+      cmd.on("error", (e) => fail(withoutSdkUrl(e.message)));
       cmd.once("exit", (code) => {
         if (code < 0) fail("connection closed without an exit status");
         else resolve(code);
@@ -257,13 +245,11 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
     const uid = randomUUID();
     const out = `/tmp/.exec-${uid}.out`;
     const err = `/tmp/.exec-${uid}.err`;
-    const psi = `$(awk -F'[= ]+' '/^full/{print $3, $5; f=1} END{if(!f)print "-1 -1"}' /proc/pressure/io 2>/dev/null || echo '-1 -1')`;
-    const load = `$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo -1)`;
     const body = `/tmp/.exec-${uid}.sh`;
     const eof = `__QM_EOF_${uid}__`;
     const wrapped =
       `cat > ${body} <<'${eof}'\n${script}\n${eof}\n` +
-      `timeout ${timeoutSec} sh ${body} > ${out} 2> ${err}; __rc=$?; printf '%s %s %s %s %s\\n' "$__rc" "$(wc -c < ${out})" "$(wc -c < ${err})" "${psi}" "${load}"; cat ${out} ${err}; rm -f ${out} ${err} ${body}`;
+      `timeout ${timeoutSec} sh ${body} > ${out} 2> ${err}; __rc=$?; printf '%s %s %s\\n' "$__rc" "$(wc -c < ${out})" "$(wc -c < ${err})"; cat ${out} ${err}; rm -f ${out} ${err} ${body}`;
     const r = await spawnExec(
       name,
       ["sh", "-c", SCRIPT_RUNNER],
@@ -276,8 +262,6 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
       const detail = r.stderr.toString("utf8").trim() || r.stdout.toString("utf8").slice(0, 120);
       throw new Error(`sprites exec ${name}: bad envelope (rc=${r.rc}): ${detail}`);
     }
-    const pressure = header.length === 6 ? parsePressure(header[3]!, header[4]!, header[5]!) : undefined;
-    if (pressure) notePressure(name, pressure);
     const code = Number.parseInt(header[0]!, 10);
     const outLen = Number.parseInt(header[1]!, 10);
     const errLen = Number.parseInt(header[2]!, 10);
@@ -294,27 +278,12 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
       stderr: errBuf.toString("utf8"),
       code,
       timedOut: code === 124,
-      ...(pressure ? { pressure } : {}),
     };
-  }
-
-  function notePressure(name: string, pressure: ExecPressure): void {
-    if (pressure.ioFull60 >= PRESSURE_RECORD_FULL60 && !pressureEpisodes.has(name)) {
-      pressureEpisodes.add(name);
-      reportError(
-        "agent_computer",
-        "io_pressure_high",
-        `sprite ${name}: io pressure full avg60=${pressure.ioFull60}% (load ${pressure.load1}) — disk-bound work is stalling`,
-        base.scopeFor(name),
-      );
-    } else if (pressure.ioFull60 < PRESSURE_CLEAR_FULL60) {
-      pressureEpisodes.delete(name);
-    }
   }
 
   async function writeAbsBytes(name: string, absPath: string, data: Uint8Array): Promise<void> {
     const fs = sprite(name).filesystem();
-    const tmp = `${absPath}.part.${randomUUID()}`;
+    const tmp = `${tempPathBeside(absPath)}.part`;
     await attempt(`write ${absPath} failed`, async () => {
       await fs.writeFile(tmp, Buffer.from(data));
       await fs.rename(tmp, absPath);
@@ -364,11 +333,12 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
   }
 
   async function applyResources(name: string): Promise<void> {
-    if (opts.memoryMb === undefined || resourcesApplied.has(name)) return;
+    const memoryGb = sizeByName.get(name);
+    if (memoryGb === undefined || appliedSize.get(name) === memoryGb) return;
     await attempt(`resources policy ${name}`, () =>
-      sprite(name).updateResourcesPolicy({ memory: { limitMB: opts.memoryMb! } }),
+      sprite(name).updateResourcesPolicy({ memory: { limitMB: memoryGb * 1024 } }),
     );
-    resourcesApplied.add(name);
+    appliedSize.set(name, memoryGb);
   }
 
   async function spriteExists(name: string): Promise<boolean> {
@@ -387,6 +357,7 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
     } catch (e) {
       if (!isMissing(e)) throw new Error(`sprites delete ${name}: ${spritesErrorDetail(e)}`, { cause: e });
     }
+    await initializationStore.delete(name);
   }
 
   const homeSnapshots = opts.snapshots
@@ -432,7 +403,7 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
   async function latestCheckpoint(name: string): Promise<Checkpoint | undefined> {
     const list = await retrySpritesControl(() => sprite(name).listCheckpoints());
     return list
-      .filter((c) => c.id !== "Current" && !c.health)
+      .filter((c) => c.id !== "Current" && !c.health && c.comment === CHECKPOINT_COMMENT)
       .sort((a, b) => b.createTime.getTime() - a.createTime.getTime())[0];
   }
 
@@ -454,18 +425,50 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
       } catch (e) {
         failure = errMessage(e);
       }
-      if (Date.now() >= deadline) return failure;
-      await wait(Math.min(5_000, probeWindowMs));
+      if (Date.now() >= deadline) return `${failure}; no test command succeeded within ${probeWindowMs}ms`;
+      await sleep(Math.min(5_000, probeWindowMs));
     }
   }
 
-  async function recoverSprite(name: string, scope: string, requested: boolean): Promise<Recovery | undefined> {
+  async function resize(name: string, memoryGb: number): Promise<void> {
+    const previous = sizeByName.get(name);
+    sizeByName.set(name, memoryGb);
+    appliedSize.delete(name);
+    try {
+      await applyResources(name);
+    } catch (error) {
+      if (previous === undefined) sizeByName.delete(name);
+      else sizeByName.set(name, previous);
+      throw error;
+    }
+  }
+
+  async function confirmUnhealthy(name: string, steps: string[], spared: string): Promise<void> {
+    const check = await retrySpritesControl(() => sprite(name).check()).catch((e: unknown) => {
+      throw new Error(
+        `sprites recovery ${name}: ${steps.join("; ")}; health check failed (${spritesErrorDetail(e)}), so ${spared}`,
+        { cause: e },
+      );
+    });
+    if (check.status !== "unhealthy")
+      throw new Error(
+        `sprites recovery ${name}: ${steps.join("; ")}; the health check reports ${describeCheck(check)}, not unhealthy, so ${spared}`,
+      );
+    steps.push(`check reports ${describeCheck(check)}`);
+  }
+
+  async function recoverSprite(
+    name: string,
+    scope: string,
+    requested?: { memoryGb?: number },
+  ): Promise<Recovery | undefined> {
     if (requested) await requireInitialized(name);
     else if ((await initializationStore.get(name))?.pending) return undefined;
     if (!(await spriteExists(name))) {
       if (requested) throw new Error(`sprites restart ${name}: no sandbox exists yet; one is created on next use`);
       return undefined;
     }
+    if (requested?.memoryGb !== undefined) await resize(name, requested.memoryGb);
     forget(name);
     const steps: string[] = [];
     if (!requested) {
@@ -479,7 +482,7 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
         () => undefined,
         (e) => spritesErrorDetail(e),
       );
-    const afterRestart = await probe(name);
+    const afterRestart = requested && !restartFailure ? undefined : await probe(name);
     if (!afterRestart)
       return {
         code: "sandbox_rebooted",
@@ -491,23 +494,25 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
     steps.push(
       restartFailure ? `restart failed (${restartFailure})` : `still failing after a reboot (${afterRestart})`,
     );
-    const restored = await withTimeout(() => restoreLatestCheckpoint(name), RESTORE_TIMEOUT_MS, "restore").then(
-      async (checkpoint) => {
-        if (!checkpoint) return "no checkpoint to restore";
-        const afterRestore = await probe(name);
-        return afterRestore
-          ? `still failing after restoring checkpoint ${checkpoint.id} (${afterRestore})`
-          : checkpoint;
-      },
-      (e) => `checkpoint restore failed (${errMessage(e)})`,
-    );
-    if (typeof restored !== "string")
-      return {
-        code: "checkpoint_restored",
-        notice: `rolled it back to its checkpoint from ${restored.createTime.toISOString()}; changes made after that were lost`,
-        detail: [...steps, `restored checkpoint ${restored.id}`].join("; "),
-      };
-    steps.push(restored);
+    await confirmUnhealthy(name, steps, "nothing was rolled back or replaced");
+    const restored = await restoreLatestCheckpoint(name).catch((e: unknown) => {
+      throw new Error(
+        `sprites recovery ${name}: ${steps.join("; ")}; checkpoint restore failed (${errMessage(e)}), so nothing was replaced`,
+        { cause: e },
+      );
+    });
+    if (!restored) steps.push("no checkpoint to restore");
+    else {
+      const afterRestore = await probe(name);
+      if (!afterRestore)
+        return {
+          code: "checkpoint_restored",
+          notice: `rolled it back to its checkpoint from ${restored.createTime.toISOString()}; changes made after that were lost`,
+          detail: [...steps, `restored checkpoint ${restored.id}`].join("; "),
+        };
+      steps.push(`still failing after restoring checkpoint ${restored.id} (${afterRestore})`);
+      await confirmUnhealthy(name, steps, `it stays on checkpoint ${restored.id} and was not replaced`);
+    }
     let hydrated: boolean;
     try {
       await deleteSprite(name);
@@ -531,7 +536,7 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
     };
   }
 
-  function runRecovery(name: string, scope: string, requested: boolean): Promise<Recovery | undefined> {
+  function runRecovery(name: string, scope: string, requested?: { memoryGb?: number }): Promise<Recovery | undefined> {
     return base.provisionQueue(`restart:${name}`, () =>
       withLifecycle(name, async () => {
         try {
@@ -555,8 +560,12 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
     } catch (e) {
       const scope = base.scopeFor(name);
       if (!wedged(e) || !scope || inLifecycle.getStore()) throw e;
-      if (Date.now() - (lastRecovery.get(name) ?? 0) < RECOVERY_COOLDOWN_MS) throw e;
-      const recovery = await runRecovery(name, scope, false).catch((failure: unknown) => {
+      if (Date.now() - (lastRecovery.get(name) ?? 0) < RECOVERY_COOLDOWN_MS)
+        throw new Error(
+          `${errMessage(e)}. QM skipped automatic recovery because it already tried to recover this computer in the last ${RECOVERY_COOLDOWN_MS / 60_000} minutes; restart the computer with the sandbox tool to run recovery now.`,
+          { cause: e },
+        );
+      const recovery = await runRecovery(name, scope).catch((failure: unknown) => {
         lastRecovery.set(name, Date.now());
         throw failure;
       });
@@ -599,29 +608,28 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
 
   async function checkpointIfDue(name: string, tdOpts?: TeardownOptions): Promise<void> {
     await requireInitialized(name);
-    const book = checkpointBooks.get(name) ?? {};
-    checkpointBooks.set(name, book);
-    if (!tdOpts?.homeUnchanged) book.homeDirty = true;
+    const book = (await initializationStore.get(name)) ?? (await initializationStore.putIfAbsent(name, {}));
+    const record = (patch: SnapshotBookkeeping) => initializationStore.merge(name, patch);
+    if (!tdOpts?.homeUnchanged && book.homeDirty !== true) await record({ homeDirty: true });
     if (!snapshotDue(book, tdOpts, checkpointIntervalMs)) return;
-    try {
-      await createCheckpoint(name);
-      book.lastSnapshotMs = Date.now();
-      book.homeDirty = false;
-    } catch (e) {
-      reportError("sandbox_snapshot", "checkpoint_failed", errMessage(e), base.scopeFor(name));
-    }
+    await attemptSnapshot(
+      book,
+      record,
+      async () => {
+        await createCheckpoint(name);
+        await record({ lastSnapshotMs: Date.now(), homeDirty: false });
+      },
+      (message) => reportError("sandbox_snapshot", "checkpoint_failed", message, base.scopeFor(name)),
+    );
   }
 
   const forget = (name: string): void => {
     ensured.delete(name);
-    resourcesApplied.delete(name);
-    pressureEpisodes.delete(name);
+    appliedSize.delete(name);
     egressPolicyByName.delete(name);
-    checkpointBooks.delete(name);
   };
 
   const base = createExecSandboxBase({
-    workspace,
     label: "sprites",
     prefix,
     homeDir: HOME_DIR,
@@ -649,11 +657,7 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
           ensured.add(name);
           return { coldStart: false };
         }
-        try {
-          onStatus?.("Preparing the sandbox…");
-        } catch (error) {
-          void error;
-        }
+        onStatus?.("Preparing the sandbox…");
         const hydrated = await initializeSprite(name, base.scopeFor(name), exists);
         return { coldStart: !hydrated };
       });
@@ -671,6 +675,7 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
 
   const profile: AgentComputerProfile = {
     backend: "sprites",
+    sizesMemory: true,
     writablePersistence: "resident_disk",
     processSessions: true,
     egressEnforcement: opts.egressProxyUrl ? "domain" : "none",
@@ -684,7 +689,6 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
         return visibleNotInstalled(["gh", "aws", "gcloud", "kubectl", "flyctl", "glab"], opts.extraTools ?? []);
       },
       cpus: SPRITE_CPUS,
-      ...(opts.memoryMb !== undefined ? { memoryMb: opts.memoryMb } : {}),
       diskGb: SPRITE_DISK_GB,
       homeDir: HOME_DIR,
       workdir: base.workspaceDir,
@@ -700,7 +704,6 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
   const procSessions = createExecProcessSessions(procIo);
 
   const execFileOps = createExecFileOps({
-    combineRemoveAndList: true,
     label: "sprites",
     exec: (id, script, t) => execRaw(id, script, t),
     writeInline: (id, abs, data) => writeAbsBytes(id, abs, data),
@@ -745,7 +748,14 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
     listProcesses: procSessions.listProcesses,
     ...execFileOps,
     ...blobStaging,
-    provision: base.provision,
+    async provision(scope, provOpts) {
+      if (!provOpts?.scratch) {
+        const name = nameFor(scope);
+        if (provOpts?.memoryGb) sizeByName.set(name, provOpts.memoryGb);
+        else sizeByName.delete(name);
+      }
+      return base.provision(scope, provOpts);
+    },
     run: base.run,
     writeFileBytes: base.writeFileBytes,
     writeFile: base.writeFile,
@@ -754,7 +764,7 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
     exportFiles: execExport.exportFiles,
 
     async destroyScope(scopeId: string): Promise<void> {
-      const name = sandboxScopeName(prefix, scopeId);
+      const name = nameFor(scopeId);
       return base.provisionQueue(scopeId, () =>
         withLifecycle(name, async () => {
           if (!(await initializationStore.get(name))?.pending) await exportHome(name, scopeId);
@@ -767,7 +777,7 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
     ...(homeSnapshots
       ? {
           async persistHomeSnapshot(scopeId: string): Promise<void> {
-            const name = sandboxScopeName(prefix, scopeId);
+            const name = nameFor(scopeId);
             return base.provisionQueue(scopeId, () =>
               withLifecycle(name, async () => {
                 await requireInitialized(name);
@@ -781,7 +791,7 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
       : {}),
 
     async computerStatus(scopeId: string): Promise<ComputerStatus> {
-      const name = sandboxScopeName(prefix, scopeId);
+      const name = nameFor(scopeId);
       const [checked, latest] = await Promise.allSettled([
         retrySpritesControl(() => sprite(name).check()),
         latestCheckpoint(name),
@@ -802,26 +812,25 @@ export function createSpritesSandbox(workspace: WorkspaceStore, opts: SpritesSan
         ...(latest.status === "rejected" ? { error: `checkpoint list failed: ${errMessage(latest.reason)}` } : {}),
       };
       let guestResponsive = false;
-      let pressure: ExecPressure | undefined;
+      let probeError: string | undefined;
       try {
         const probe = await execRaw(name, "true", GUEST_PROBE_TIMEOUT_SEC);
         guestResponsive = probe.code === 0;
-        pressure = probe.pressure;
       } catch (e) {
-        void e;
+        probeError = errMessage(e);
       }
       return {
         machine,
         provisioned: checked.status === "fulfilled",
         guestResponsive,
         recovery,
-        ...(pressure ? { pressure } : {}),
+        ...(probeError ? { probeError } : {}),
       };
     },
 
-    async restartComputer(scopeId: string): Promise<string | undefined> {
-      const name = sandboxScopeName(prefix, scopeId);
-      const recovery = await runRecovery(name, base.scopeFor(name) ?? scopeId, true);
+    async restartComputer(scopeId: string, memoryGb?: number): Promise<string | undefined> {
+      const name = nameFor(scopeId);
+      const recovery = await runRecovery(name, base.scopeFor(name) ?? scopeId, { memoryGb });
       return recovery && `QM ${recovery.notice}.`;
     },
 

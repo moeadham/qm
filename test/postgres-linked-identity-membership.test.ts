@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
 import { createControlService } from "../src/api/control-service.ts";
 import { CAPABILITY_TTL_MS, type CapabilityClaims } from "../src/auth/capability-token.ts";
 import { scopeId } from "../src/types.ts";
@@ -22,7 +22,7 @@ test(
       testConfig({ dataDir: mkdtempSync(join(tmpdir(), "pg-linked-")), databaseUrl: databaseUrl! }),
     );
     try {
-      const control = createControlService(built.app, built.scheduler, built.admin);
+      const control = createControlService(built.app, built.scheduler);
       const email = "person@example.com";
       const canonical = "oidc|person";
       const room = scopeId("channel", "C-room");
@@ -31,7 +31,8 @@ test(
       const claims = (actorId: string): CapabilityClaims => ({
         actorId,
         scopeId: room,
-        privateScope: true,
+        audienceScopeId: room,
+        internalAudience: true,
         destination,
         destinations: [{ key: "k-room", label: "#room", ...destination }],
         defaultDestinationKey: "k-room",

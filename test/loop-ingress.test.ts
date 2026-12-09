@@ -1,25 +1,33 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHmac } from "node:crypto";
-import { createLoopIngress, type LoopIngress, type IngressDelivery } from "../src/loops/ingress.ts";
-import { createMemoryMap } from "../src/persistence/durable-map.ts";
-import { createMemoryAdvisoryLock } from "../src/persistence/advisory-lock.ts";
+import { createInsecureTestServer } from "../src/api/server.ts";
+import { testCore } from "./support/build-app.ts";
+import {
+  conversationChanged,
+  createLoopIngress,
+  type LoopIngress,
+  type IngressDelivery,
+} from "../src/loops/ingress.ts";
 import { createLoopStore } from "../src/loops/loop-store.ts";
 import { createLoopOutputStore } from "../src/loops/output-store.ts";
 import { createLoopItemLedger } from "../src/loops/item-ledger.ts";
 import { createGmailPushClient, type GmailCursor } from "../src/loops/gmail-push.ts";
 import { loopIngressRoutes } from "../src/api/routes/loop-ingress.ts";
 import type { ApiCtx } from "../src/api/routes/route.ts";
+import { testAdvisoryLock, testMap } from "./support/test-database.ts";
+import { TEST_TENANT } from "./support/test-tenant.ts";
+import { personalScope } from "../src/types.ts";
 
 async function world() {
-  const sources = createMemoryMap<LoopIngress>();
-  const deliveries = createMemoryMap<IngressDelivery>();
-  const loops = createLoopStore();
-  const items = createLoopItemLedger();
+  const sources = testMap<LoopIngress>();
+  const deliveries = testMap<IngressDelivery>();
+  const loops = createLoopStore(testMap());
+  const items = createLoopItemLedger(testMap());
   const { loop } = await loops.create({
     owner: "alice",
     createdBy: "alice",
-    ownerScopeId: "personal:alice",
+    ownerScopeId: personalScope("alice"),
     name: "Event review",
     playbook: "Review",
     successCondition: "Reviewed",
@@ -31,8 +39,9 @@ async function world() {
     deliveries,
     loops,
     items,
-    outputs: createLoopOutputStore(),
-    lock: createMemoryAdvisoryLock(),
+    outputs: createLoopOutputStore(testMap()),
+    lock: testAdvisoryLock(),
+    tenants: { gmailTenants: async () => [TEST_TENANT] },
     fire: {
       fire: async (
         loopId: string,
@@ -133,6 +142,7 @@ test("Slack validates signatures, challenge, workspace, channels, bot exclusion 
       channel: "C123",
       user: "U123",
       text: "Please review",
+      channel_type: "channel",
       ts: "1750000000.001",
       thread_ts: "1740000000.001",
     },
@@ -151,6 +161,12 @@ test("Slack validates signatures, challenge, workspace, channels, bot exclusion 
   assert.equal(items.length, 1);
   assert.equal(items[0]?.sourceKey, "C123:1740000000.001");
   assert.equal(items[0]?.source, "slack");
+  assert.deepEqual(items[0]?.sourcePayload?.slack, {
+    channelId: "C123",
+    ts: "1750000000.001",
+    isDirectMessage: false,
+    threadTs: "1740000000.001",
+  });
   assert.equal(items[0]?.sourcePayload?.context, undefined);
   assert.equal(items[0]?.sourcePayload?.snippet, event.event.text);
 });
@@ -188,7 +204,7 @@ const gmailConfig = {
   serviceAccount: "push@test.iam.gserviceaccount.com",
 };
 
-test("Gmail routes verified mailbox notifications and retains cursor across renewal", async () => {
+test("Gmail routes verified mailbox notifications over HTTP and retains cursor across renewal", async (t) => {
   const w = await world();
   let cursor: GmailCursor = { email: "alice@example.com", historyId: "10", expiresAt: Date.now() + 100_000 };
   let changes = 0;
@@ -198,31 +214,33 @@ test("Gmail routes verified mailbox notifications and retains cursor across rene
     verifyGoogle: async (auth) => auth === "Bearer trusted",
     gmailClient: {
       watch: async () => cursor,
-      changes: async () => {
-        changes++;
-        return "20";
-      },
+      changes: async () => (++changes, "20"),
     },
   });
+  const server = createInsecureTestServer(
+    { tenantFor: async () => TEST_TENANT } as never,
+    testCore({ loopIngress: ingress } as never),
+  ).listen(0);
+  t.after(() => new Promise<void>((r) => server.close(() => r())));
+  const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   const source = await ingress.create(w.loop, { kind: "gmail" });
-  const notification = (emailAddress: string, historyId: string) => ({
-    rawBody: JSON.stringify({
-      message: { data: Buffer.from(JSON.stringify({ emailAddress, historyId })).toString("base64") },
-    }),
-    headers: { authorization: "Bearer trusted" },
-  });
-  assert.equal(
-    (await ingress.receive("gmail", { ...notification("alice@example.com", "20"), headers: {} })).status,
-    401,
-  );
-  await ingress.receive("gmail", notification("other@example.com", "20"));
+  const post = (emailAddress: string, historyId: string, authorization = "Bearer trusted") =>
+    fetch(`${base}/v1/loop-ingress/gmail`, {
+      method: "POST",
+      headers: authorization ? { authorization } : {},
+      body: JSON.stringify({
+        message: { data: Buffer.from(JSON.stringify({ emailAddress, historyId })).toString("base64") },
+      }),
+    });
+  assert.equal((await post("alice@example.com", "20", "")).status, 401);
+  assert.equal((await post("other@example.com", "20")).status, 202);
   assert.equal((await w.deliveries.all()).length, 0);
-  await ingress.receive("gmail", notification("alice@example.com", "20"));
+  assert.equal((await post("alice@example.com", "20")).status, 202);
   await w.sources.merge(source.id, { nextWorkAt: 0 });
   await ingress.process(source.id);
   assert.equal(changes, 1);
   assert.equal((await w.sources.get(source.id))?.gmail?.historyId, "20");
-  await ingress.receive("gmail", notification("alice@example.com", "11"));
+  assert.equal((await post("alice@example.com", "11")).status, 202);
   await w.sources.merge(source.id, { nextWorkAt: 0 });
   await ingress.process(source.id);
   assert.equal(changes, 1);
@@ -230,6 +248,11 @@ test("Gmail routes verified mailbox notifications and retains cursor across rene
   await w.sources.merge(source.id, { nextWatchAt: 0 });
   await ingress.maintain();
   assert.equal((await w.sources.get(source.id))?.gmail?.historyId, "20");
+  const webhook = await ingress.create(w.loop, { kind: "webhook" });
+  const { headers, rawBody: body } = request("webhook", webhook.secret!, { title: "Via HTTP" });
+  assert.equal((await fetch(`${base}/v1/loop-ingress/${webhook.id}`, { method: "POST", headers, body })).status, 202);
+  await ingress.process(webhook.id);
+  assert.equal(w.fires.length, 1);
 });
 
 test("Gmail is opt in, personal-only, and never uses a company credential", async () => {
@@ -308,12 +331,13 @@ test("Gmail history pagination advances only after durable ingestion, and expire
   assert.equal((entries.at(-1) as any).sourcePayload.gmail.rfcMessageId, "<original>");
 });
 
-test("ingestion configuration rejects nonowners and unattended callers", async () => {
+test("ingestion configuration rejects nonowners and accepts its owner", async () => {
   const w = await world();
   const route = loopIngressRoutes.find((route) => "method" in route && route.method === "POST")!;
   for (const [actor, expected] of [
     ["mallory", 403],
     [null, 403],
+    ["alice", 201],
   ] as const) {
     let status = 0;
     await route.handle({
@@ -338,7 +362,7 @@ test("ingestion configuration rejects nonowners and unattended callers", async (
     } as unknown as ApiCtx);
     assert.equal(status, expected);
   }
-  assert.equal((await w.sources.all()).length, 0);
+  assert.equal((await w.sources.all()).length, 1);
 });
 
 test("new conversation input supersedes held outputs and preserves an edited draft", async () => {
@@ -439,4 +463,106 @@ test("revoking rollout blocks new deliveries and processing already queued work"
   await assert.rejects(denied.create(w.loop, { kind: "webhook" }), /not enabled/);
   await denied.setEnabled(w.loop.id, source.id, false);
   await assert.rejects(denied.setEnabled(w.loop.id, source.id, true), /not enabled/);
+});
+
+test("conversation changes reopen a known item once the source moves, ignore stale ones, and never invent one", async () => {
+  const w = await world();
+  await w.items.ingest([
+    {
+      loopId: w.loop.id,
+      dedupeKey: "thread-1",
+      source: "gmail",
+      summary: "Can you send the deck?",
+      sourceAt: 1000,
+      sourcePayload: {
+        title: "Deck",
+        snippet: "Can you send the deck?",
+        gmail: { threadId: "thread-1" },
+      },
+    },
+  ]);
+  const [item] = await w.items.byLoop(w.loop.id);
+  await w.items.recordAction(item!.id, { kind: "dismiss", outcome: "dismissed" });
+  const changed = (sourceKey: string, at: number) => conversationChanged({ loopId: w.loop.id, sourceKey }, at);
+  const until = async (done: () => Promise<boolean>) => {
+    for (let i = 0; i < 100 && !(await done()); i++) {
+      await w.ingress.maintain();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+  };
+  const settled = () => until(async () => (await w.deliveries.all()).every((d) => d.completedAt));
+  assert.equal(await w.ingress.enqueueConversation(w.loop, [changed("thread-1", 900), changed("unknown", 1500)]), true);
+  await settled();
+  assert.deepEqual(await w.ingress.list(w.loop.id), []);
+  assert.equal((await w.items.byLoop(w.loop.id)).length, 1);
+  assert.equal((await w.items.get(item!.id))!.status, "skipped");
+  assert.equal((await w.items.get(item!.id))!.sourceAt, 1000);
+  assert.equal(w.fires.length, 0);
+
+  await w.ingress.enqueueConversation(w.loop, [changed("thread-1", 2000)]);
+  await until(async () => w.fires.length > 0);
+  const after = (await w.items.get(item!.id))!;
+  assert.equal(after.sourceAt, 2000);
+  assert.equal(after.sourceSummary, "Can you send the deck?");
+  assert.equal(after.source, "gmail");
+  assert.equal(after.sourcePayload?.title, "Deck");
+  assert.equal(after.sourcePayload?.snippet, "Can you send the deck?");
+  assert.equal(w.fires.length, 1);
+
+  await w.ingress.enqueueConversation(w.loop, [changed("thread-1", 2000)]);
+  assert.equal((await w.deliveries.all()).length, 2);
+  const [source] = (await w.sources.all()).filter((s) => s.kind === "conversation");
+  assert.equal((await w.ingress.receive(source!.id, request("webhook", "x", {}))).status, 404);
+});
+
+test("conversation events are not queued for owners outside the rollout", async () => {
+  const w = await world();
+  const ingress = createLoopIngress({ ...w.deps, enabledFor: async () => false });
+  assert.equal(
+    await ingress.enqueueConversation(w.loop, [
+      { loopId: w.loop.id, dedupeKey: "k", sourceAt: 1, merge: true, sourcePayload: {} },
+    ]),
+    false,
+  );
+  assert.equal((await w.deliveries.all()).length, 0);
+});
+
+test("Gmail sent mail bumps the known thread instead of creating a card", async () => {
+  const fetchImpl: typeof fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("profile")) return Response.json({ emailAddress: "alice@example.com", historyId: "5" });
+    if (url.pathname.endsWith("history"))
+      return Response.json({
+        historyId: "6",
+        history: [
+          { messagesAdded: [{ message: { id: "sent" } }, { message: { id: "draft" } }, { message: { id: "in" } }] },
+        ],
+      });
+    const id = url.pathname.split("/").at(-1);
+    const labels: Record<string, string[]> = { sent: ["SENT"], draft: ["DRAFT"], in: ["INBOX", "UNREAD"] };
+    return Response.json({
+      id,
+      threadId: "thread-1",
+      internalDate: id === "sent" ? "2000" : "3000",
+      labelIds: labels[id!],
+      snippet: id === "sent" ? "Here you go" : "Thanks!",
+      payload: { headers: [{ name: "From", value: id === "sent" ? "alice@example.com" : "Bob <bob@example.com>" }] },
+    });
+  };
+  const client = createGmailPushClient({ connectorAccessToken: async () => "token" }, gmailConfig, fetchImpl);
+  const entries: any[] = [];
+  await client.changes("alice", "loop", { email: "alice@example.com", historyId: "1", expiresAt: 1 }, async (batch) => {
+    entries.push(...batch);
+  });
+  assert.equal(entries.length, 2);
+  assert.deepEqual(entries[0], {
+    loopId: "loop",
+    source: "gmail",
+    dedupeKey: "thread-1",
+    sourceAt: 2000,
+    merge: true,
+    sourcePayload: {},
+  });
+  assert.equal(entries[1].merge, undefined);
+  assert.equal(entries[1].sourcePayload.snippet, "Thanks!");
 });

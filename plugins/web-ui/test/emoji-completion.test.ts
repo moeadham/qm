@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { JSDOM } from "jsdom";
-import { createServer } from "vite";
+import { testViteServer } from "./vite-server.ts";
 
 test("emoji completion converts names and accepts suggestions without sending", async () => {
   const dom = new JSDOM('<div id="root"></div>', { url: "http://localhost" });
@@ -18,7 +18,7 @@ test("emoji completion converts names and accepts suggestions without sending", 
     originals.set(key, Object.getOwnPropertyDescriptor(globalThis, key));
     Object.defineProperty(globalThis, key, { configurable: true, value: dom.window[key] });
   }
-  const server = await createServer({ server: { middlewareMode: true, hmr: false }, appType: "custom" });
+  const server = await testViteServer();
   try {
     const { html, render } = await server.ssrLoadModule("lit");
     const { emojiCompletion } = await server.ssrLoadModule("/src/emoji-completion.ts");
@@ -37,7 +37,7 @@ test("emoji completion converts names and accepts suggestions without sending", 
       ></textarea>`,
       root,
     );
-    const input = root.querySelector("textarea")!;
+    let input: HTMLTextAreaElement | HTMLInputElement = root.querySelector("textarea")!;
     const type = (value: string, caret = value.length, isComposing = false) => {
       input.value = value;
       input.setSelectionRange(caret, caret);
@@ -71,7 +71,13 @@ test("emoji completion converts names and accepts suggestions without sending", 
     assert.equal(root.querySelector('[role="listbox"]'), null);
     type(":sweat_smile:", 13, true);
     assert.equal(draft, ":sweat_smile:");
-    for (const value of [":unknown:", "https://example.com/:smile:", "`code:smile:", "12:30", ":"]) {
+    type("hi :");
+    assert.ok(root.querySelector('[role="listbox"]'));
+    key("Enter");
+    assert.equal(input.value, "hi :");
+    assert.equal(sends, 1);
+    assert.equal(root.querySelector('[role="listbox"]'), null);
+    for (const value of [":unknown:", "https://example.com/:smile:", "`code:smile:", "12:30"]) {
       type(value);
       assert.equal(draft, value);
       assert.equal(root.querySelector('[role="listbox"]'), null);
@@ -89,9 +95,28 @@ test("emoji completion converts names and accepts suggestions without sending", 
     type(":sweat-sm");
     root.querySelector<HTMLButtonElement>('[role="option"]')!.click();
     assert.equal(draft, "😅");
+    type("go :zap:");
+    key("Enter");
+    assert.deepEqual([draft, sends], ["go ⚡", 4]);
     type(":smile");
     render(null, root);
     assert.equal(root.querySelector('[role="listbox"]'), null);
+    const { renameField } = await server.ssrLoadModule("/src/rename-field.ts");
+    let commits = 0;
+    const rename = { label: "Rename", value: "", commit: () => commits++, cancel: () => commits++ };
+    render(renameField({ ...rename, input: (value: string) => (draft = value) }), root);
+    input = root.querySelector("input")!;
+    type("post quantum :zap:");
+    key("Enter");
+    assert.deepEqual([draft, commits], ["post quantum ⚡", 1]);
+    type(":zap");
+    key("Escape");
+    assert.deepEqual([root.querySelector('[role="listbox"]'), commits], [null, 1]);
+    type(":zap");
+    key("Enter");
+    assert.deepEqual([draft, commits], ["⚡", 1]);
+    key("Enter");
+    assert.equal(commits, 2);
   } finally {
     await server.close();
     dom.window.close();

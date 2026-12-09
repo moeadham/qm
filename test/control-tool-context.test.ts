@@ -1,38 +1,31 @@
 import "./support/auto-fake-sprites.ts";
+import { testTenant } from "./support/test-tenant.ts";
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildApp } from "../src/wiring.ts";
+import { buildApp } from "./support/build-app.ts";
 import { createControlService } from "../src/api/control-service.ts";
-import { createToolContext, type ToolContextDeps, CONTROL_UNAVAILABLE } from "../src/tools/primitives.ts";
-import { scopeId, type WorkspaceLayer } from "../src/types.ts";
+import {
+  createToolContext,
+  type ToolContextDeps,
+  CONTROL_UNAVAILABLE,
+  NeedsApproval,
+} from "../src/tools/primitives.ts";
+import { scopeId, personalScope } from "../src/types.ts";
 import { CAPABILITY_TTL_MS, type CapabilityClaims } from "../src/auth/capability-token.ts";
-import type { ToolLedger } from "../src/runs/tool-ledger.ts";
 import type { Sandbox, SandboxHandle } from "../src/sandbox/sandbox.ts";
 import { testConfig } from "./support/test-config.ts";
-import { createAgentTools } from "../src/harness/agent-tools.ts";
-import { createMemoryChannelPolicyStore } from "../src/surface-cache/channel-policy-store.ts";
-import { createSurfaceToolDeps, type SurfaceToolsContext } from "../src/core/orchestrator/surface-tools.ts";
+import { createAgentTools } from "../src/agent/agent-tools.ts";
+import { createSurfaceToolDeps, type SurfaceToolsContext } from "../src/surfaces/surface-tools.ts";
+import { createPostgresChannelPolicyStore } from "../src/surface-cache/channel-policy-store.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
+import { testSurfaces } from "./support/single-process.ts";
 
 const SECRET = "control-tool-ctx";
 const handle: SandboxHandle = { id: "h", rootDir: "/workspace" };
-
-function memoryLedger() {
-  const store = new Map<string, string>();
-  const ledger: ToolLedger = {
-    async begin(runId, attempt, callIndex) {
-      const key = `${runId}:${attempt}:${callIndex}`;
-      return store.has(key) ? { cached: true, output: store.get(key)! } : { cached: false };
-    },
-    async record(runId, attempt, callIndex, output) {
-      store.set(`${runId}:${attempt}:${callIndex}`, output);
-    },
-  };
-  return { ledger };
-}
 
 function build() {
   const built = buildApp(
@@ -45,6 +38,8 @@ function build() {
 const claims = (actorId: string): CapabilityClaims => ({
   actorId,
   scopeId: scopeId("personal", actorId),
+  audienceScopeId: scopeId("personal", actorId),
+  internalAudience: true,
   destination: { type: "slack", target: "D1", audienceScopeId: scopeId("personal", actorId) },
   destinations: [
     { key: "k-dm", type: "slack", target: "D1", audienceScopeId: scopeId("personal", actorId), label: "this DM" },
@@ -55,15 +50,15 @@ const claims = (actorId: string): CapabilityClaims => ({
 
 function ctxFor(extra: Partial<ToolContextDeps>) {
   const scope = scopeId("personal", "U1");
-  const layers: WorkspaceLayer[] = [{ scopeId: scope, mountPath: "", mode: "rw" }];
   return createToolContext({
+    tenant: testTenant,
     sandbox: {} as unknown as Sandbox,
     provision: async () => handle,
-    layers,
+    writableScopeId: scope,
+    readOnlyScopeIds: [],
     commandPolicy: () => ({ mode: "denylist", rules: [] }),
     authorizeCommand: () => false,
     grantedHandles: [],
-    workspace: {} as never,
     deploy: {} as never,
     acl: {} as never,
     createdBy: "U1",
@@ -82,104 +77,50 @@ test("createToolContext.cronCreate creates a real cron through the shared servic
   assert.equal(stored.title, "digest");
 });
 
-test("webhook registration through the tool requires a live person and leaves refused calls without effects", async () => {
+test("webhook registration through the tool needs the owner's authority and a sign-off, and refused calls leave no effects", async () => {
   const { built, control } = build();
   const request = { action: "handle the event", verification: { scheme: "hmac-sha256" as const, secret: "secret" } };
-  const auditBefore = await built.auditLog.events();
-  for (const scope of ["personal:U1", "channel:C1"] as const) {
+  const auditBefore = await built.auditLog.events(testTenant);
+  for (const scope of [personalScope("U1"), "channel:C1"] as const) {
     for (const extra of [
       {},
-      { liveActor: false, liveAuthor: false },
-      { triggered: true },
-      { triggered: true, liveActor: true },
-      { triggered: true, liveAuthor: true },
+      { personAuthority: false },
+      { internalAudience: true, personAuthority: true, botActor: true },
     ]) {
       const ctx = ctxFor({ control, controlClaims: { ...claims("U1"), scopeId: scope, ...extra } });
       const result = await ctx.webhookCreate(request);
       assert.equal(result.ok, false, JSON.stringify({ scope, extra }));
       assert.equal(result.ok ? undefined : result.code, "forbidden");
       assert.deepEqual(await built.app.listWebhooks(), []);
-      assert.deepEqual(await built.auditLog.events(), auditBefore);
+      assert.deepEqual(await built.auditLog.events(testTenant), auditBefore);
     }
   }
-  for (const extra of [{ liveActor: true }, { liveAuthor: true }]) {
-    const ctx = ctxFor({ control, controlClaims: { ...claims("U1"), ...extra } });
-    const result = await ctx.webhookCreate(request);
-    assert.ok(result.ok, JSON.stringify(result));
-    assert.equal(result.webhook.owner, "U1");
-    assert.equal(result.secret, "secret");
-  }
+  const authority = { internalAudience: true, personAuthority: true };
+  const unsigned = ctxFor({ control, controlClaims: { ...claims("U1"), ...authority } });
+  const card = await unsigned.webhookCreate(request).then(
+    () => assert.fail("registration ran without a sign-off"),
+    (e: unknown) => e,
+  );
+  assert.ok(card instanceof NeedsApproval);
+  assert.match(card.command, /handle the event/);
+  assert.match(card.command, /hmac-sha256/);
+  assert.doesNotMatch(card.command, /"secret":"secret"/);
+  assert.deepEqual(await built.app.listWebhooks(), []);
+  const signed = ctxFor({ control, controlClaims: { ...claims("U1"), ...authority }, authorizeCommand: () => true });
+  const result = await signed.webhookCreate(request);
+  assert.ok(result.ok, JSON.stringify(result));
+  assert.equal(result.webhook.owner, "U1");
+  assert.equal(result.secret, "secret");
   const [webhook] = await built.app.listWebhooks();
   await built.app.setWebhookEnabled(webhook!.id, false);
   const disabled = await built.app.listWebhooks();
-  const auditAfter = await built.auditLog.events();
-  const ctx = ctxFor({ control, controlClaims: { ...claims("U1"), triggered: true } });
-  const result = await ctx.webhookCreate(request);
-  assert.equal(result.ok ? undefined : result.code, "forbidden");
-  assert.deepEqual(await built.app.listWebhooks(), disabled);
-  assert.deepEqual(await built.auditLog.events(), auditAfter);
-});
-
-test("ledger replay: a cron create is CACHED — a crash-replay does NOT create a second cron", async () => {
-  const { built, control } = build();
-  const { ledger } = memoryLedger();
-  const run = "run-cron";
-
-  const first = await ctxFor({ control, controlClaims: claims("U1"), ledger, runId: run }).cronCreate({
-    title: "once",
-    schedule: { everyMs: 3_600_000 },
-    action: "x",
-  });
-  assert.ok(first.ok);
-
-  const replay = await ctxFor({ control, controlClaims: claims("U1"), ledger, runId: run }).cronCreate({
-    title: "once",
-    schedule: { everyMs: 3_600_000 },
-    action: "x",
-  });
-  assert.ok(replay.ok);
-  assert.deepEqual(replay, first, "replay returns the prior result, not a fresh create");
-
-  const all = await built.app.listCrons();
-  assert.equal(all.length, 1, "exactly ONE cron exists despite the replay (no duplicate)");
-});
-
-test("ledger replay: a FAILED create is not cached, so a retry can succeed", async () => {
-  const { built, control } = build();
-  const { ledger } = memoryLedger();
-  const run = "run-fail";
-
-  const bad = await ctxFor({ control, controlClaims: claims("U1"), ledger, runId: run }).cronCreate({
-    schedule: { everyMs: 3_600_000 },
-    action: "x",
-    destinationKey: "nope",
-  });
-  assert.equal(bad.ok, false);
-
-  const good = await ctxFor({ control, controlClaims: claims("U1"), ledger, runId: run }).cronCreate({
-    schedule: { everyMs: 3_600_000 },
-    action: "x",
-  });
-  assert.ok(good.ok, JSON.stringify(good));
-  assert.equal((await built.app.listCrons()).length, 1);
-});
-
-test("ledger replay: a soul write is CACHED — a crash-replay does NOT bump the version again", async () => {
-  const { built, control } = build();
-  const { ledger } = memoryLedger();
-  const run = "run-soul";
-
-  const first = await ctxFor({ control, controlClaims: claims("U1"), ledger, runId: run }).soulWrite("First.");
-  assert.ok("ok" in first && first.ok);
-  const versionAfterFirst = built.app.getSoul(scopeId("personal", "U1")).soulVersion;
-
-  const replay = await ctxFor({ control, controlClaims: claims("U1"), ledger, runId: run }).soulWrite("First.");
-  assert.deepEqual(replay, first, "replay returns the cached write result");
-  assert.equal(
-    built.app.getSoul(scopeId("personal", "U1")).soulVersion,
-    versionAfterFirst,
-    "the version did NOT bump a second time",
+  const auditAfter = await built.auditLog.events(testTenant);
+  const refused = await ctxFor({ control, controlClaims: claims("U1"), authorizeCommand: () => true }).webhookCreate(
+    request,
   );
+  assert.equal(refused.ok ? undefined : refused.code, "forbidden");
+  assert.deepEqual(await built.app.listWebhooks(), disabled);
+  assert.deepEqual(await built.auditLog.events(testTenant), auditAfter);
 });
 
 test("createToolContext.soulWrite then soulRead reflect the new SOUL", async () => {
@@ -195,9 +136,26 @@ test("createToolContext.soulWrite then soulRead reflect the new SOUL", async () 
 for (const scope of ["conversation", "channel"] as const) {
   test(`concurrent guidance edits at ${scope} scope reject a stale replacement without losing the winner`, async () => {
     const { control } = build();
-    const channelPolicy = createMemoryChannelPolicyStore();
+    const channelPolicy = createPostgresChannelPolicyStore(testDatabaseUrl());
+    let reads = 0;
+    let releaseReads!: () => void;
+    const bothRead = new Promise<void>((resolve) => (releaseReads = resolve));
+    const racingPolicy = {
+      ...channelPolicy,
+      async get(container: string) {
+        const policy = await channelPolicy.get(container);
+        if (++reads === 2) releaseReads();
+        await bothRead;
+        return policy;
+      },
+    };
     const surface = createSurfaceToolDeps({
-      deps: { deliveries: {}, channelPolicy, auditLog: { record() {} } },
+      deps: {
+        surfaces: testSurfaces(),
+        deliveries: {},
+        channelPolicy: scope === "channel" ? racingPolicy : channelPolicy,
+        auditLog: { record() {} },
+      },
       input: { surfaceTools: true },
       actor: { id: "U1" },
       conversation: { kind: "channel", channelRef: "C1" },
@@ -213,8 +171,9 @@ for (const scope of ["conversation", "channel"] as const) {
       {
         current: ctx,
         scopeLabel: scopeId("personal", "U1"),
-        emit: (entry) => {
-          entries.push(entry.type);
+        emit: async (item) => {
+          entries.push(item.kind);
+          return undefined;
         },
       },
       { controlTools: true },
@@ -225,7 +184,7 @@ for (const scope of ["conversation", "channel"] as const) {
         .then((result) => JSON.stringify(result));
     const results = await Promise.all([edit("First rule.", "First updated."), edit("Second rule.", "Second updated.")]);
     assert.equal(results.filter((result) => !result.includes("[error]")).length, 1);
-    assert.equal(entries.filter((type) => type === "tool_result").length, 2);
+    assert.equal(entries.filter((kind) => kind === "ToolResult").length, 2);
     assert.match(
       results.find((result) => result.includes("[error]"))!,
       /changed/,
@@ -244,9 +203,9 @@ for (const scope of ["conversation", "channel"] as const) {
 }
 
 test("channel guidance metadata updates preserve intervening edits and initialize missing policies", async () => {
-  const channelPolicy = createMemoryChannelPolicyStore();
+  const channelPolicy = createPostgresChannelPolicyStore(testDatabaseUrl());
   const surface = createSurfaceToolDeps({
-    deps: { deliveries: {}, channelPolicy, auditLog: { record() {} } },
+    deps: { surfaces: testSurfaces(), deliveries: {}, channelPolicy, auditLog: { record() {} } },
     input: { surfaceTools: true },
     actor: { id: "U1" },
     conversation: { kind: "channel", channelRef: "C1" },
@@ -267,11 +226,11 @@ test("channel guidance metadata updates preserve intervening edits and initializ
     await surface.setStandingOrder("Concurrent edit.");
     return snapshot;
   };
-  await replace({ ambientEnabled: false, bots: { news: { mode: "ignore" } } });
+  await replace({ ambientEnabled: false, bots: { B01NEWS: true } });
   const stored = (await channelPolicy.get("C1"))!;
   assert.equal(stored.orders, "Concurrent edit.");
   assert.equal(stored.ambientEnabled, false);
-  assert.deepEqual(stored.bots, { news: { mode: "ignore" } });
+  assert.deepEqual(stored.bots, { B01NEWS: {} });
   assert.equal((await channelPolicy.history("C1"))[0]!.orders, stored.orders);
   await replace({ content: "Explicit replacement." });
   assert.equal((await channelPolicy.get("C1"))!.orders, "Explicit replacement.");
@@ -286,4 +245,38 @@ test("without control/controlClaims wired, every control method returns CONTROL_
   assert.deepEqual(await ctx.cronRuns("cron-1"), CONTROL_UNAVAILABLE);
   assert.deepEqual(await ctx.webhookList(), CONTROL_UNAVAILABLE);
   assert.deepEqual(ctx.soulRead(), CONTROL_UNAVAILABLE);
+});
+
+test("native publish and setAppPublic fail closed once a guest joins the room mid-turn", async () => {
+  const { built, control } = build();
+  const c1 = scopeId("channel", "C1");
+  await built.directory.replace([
+    { principalId: "U1", displayName: "U1", type: "internal" },
+    { principalId: "U2", displayName: "U2", type: "internal" },
+    { principalId: "G1", displayName: "Guest", type: "guest" },
+  ]);
+  const sync = (ids: string[]) =>
+    built.directory.replaceChannels(
+      [{ channelId: "C1", name: "eng", isPrivate: true }],
+      ids.map((principalId) => ({ channelId: "C1", principalId })),
+      Date.now(),
+      ["C1"],
+      [],
+      true,
+    );
+  await sync(["U1", "U2"]);
+  const roomClaims: CapabilityClaims = {
+    ...claims("U1"),
+    scopeId: c1,
+    audienceScopeId: c1,
+    personAuthority: true,
+    members: [
+      { id: "U1", type: "internal" },
+      { id: "U2", type: "internal" },
+    ],
+  };
+  const ctx = ctxFor({ control, controlClaims: roomClaims });
+  await sync(["U1", "U2", "G1"]);
+  await assert.rejects(() => ctx.publish({ name: "app", entrypoint: "node a.js" }), /all-internal/);
+  await assert.rejects(() => ctx.setAppPublic("app", true), /all-internal/);
 });

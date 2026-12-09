@@ -1,4 +1,5 @@
-import { approvalDeliveryKey, approvalDeliveryRecipient } from "../core/approval-store.ts";
+import { approvalDeliveryKey } from "../surfaces/approval-cards.ts";
+import { approvalDeliveryRecipient, type ApprovalRequester } from "../slack/approval-cards.ts";
 import { samePerson } from "../directory/person.ts";
 import { linkedDiscordId } from "../identity/discord-link.ts";
 import { drainClaimedDeliveries } from "../surfaces/delivery-claims.ts";
@@ -19,7 +20,7 @@ import type { DiscordCoreClient } from "./core.ts";
 import { sendDiscordFiles } from "./files.ts";
 import { emojiCharFor } from "../slack/emoji-map.ts";
 import type { ThreadTracker } from "../slack/message-gating.ts";
-import { stripReactionDirectives } from "../slack/reactions.ts";
+import { stripReactionDirectives } from "../surfaces/reactions.ts";
 
 const CLAIM_MS = 15_000;
 const RUN_RECOVERY_GRACE_MS = 15_000;
@@ -43,7 +44,7 @@ export function createDiscordDeliveryPoller(deps: {
     if (reported.has(id)) return;
     if (reported.size >= MAX_REPORTED) reported.clear();
     reported.add(id);
-    void core.reportDeliveryUndeliverable?.(id, reason).catch(swallowAs("discord: undeliverable report", undefined));
+    void core.reportDeliveryUndeliverable(id, reason).catch(swallowAs("discord: undeliverable report", undefined));
   };
 
   async function attempt(d: Delivery, send: () => Promise<{ recipientThreadRef?: string } | void>): Promise<void> {
@@ -53,9 +54,7 @@ export function createDiscordDeliveryPoller(deps: {
     } catch (error) {
       const code = discordErrorCode(error);
       if (code !== undefined && TARGET_GONE_CODES.has(code))
-        await core
-          .expireDelivery(d.id, `discord error ${code}`)
-          .catch(swallowAs("discord: delivery expiry", undefined));
+        await core.failDelivery(d.id, `discord error ${code}`).catch(swallowAs("discord: fail delivery", undefined));
       if (code !== undefined && UNDELIVERABLE_CODES.has(code)) reportUndeliverable(d.id, `discord error ${code}`);
       console.error(`[discord] delivery ${d.id} failed:`, errMessage(error));
     }
@@ -70,7 +69,7 @@ export function createDiscordDeliveryPoller(deps: {
     }
     if (commandApprovalId) {
       const approval = await core.getApproval(commandApprovalId);
-      const requester = approvalDeliveryRecipient(approval?.request?.actor as { externalId?: string } | undefined);
+      const requester = approvalDeliveryRecipient(approval?.request as ApprovalRequester | undefined);
       if (
         !approval ||
         !requester ||
@@ -78,7 +77,7 @@ export function createDiscordDeliveryPoller(deps: {
         d.idempotencyKey !== approvalDeliveryKey(commandApprovalId, approval)
       )
         return "skip";
-      return commandApprovalCard(approval);
+      return commandApprovalCard(approval, { originUrl: core.conversationUrl(approval.sessionId) });
     }
     if (deploymentAccess) return deployAccessCard(d.text, d.id);
     return undefined;

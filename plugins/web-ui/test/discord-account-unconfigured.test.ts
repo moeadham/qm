@@ -27,3 +27,24 @@ test("Settings hides the Discord row when Discord linking is not configured", as
     await h.close();
   }
 });
+
+test("Settings reports a Discord status it could not load", async (t) => {
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (line: string) => warnings.push(line));
+  const h = await harness({
+    path: "/settings",
+    api: (path) => (path === "/api/discord-link" ? new Response("down", { status: 503 }) : undefined),
+  });
+  try {
+    h.releaseSessions();
+    await h.boot();
+    await waitFor(() => warnings.some((line) => line.includes("discord_account_status")));
+    assert.match(
+      warnings.find((line) => line.includes("discord_account_status"))!,
+      /HTTP 503/,
+    );
+    assert.equal(card()!.hidden, true);
+  } finally {
+    await h.close();
+  }
+});

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { CoreSession } from "../src/core-bridge.ts";
-import { harness, SESSION, type Harness } from "./deep-link-boot-fixture.ts";
+import { harness, SESSION, settle, type Harness } from "./deep-link-boot-fixture.ts";
 
 test("a share link paints its conversation from the transcript, without waiting for the session list", async () => {
   const h = await harness({ path: "/s/sess-deep" });
@@ -16,7 +16,7 @@ test("a share link paints its conversation from the transcript, without waiting 
     );
     assert.match(h.mainText(), /Deep linked chat/);
     assert.equal(
-      h.requests.filter((p) => p === "/api/sessions").length,
+      h.requests.filter((p) => p.startsWith("/api/sessions?")).length,
       1,
       "boot must not stampede the expensive list route",
     );
@@ -194,9 +194,12 @@ test("the sidebar request overlaps runtime settings and paints if it finishes fi
   const h = await harness({ path: "/settings", holdRuntimeConfig: true, listSessions: [SESSION] });
   const booted = h.boot();
   try {
-    for (let i = 0; i < 100 && !h.requests.includes("/api/sessions"); i++)
+    for (let i = 0; i < 100 && !h.requests.some((p) => p.startsWith("/api/sessions?")); i++)
       await new Promise((resolve) => setTimeout(resolve, 5));
-    assert.ok(h.requests.includes("/api/sessions"), "the list must start while runtime settings are pending");
+    assert.ok(
+      h.requests.some((p) => p.startsWith("/api/sessions?")),
+      "the list must start while runtime settings are pending",
+    );
     h.releaseSessions();
     await h.sessionsReady();
     h.releaseRuntimeConfig();
@@ -329,7 +332,7 @@ test("saved empty welcome stays an empty chat and doesn't show another starter h
   const h = await harness({ path: "/s/sess-deep", welcome: true });
   try {
     await h.boot();
-    await waitForText(h, /Connect your apps/);
+    await waitForText(h, /Connect your accounts/);
     assert.ok(document.querySelector(".empty-chat qm-onboarding-welcome"));
     assert.equal(document.querySelector(".chat-cta"), null);
   } finally {
@@ -361,6 +364,166 @@ test("a message link loads older history and highlights the addressed row", asyn
     assert.ok(document.querySelector('[data-entry-seqs="10"]'));
     assert.equal(document.querySelector(".linked-message")?.getAttribute("data-entry-seqs"), "10");
     assert.equal(document.querySelector(".linked-message")?.getAttribute("data-scrolled"), "true");
+  } finally {
+    await h.close();
+  }
+});
+
+async function until(check: () => boolean, label: string): Promise<void> {
+  for (let i = 0; i < 200 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(check(), label);
+}
+
+async function openSearchHit(hit: Record<string, unknown>) {
+  const h = await harness({
+    path: "/",
+    messageLink: true,
+    api: (path) => {
+      if (path.startsWith("/api/resources/search?")) return Response.json({ hits: [], failed: [] });
+      if (!path.startsWith("/api/search?")) return undefined;
+      return Response.json({ hits: [{ sessionId: "sess-deep", snippet: "Linked QA message", createdAt: 1, ...hit }] });
+    },
+  });
+  const booted = h.boot();
+  h.releaseSessions();
+  await booted;
+  h.openChatSearch();
+  const input = document.querySelector<HTMLInputElement>(".chat-search-input")!;
+  input.value = "linked";
+  input.dispatchEvent(new InputEvent("input", { bubbles: true }));
+  await until(
+    () =>
+      Boolean(document.querySelector(".chat-search-row.chat")) &&
+      !document.querySelector(".chat-search-results")!.textContent!.includes("Searching"),
+    "the hit is listed",
+  );
+  input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  await until(() => h.visibleConversation().state.sessionId === "sess-deep", "the hit's chat opens");
+  return h;
+}
+
+test("opening a search hit loads older history and highlights the matched message", async () => {
+  const h = await openSearchHit({ seq: 10, entryType: "user" });
+  try {
+    await until(() => Boolean(document.querySelector(".linked-message")), "the matched row is highlighted");
+    assert.ok(h.requests.some((p) => p.includes("beforeSeq=80")));
+    assert.equal(document.querySelector(".linked-message")?.getAttribute("data-entry-seqs"), "10");
+    assert.equal(document.querySelector(".linked-message")?.getAttribute("data-scrolled"), "true");
+  } finally {
+    await h.close();
+  }
+});
+
+test("opening a title-only search hit opens the chat at its latest messages", async () => {
+  const h = await openSearchHit({ seq: 0, entryType: "title" });
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.ok(!h.requests.some((p) => p.includes("beforeSeq=")));
+    assert.equal(document.querySelector(".linked-message"), null);
+  } finally {
+    await h.close();
+  }
+});
+
+const markdownFile = (path: string): Response | undefined => {
+  if (path === "/api/files/doc1")
+    return Response.json({
+      id: "doc1",
+      name: "housing index.md",
+      mimetype: "text/markdown",
+      openable: true,
+      createdAt: Date.UTC(2025, 2, 3),
+    });
+  if (path.startsWith("/api/files/doc1/content")) return new Response("# Housing index");
+  if (path === "/api/files/zip1") return Response.json({ id: "zip1", name: "report.zip", mimetype: "application/zip" });
+  return undefined;
+};
+const stubShowModal = (): void => {
+  document.defaultView!.HTMLDialogElement.prototype.showModal = function () {
+    this.open = true;
+  };
+};
+const viewerShows = async (): Promise<string | undefined> => {
+  const shown = () => document.querySelector<HTMLElement & { content?: string }>(".file-viewer qm-markdown")?.content;
+  for (let i = 0; i < 1000 && !shown(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+  return shown();
+};
+
+for (const path of ["/files/doc1", "/files?file=doc1"])
+  test(`${path} opens that file in the viewer with its Markdown rendered`, async () => {
+    const h = await harness({ path, api: markdownFile });
+    stubShowModal();
+    const booted = h.boot();
+    try {
+      assert.equal(await viewerShows(), "# Housing index");
+      assert.equal(document.querySelector(".file-viewer .mv-title strong")?.textContent, "housing index.md");
+      assert.equal(location.pathname + location.search, "/files/doc1");
+    } finally {
+      h.releaseRemoteSplit();
+      h.releaseSessions();
+      await booted;
+      await h.close();
+    }
+  });
+
+test("a file link clicked in a chat previews the file over that chat", async () => {
+  const h = await harness({ path: "/s/sess-deep", api: markdownFile });
+  stubShowModal();
+  const windows: unknown[] = [];
+  const opened = { opener: document.defaultView };
+  document.defaultView!.open = (url) => (windows.push(url), opened as Window);
+  const click = (file: string): boolean => {
+    const link = Object.assign(document.createElement("a"), { href: `/files/${file}`, target: "_blank" });
+    document.body.append(link);
+    return !link.dispatchEvent(new document.defaultView!.MouseEvent("click", { bubbles: true, cancelable: true }));
+  };
+  try {
+    await h.boot();
+    assert.equal(click("doc1"), true, "the link must not open the app in another window");
+    assert.equal(await viewerShows(), "# Housing index");
+    assert.equal(click("zip1"), true);
+    await settle(() => windows.length > 0);
+    assert.deepEqual(windows, ["/api/files/zip1/content/report.zip"], "a file with no preview opens on its own");
+    assert.equal(opened.opener, null);
+    assert.equal(h.visibleConversation().state.sessionId, SESSION.id);
+  } finally {
+    await h.close();
+  }
+});
+
+const keychainApi = (p: string) => {
+  if (p === "/api/connectors")
+    return Response.json({
+      providers: {
+        google: { connected: true, available: true },
+        doordash: { needsReconnect: true, available: true },
+        notion: { available: true },
+      },
+    });
+  if (p === "/api/keychain/overview") return Response.json({ credentials: [{ id: "c1", service: "Stripe" }] });
+};
+
+for (const path of ["/keychain/doordash", "/keychain#doordash"])
+  test(`${path} opens that account's page once the keychain loads`, async () => {
+    const h = await harness({ path, api: keychainApi });
+    try {
+      await h.boot();
+      await settle(() => Boolean(document.querySelector(".kc-detail")));
+      assert.match(document.querySelector(".kc-detail h1")?.textContent ?? "", /doordash\s*Reconnect needed/);
+      assert.equal(location.pathname, "/keychain/doordash");
+    } finally {
+      await h.close();
+    }
+  });
+
+test("/keychain#notion scrolls to and flashes an account without a page", async () => {
+  const h = await harness({ path: "/keychain#notion", api: keychainApi });
+  try {
+    await h.boot();
+    await settle(() => Boolean(document.querySelector(".kc-flash")));
+    const row = document.querySelector('[data-kc-item="notion"]');
+    assert.ok(row?.classList.contains("kc-flash"));
+    assert.equal(row?.getAttribute("data-scrolled"), "true");
   } finally {
     await h.close();
   }

@@ -140,20 +140,16 @@ supervisor; extra connections on another host must be stopped on that host. `DEV
 
 The dev instance should exercise the real system:
 
-- real LLM: needs a model credential for the harness you run. Core supports
-  `HARNESS=pi|claude`; the launcher runs Pi when it finds an Anthropic key and honours an
-  explicit `HARNESS=claude`. Pass `DEV_INSTANCE_ALLOW_MOCK=1` for a deliberate no-model
-  wiring check. Pi's GPT models can also use a ChatGPT subscription: set `CODEX_AUTH_FILE`
-  to a local Codex CLI `auth.json`. The auth-file path is for local dev instances; deployed
-  production processes use an API key or an org Claude or ChatGPT login an admin connects
-  in Admin → Models.
+- real LLM: needs a model credential. An Anthropic key (or a Claude subscription token in
+  `ANTHROPIC_API_KEY`) serves Claude models and an OpenAI key serves GPT models; deployed
+  production processes may instead use an org Claude or ChatGPT login an admin connects in
+  the admin Models settings.
 - real durability: uses `DATABASE_URL` when supplied; otherwise starts/reuses a local
-  Docker Postgres container and runs core with `SESSION_STORE=postgres` and
-  `RUN_STORE=postgres`
+  Docker Postgres container
 - production data is never copied into a dev instance
 - captured model context: request capture is on unless overridden, so you can read back what the model was actually sent
-- fast local edits: runs Node surfaces with `--watch` and serves the web UI through
-  Vite HMR on the dev surface instead of a separate browser build loop
+- fast local edits: runs Node surfaces with `--watch`; the web UI bundle is built on
+  `up` and served as a release, so rebuild with `dev up` after front-end edits
 - stale pool recovery: `status` shows each deploy's start time and age; if all pool
   apps are taken, `up` reclaims a slot not started today or older than 4 hours
 - local admin seed: for a self-provisioned local DB, empty `admin_grants` are seeded
@@ -168,8 +164,6 @@ Only use escape hatches for deliberate wiring checks — this is how you ask for
 the full real stack when a test doesn't need it:
 
 ```bash
-DEV_INSTANCE_ALLOW_MOCK=1 bash scripts/dev-instance.sh up
-DEV_INSTANCE_ALLOW_MEMORY=1 bash scripts/dev-instance.sh up
 DEV_INSTANCE_WATCH=0 bash scripts/dev-instance.sh up
 DEV_INSTANCE_RECLAIM_STALE=0 bash scripts/dev-instance.sh up
 ```

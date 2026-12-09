@@ -1,6 +1,6 @@
 import { isMissingOrPlaceholder } from "../../chassis/src/env.ts";
-import { emailConfigured, readEmailConfig, senderAddress, type EmailConfig } from "../../chassis/src/email-config.ts";
-export { emailConfigured, senderAddress } from "../../chassis/src/email-config.ts";
+import { emailConfigProblems, readEmailConfig, validEmail, type EmailConfig } from "../../chassis/src/email-config.ts";
+import { isSecureOrLoopbackUrl } from "../../chassis/src/http.ts";
 import { parsePasswordHash } from "./password.ts";
 
 export interface AuthConfig extends EmailConfig {
@@ -17,6 +17,7 @@ export interface AuthConfig extends EmailConfig {
   passwordUserProblems: readonly string[];
   passwordLimitPerEmail: number;
   passwordLimitPerIp: number;
+  emailSignIn: boolean;
   brandName: string;
   faviconSvg: string | undefined;
   sessionIdleS: number;
@@ -83,6 +84,7 @@ export function readConfig(env: NodeJS.ProcessEnv): AuthConfig {
     passwordLimitPerEmail: numberFrom(env.AUTH_PASSWORD_LIMIT_PER_EMAIL, 10),
     passwordLimitPerIp: numberFrom(env.AUTH_PASSWORD_LIMIT_PER_IP, 30),
     ...readEmailConfig(env),
+    emailSignIn: !/^(off|false|0|no)$/i.test(env.AUTH_EMAIL_SIGN_IN?.trim() ?? ""),
     brandName: env.AUTH_BRAND_NAME?.trim() || "qm",
     faviconSvg: env.AUTH_FAVICON_SVG?.trim() || undefined,
     sessionIdleS: numberFrom(env.AUTH_SESSION_IDLE_S, 30 * 86400),
@@ -106,10 +108,6 @@ function validEmailDomain(value: string): boolean {
     .every(
       (label) => label.length > 0 && label.length <= 63 && /^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(label),
     );
-}
-
-export function validEmail(value: string): boolean {
-  return value.length <= 254 && /^[^@\s,;<>"]+@[^@\s,;<>"]+\.[^@\s,;<>"]+$/.test(value);
 }
 
 export function parsePasswordUsers(raw: string | undefined): { users: Map<string, string>; problems: string[] } {
@@ -145,7 +143,8 @@ function httpsUrlProblem(label: string, value: string, requireHttps: boolean): s
   } catch {
     return `${label} must be an absolute URL`;
   }
-  if (requireHttps && url.protocol !== "https:") return `${label} must be https in production`;
+  if (requireHttps && !isSecureOrLoopbackUrl(url.href))
+    return `${label} must be https in production unless it is a loopback address`;
   if (url.search || url.hash) return `${label} must not carry a query string or fragment`;
   return null;
 }
@@ -191,28 +190,7 @@ export function bootProblems(cfg: AuthConfig, isProd: boolean): string[] {
     problems.push("AUTH_ALLOWED_EMAIL_DOMAIN must be a valid, non-placeholder email domain when set");
   }
 
-  if (emailConfigured(cfg)) {
-    if (isMissingOrPlaceholder(cfg.emailFrom) || !validEmail(senderAddress(cfg.emailFrom))) {
-      problems.push('AUTH_EMAIL_FROM must be a verified sender address, optionally as "Name <sender@example.com>"');
-    }
-    if (cfg.transport === "resend") {
-      if (isMissingOrPlaceholder(cfg.resendApiKey))
-        problems.push("RESEND_API_KEY is required when AUTH_EMAIL_TRANSPORT is resend");
-    } else {
-      if (isMissingOrPlaceholder(cfg.smtp.host))
-        problems.push("SMTP_HOST is required when AUTH_EMAIL_TRANSPORT is smtp");
-      if (isMissingOrPlaceholder(cfg.smtp.username))
-        problems.push("SMTP_USERNAME is required when AUTH_EMAIL_TRANSPORT is smtp");
-      if (isMissingOrPlaceholder(cfg.smtp.password))
-        problems.push("SMTP_PASSWORD is required when AUTH_EMAIL_TRANSPORT is smtp");
-      if (!Number.isInteger(cfg.smtp.port) || cfg.smtp.port < 1 || cfg.smtp.port > 65535)
-        problems.push("SMTP_PORT must be a TCP port number");
-      if (isProd && cfg.smtp.tls === "none")
-        problems.push(
-          "SMTP_TLS=none may not be used in production — SMTP credentials would cross the network in cleartext",
-        );
-    }
-  }
+  problems.push(...emailConfigProblems(cfg, isProd));
 
   problems.push(...cfg.passwordUserProblems);
   for (const [name, limit] of [

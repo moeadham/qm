@@ -29,7 +29,7 @@ test("Settings shows the linked Discord account after the OAuth return and can u
               configured: true,
               linked: true,
               discordId: "123456789012345678",
-              username: "moe",
+              username: "alice",
               linkedAt: Date.UTC(2026, 10, 4),
             }
           : { configured: true, linked: false },
@@ -41,7 +41,7 @@ test("Settings shows the linked Discord account after the OAuth return and can u
     await h.boot();
     await waitFor(() => /Your Discord account is linked/.test(card()?.textContent ?? ""));
     const status = card()!.querySelector<HTMLElement>(".slack-connected[role=status]");
-    assert.match(status?.textContent ?? "", /Your Discord account is linked · @moe · linked .*2026/);
+    assert.match(status?.textContent ?? "", /Your Discord account is linked · @alice · linked .*2026/);
     assert.match(card()!.textContent ?? "", /The QM bot now accepts your messages/);
     assert.equal(new URL(location.href).searchParams.get("discord"), null);
 
@@ -52,6 +52,33 @@ test("Settings shows the linked Discord account after the OAuth return and can u
     assert.equal(deletes.length, 1);
     assert.match(card()!.textContent ?? "", /Discord unlinked/);
     assert.equal(card()!.querySelector("a.welcome-slack")?.getAttribute("href"), "/connect/discord");
+  } finally {
+    await h.close();
+  }
+});
+
+test("a failed unlink names the HTTP status and is reported as a handled error", async (t) => {
+  const warned: string[] = [];
+  t.mock.method(console, "warn", (message: string) => warned.push(message));
+  const h = await harness({
+    path: "/settings",
+    api: (path, init) => {
+      if (path !== "/api/discord-link") return undefined;
+      if (init?.method === "DELETE") return new Response("boom", { status: 503 });
+      return Response.json({ configured: true, linked: true, discordId: "123456789012345678", username: "alice" });
+    },
+  });
+  try {
+    h.releaseSessions();
+    await h.boot();
+    await waitFor(() => /Your Discord account is linked/.test(card()?.textContent ?? ""));
+    Object.assign(window, { confirm: () => true });
+    const unlink = [...card()!.querySelectorAll("button")].find((b) => /Unlink/.test(b.textContent ?? ""));
+    unlink!.click();
+    await waitFor(() => /Could not unlink Discord/.test(card()?.textContent ?? ""));
+    assert.match(card()!.textContent ?? "", /Could not unlink Discord \(HTTP 503\)\. Try again\./);
+    assert.match(card()!.textContent ?? "", /Your Discord account is linked/);
+    assert.ok(warned.some((m) => m.startsWith("[handled] discord_account_unlink:") && m.includes("HTTP 503")));
   } finally {
     await h.close();
   }

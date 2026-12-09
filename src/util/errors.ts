@@ -1,8 +1,15 @@
-import { reportBackendError } from "../../plugins/chassis/src/error-reporting.ts";
+import { REQUEST_ID_HEADERS, reportBackendError } from "../../plugins/chassis/src/error-reporting.ts";
 import { errChain as errMessage, errDetail, failureCode } from "../../plugins/chassis/src/errors.ts";
 import { WorkAdmissionClosed } from "./admitted-work.ts";
+import { isProviderDecision } from "../core/turn-error.ts";
 
-export { errChain as errMessage, failureCode, swallow, swallowAs } from "../../plugins/chassis/src/errors.ts";
+export {
+  errChain as errMessage,
+  errMessage as errText,
+  failureCode,
+  swallow,
+  swallowAs,
+} from "../../plugins/chassis/src/errors.ts";
 
 export function asError(e: unknown): Error {
   return e instanceof Error ? e : new Error(errMessage(e), { cause: e });
@@ -18,12 +25,12 @@ export function errorAlreadyReported(e: unknown): boolean {
   return typeof e === "object" && e !== null && reportedErrors.has(e);
 }
 
-function isExpectedInterruption(e: unknown): boolean {
-  return (e instanceof Error && e.name === "AbortError") || e instanceof WorkAdmissionClosed;
+function isExpectedFailure(e: unknown): boolean {
+  return (e instanceof Error && e.name === "AbortError") || e instanceof WorkAdmissionClosed || isProviderDecision(e);
 }
 
 export function reportFailure(context: string, e: unknown, detail?: string): void {
-  const reportable = !isExpectedInterruption(e) && !errorAlreadyReported(e);
+  const reportable = !isExpectedFailure(e) && !errorAlreadyReported(e);
   if (reportable) markErrorReported(e);
   const eventId = reportable
     ? reportBackendError(asError(e), failureCode(context), detail ? { detail } : undefined)
@@ -40,8 +47,6 @@ export function reportFailureAs<T>(context: string, fallback: T, detail?: string
   };
 }
 
-const REQUEST_ID_HEADERS = ["x-request-id", "x-amzn-requestid", "fly-request-id"];
-
 export function withRequestId(message: string, headers: Headers): string {
   for (const name of REQUEST_ID_HEADERS) {
     const value = headers.get(name);
@@ -50,8 +55,8 @@ export function withRequestId(message: string, headers: Headers): string {
   return message;
 }
 
-export async function httpFailure(res: Response, bodyChars = 200): Promise<string> {
-  const body = (await res.text().catch(() => "")).slice(0, bodyChars);
+export async function httpFailure(res: Response): Promise<string> {
+  const body = await res.text().catch(() => "");
   return withRequestId(`http ${res.status} ${body}`, res.headers);
 }
 
@@ -69,12 +74,9 @@ export async function withCleanup<T>(work: () => Promise<T>, cleanup: () => Prom
   return result;
 }
 
-const FAILURE_OUTPUT_CHARS = 300;
-
 export function execFailure(what: string, r: { stdout: string; stderr: string; code: number }): Error {
-  const tail = (out: string): string => out.trim().slice(-FAILURE_OUTPUT_CHARS);
   const parts = [`${what} failed (exit ${r.code}${r.code === 124 ? ", timed out" : ""})`];
-  if (r.stderr.trim()) parts.push(`stderr: ${tail(r.stderr)}`);
-  if (r.stdout.trim()) parts.push(`stdout: ${tail(r.stdout)}`);
+  if (r.stderr.trim()) parts.push(`stderr: ${r.stderr.trim()}`);
+  if (r.stdout.trim()) parts.push(`stdout: ${r.stdout.trim()}`);
   return new Error(parts.join("; "));
 }

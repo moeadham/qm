@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { MessageType } from "@discordjs/core";
 import { createDiscordContextFulfiller } from "../src/discord/context.ts";
 import type { DiscordMessage } from "../src/discord/api.ts";
-import type { SurfaceContextQuery, SurfaceContextResult } from "../src/types.ts";
+import type { SurfaceContextQuery, SurfaceContextResult } from "../src/reach/reach.ts";
 
 const msg = (id: string, content: string, extra: Partial<DiscordMessage> = {}): DiscordMessage =>
   ({
@@ -76,13 +76,17 @@ test("a file on a named message is fetched and staged", async () => {
     }),
   ]);
   const out = await ask({ conversationTarget: "thread-1", file: { ts: "900000000000000001", name: "notes.txt" } });
-  assert.deepEqual(out.result?.file, {
-    blobId: "blob-9",
-    name: "notes.txt",
-    mimetype: "application/octet-stream",
-    sizeBytes: 9,
-    author: "alice",
-  });
+  const [file] = out.result?.attachments ?? [];
+  assert.deepEqual(
+    {
+      blobId: file?.blobId,
+      name: file?.name,
+      mimetype: file?.mimetype,
+      sizeBytes: file?.sizeBytes,
+      author: file?.author,
+    },
+    { blobId: "blob-9", name: "notes.txt", mimetype: "application/octet-stream", sizeBytes: 9, author: "alice" },
+  );
 });
 
 test("requests Discord can't serve get a clear answer instead of a timeout", async () => {
@@ -106,4 +110,25 @@ test("reading the conversation leaves out Discord system events like a thread re
     (out.result!.messages as Array<{ text: string }>).map((m) => m.text),
     ["can you check CI", "thanks"],
   );
+});
+
+test("each message read back carries the time Discord created it, from its id", async () => {
+  const id = "1568200583100243969";
+  const { ask } = setup([msg(id, "status update")]);
+  const out = await ask({ conversationTarget: "thread-1" });
+  const created = new Date(Number((BigInt(id) >> 22n) + 1420070400000n));
+  const messages = out.result?.messages as Array<{ ts: string; time?: string }> | undefined;
+  assert.ok(messages);
+  assert.deepEqual(
+    messages.map((m) => [m.ts, m.time]),
+    [[id, `${created.toISOString().slice(0, 16).replace("T", " ")}Z`]],
+  );
+});
+
+test("a long Discord message is read back whole", async () => {
+  const long = `start ${"word ".repeat(400)}end`;
+  const { ask } = setup([msg("900000000000000001", long)]);
+  const out = await ask({ conversationTarget: "thread-1" });
+  const messages = out.result!.messages as Array<{ text: string }>;
+  assert.equal(messages[0]!.text, long);
 });

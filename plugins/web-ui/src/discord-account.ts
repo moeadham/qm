@@ -5,6 +5,7 @@ import { icon } from "./icons";
 import "./slack-account.css";
 import "./discord-account.css";
 import { withBase } from "./core-bridge";
+import { reportHandledError } from "./browser-errors";
 
 interface DiscordLinkStatus {
   configured: boolean;
@@ -89,10 +90,10 @@ export class DiscordAccount extends LitElement {
         cache: "no-store",
         signal: AbortSignal.timeout(10_000),
       });
-      if (!response.ok) return;
+      if (!response.ok) throw new Error(`Discord link status unavailable (HTTP ${response.status})`);
       this.status = (await response.json()) as DiscordLinkStatus;
-    } catch {
-      return;
+    } catch (error) {
+      reportHandledError("discord_account_status", error);
     }
   }
 
@@ -106,10 +107,12 @@ export class DiscordAccount extends LitElement {
         method: "DELETE",
         signal: AbortSignal.timeout(15_000),
       });
-      if (!response.ok && response.status !== 404) throw Error("Could not unlink Discord. Try again.");
+      if (!response.ok && response.status !== 404)
+        throw new Error(`Could not unlink Discord (HTTP ${response.status}). Try again.`);
       this.status = { configured: this.status?.configured ?? true, linked: false };
       this.notice = { text: "Discord unlinked.", ok: true };
     } catch (error) {
+      reportHandledError("discord_account_unlink", error);
       this.notice = { text: error instanceof Error ? error.message : "Could not unlink Discord.", ok: false };
     } finally {
       this.busy = false;
@@ -143,7 +146,7 @@ export class DiscordAccount extends LitElement {
           ? html`<div class="slack-connected" role="status">
               ${icon(Check, 14)}<span>Your Discord account is linked${detail ? ` · ${detail}` : ""}</span>
               <button
-                class="btn mc-quiet-danger"
+                class="kc-text-action danger"
                 type="button"
                 ?disabled=${this.busy}
                 @click=${() => void this.unlink()}

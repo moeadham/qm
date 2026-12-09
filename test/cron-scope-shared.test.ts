@@ -2,12 +2,12 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import { runTrigger, type TriggerDeps } from "../src/triggers/run-trigger.ts";
 import { composeCronEditNotice, notifyOwnerOfCronEdit, type CronEditNoticeSink } from "../src/triggers/edit-notice.ts";
-import type { Cron } from "../src/types.ts";
+import type { Cron } from "../src/triggers/types.ts";
 import { createDeliveryStore } from "../src/delivery/delivery-store.ts";
 import { createIdempotencyStore } from "../src/idempotency/idempotency-store.ts";
 import { createIdentityService } from "../src/identity/identity-service.ts";
-import { createMemoryMap } from "../src/persistence/durable-map.ts";
 import { scopeId, type Destination, type TurnRequest, type TurnResult } from "../src/types.ts";
+import { testMap } from "./support/test-database.ts";
 
 const members = [
   { id: "U-carol", type: "internal" as const },
@@ -24,8 +24,8 @@ function captureDeps(): { deps: TriggerDeps; seen: TurnRequest[] } {
   return {
     deps: {
       deliveries: createDeliveryStore(),
-      idempotency: createIdempotencyStore(createMemoryMap()),
-      identity: createIdentityService(),
+      idempotency: createIdempotencyStore(testMap()),
+      identity: createIdentityService(testMap(), { externalMembers: testMap() }),
       run,
     },
     seen,
@@ -45,13 +45,12 @@ describe("runTrigger: a cron runs as whoever owns it", () => {
     });
     assert.equal(out.ran, true);
     const req = seen[0]!;
-    assert.equal(req.ownerKeychainUnion, true);
     assert.equal(req.actor.externalId, "U-carol");
     assert.equal(req.conversation.kind, "channel");
     assert.equal((await deps.deliveries.pending("slack")).length, 1);
   });
 
-  it("a webhook in a channel runs as its owner without their keychain", async () => {
+  it("a webhook in a channel runs as its owner", async () => {
     const { deps, seen } = captureDeps();
     await runTrigger(deps, {
       owner: "U-carol",
@@ -61,19 +60,6 @@ describe("runTrigger: a cron runs as whoever owns it", () => {
       surface: "webhook",
     });
     assert.equal(seen[0]!.actor.externalId, "U-carol");
-    assert.equal(seen[0]!.ownerKeychainUnion, undefined);
-  });
-
-  it("a personal cron does not need the union flag", async () => {
-    const { deps, seen } = captureDeps();
-    await runTrigger(deps, {
-      owner: "U-carol",
-      ownerScopeId: scopeId("personal", "U-carol"),
-      input: "x",
-      fireKey: "o1",
-      surface: "cron",
-    });
-    assert.equal(seen[0]!.ownerKeychainUnion, undefined);
   });
 
   it("reports the owner as gone when a project's current roster no longer has them", async () => {
@@ -155,7 +141,6 @@ describe("runTrigger: a cron runs as whoever owns it", () => {
     });
     assert.equal(out.ran, true);
     assert.equal(seen[0]!.actor.externalId, "system:channel:C-eng");
-    assert.equal(seen[0]!.ownerKeychainUnion, undefined);
     assert.deepEqual(
       seen[0]!.conversation.audience?.map((member) => member.externalId),
       ["U3"],
@@ -209,6 +194,18 @@ describe("composeCronEditNotice: a heads-up with enough context to skip clicking
     assert.equal(
       composeCronEditNotice({ editorName: "Casey", ref: link, changes: ["task"] }),
       `Heads up: Casey changed your ${link} cron to do something different.`,
+    );
+  });
+
+  it("follows the heads-up with the model's sentence about what the edit changed", () => {
+    assert.equal(
+      composeCronEditNotice({
+        editorName: "Casey",
+        ref: link,
+        changes: ["task", "schedule"],
+        detail: { schedule: { everyMs: 3_600_000 }, change: "It now covers refunds too." },
+      }),
+      `Heads up: Casey changed your ${link} cron to run every hour. It now covers refunds too.`,
     );
   });
 
@@ -280,6 +277,29 @@ describe("notifyOwnerOfCronEdit: the one chokepoint both edit paths share", () =
     assert.match(enqueued[0]!.idempotencyKey, /^cron-edit-notice:cron_x:/);
     assert.match(enqueued[0]!.text, /^Heads up: Casey /, "names the editor, not 'someone'");
     assert.match(enqueued[0]!.text, /<https:\/\/x\/admin\/\?cron=cron_x\|Digest>/, "links the cron in admin");
+  });
+
+  it("describes a task edit from the before and after definitions, and falls back when the summary fails", async () => {
+    const { sink, enqueued } = fakeSink({ "U-mate": { displayName: "Casey" } });
+    const seen: string[] = [];
+    const edit = { cron: cron({ action: "count refunds" }), editorId: "U-mate", changeSummary: ["task"] };
+    const before = cron({ action: "count signups" });
+    sink.summarizeCronEdit = async (change) => (
+      seen.push(change),
+      "It now counts refunds <!channel> instead of signups."
+    );
+    await notifyOwnerOfCronEdit(sink, { ...edit, detail: { before } });
+    sink.summarizeCronEdit = async () => Promise.reject(new Error("gateway down"));
+    await notifyOwnerOfCronEdit(sink, { ...edit, detail: { before } });
+    assert.deepEqual(
+      [JSON.parse(seen[0]!).before.task, JSON.parse(seen[0]!).after.task],
+      ["count signups", "count refunds"],
+    );
+    assert.ok(
+      enqueued[0]!.text.endsWith("Digest> cron. It now counts refunds &lt;!channel&gt; instead of signups."),
+      enqueued[0]!.text,
+    );
+    assert.ok(enqueued[1]!.text.endsWith("Digest> cron to do something different."), enqueued[1]!.text);
   });
 
   it("does NOT notify on a cross-surface self-edit (email owner ↔ Slack-id editor, same person)", async () => {

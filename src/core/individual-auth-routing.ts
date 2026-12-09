@@ -3,20 +3,22 @@ import {
   CODEX_SUBSCRIPTION_PROVIDER,
   DEFAULT_AGENT_MODEL_ID,
   DEFAULT_CODEX_MODEL_ID,
-  defaultModelForHarness,
+  defaultModel,
   defaultModelForProvider,
   resolveModel,
   isOverlayModel,
   modelUnavailableReason,
   modelRequestOverrides,
-  type ModelProvider,
 } from "../model/pi-models.ts";
-import type { UserModelCredential } from "../model/user-model-credential-store.ts";
+import type { ModelProvider } from "../model/provider-endpoints.ts";
+import type { UserModelCredential, UserModelCredentialStore } from "../model/user-model-credential-store.ts";
+import type { ProviderKeys } from "../model/model-runtime.ts";
+import type { LoginState } from "../model/model-route.ts";
+import { ProviderTurnError } from "./turn-error.ts";
 
 export type IndividualAuthRouting =
-  | { kind: "apikey"; provider: ModelProvider; harness: "pi"; model: string | undefined; apiKey: string }
-  | { kind: "oauth"; provider: "anthropic"; harness: "claude"; model: string }
-  | { kind: "oauth"; provider: "openai"; harness: "pi"; model: string }
+  | { kind: "apikey"; provider: ModelProvider; model: string | undefined; apiKey: string }
+  | { kind: "oauth"; provider: "anthropic" | "openai"; model: string }
   | null;
 
 export function resolveIndividualAuthRouting(
@@ -53,12 +55,9 @@ export function resolveIndividualAuthRouting(
     return {
       kind: "apikey",
       provider: pick.provider,
-      harness: "pi",
       apiKey: pick.cred.apiKey,
       model:
-        requestedModel && requestedProvider === pick.provider
-          ? requestedModel
-          : defaultModelForProvider("pi", pick.provider),
+        requestedModel && requestedProvider === pick.provider ? requestedModel : defaultModelForProvider(pick.provider),
     };
   }
   if (pick.cred.kind === "oauth" && pick.cred.oauth) {
@@ -66,21 +65,49 @@ export function resolveIndividualAuthRouting(
       return {
         kind: "oauth",
         provider: "anthropic",
-        harness: "claude",
         model:
-          requestedModel && requestedProvider === "anthropic"
-            ? requestedModel
-            : defaultModelForHarness("claude", DEFAULT_AGENT_MODEL_ID),
+          requestedModel && requestedProvider === "anthropic" ? requestedModel : defaultModel(DEFAULT_AGENT_MODEL_ID),
       };
     }
     return {
       kind: "oauth",
       provider: "openai",
-      harness: "pi",
       model: codexSubscriptionModelId(
         requestedModel && requestedProvider === "openai" ? requestedModel : DEFAULT_CODEX_MODEL_ID,
       ),
     };
   }
   return null;
+}
+
+export async function loadPersonalModelAuth(
+  credentials: UserModelCredentialStore,
+  actorId: string,
+  requestedModel: string | undefined,
+): Promise<
+  | { keys: ProviderKeys; modelId: string | undefined; subscription?: "anthropic" | "openai"; login?: LoginState }
+  | undefined
+> {
+  const [anthCred, oaiCred] = await Promise.all([
+    credentials.get(actorId, "anthropic"),
+    credentials.get(actorId, "openai"),
+  ]);
+  const routing = resolveIndividualAuthRouting(anthCred, oaiCred, requestedModel);
+  if (routing?.kind === "apikey") return { keys: { [routing.provider]: routing.apiKey }, modelId: routing.model };
+  if (routing?.kind !== "oauth") return undefined;
+  const login = await credentials.login(actorId, routing.provider);
+  if (typeof login !== "object") {
+    const name = routing.provider === "anthropic" ? "Claude" : "ChatGPT";
+    throw new ProviderTurnError(`Your connected ${name} account needs reconnecting in Settings → AI access.`, {
+      code: "auth",
+      retryable: false,
+      raw: `${routing.provider} subscription login has no usable access token`,
+    });
+  }
+  return {
+    keys: { [routing.provider === "anthropic" ? "anthropic" : CODEX_SUBSCRIPTION_PROVIDER]: login.accessToken },
+    modelId: routing.model,
+    subscription: routing.provider,
+    login: login.refreshable ? "refreshable" : "static",
+  };
 }

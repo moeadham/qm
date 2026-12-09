@@ -1,9 +1,17 @@
-import { test } from "node:test";
+import { testTenant } from "./support/test-tenant.ts";
+import { mock, test } from "node:test";
 import assert from "node:assert/strict";
-import { brokerCredentialCall, type BrokerFetch } from "../src/api/credential-broker.ts";
+import { once } from "node:events";
+import { createServer as createNetServer, type AddressInfo } from "node:net";
+import { brokerCredentialCall, realBrokerFetch, type BrokerFetch } from "../src/api/credential-broker.ts";
+import { brokerConnectorCall } from "../src/api/connector-broker.ts";
 import type { CapabilityClaims } from "../src/auth/capability-token.ts";
 import type { DecryptedServiceCredential, ServiceCredentialReader } from "../src/credentials/keychain.ts";
-import { createCredentialUsageSink } from "../src/admin/credential-usage-sink.ts";
+import { createPostgresCredentialUsageSink } from "../src/admin/postgres-credential-usage-sink.ts";
+import { testDatabaseUrl } from "./support/test-database.ts";
+
+import { installPrincipalLinks } from "../src/directory/person.ts";
+import { personalScope } from "../src/types.ts";
 
 const SECRET = "super-secret-bearer";
 
@@ -22,7 +30,8 @@ function reader(rec: Partial<DecryptedServiceCredential> & { slug: string }): Se
 
 const claims = (credentials: string[]): CapabilityClaims => ({
   actorId: "U1",
-  scopeId: "personal:U1",
+  scopeId: personalScope("U1"),
+  audienceScopeId: personalScope("U1"),
   aud: "credential-broker",
   credentials,
   exp: Date.now() + 60_000,
@@ -46,24 +55,26 @@ function captureFetch(): {
 }
 
 const base = (over: Partial<Parameters<typeof brokerCredentialCall>[0]> = {}) => ({
+  tenant: testTenant,
   claims: claims(["x-firehose"]),
   body: { credential: "x-firehose", method: "GET", url: "https://api.x.com/2/tweets/search/recent?query=ai" },
   orgScopeId: "org:default-org",
   reader: reader({ slug: "x-firehose", allowedMethods: ["GET"], allowedPathPrefixes: ["/2/tweets/search/"] }),
   fetchImpl: captureFetch().fetch,
+  appBorrows: async () => true,
   ...over,
 });
 
 test("happy path: injects the secret as Bearer, never exposes it in the result", async () => {
   const cap = captureFetch();
-  const usage = createCredentialUsageSink();
+  const usage = createPostgresCredentialUsageSink(testDatabaseUrl());
   const r = await brokerCredentialCall(base({ fetchImpl: cap.fetch, usage }));
   assert.equal(r.status, 200);
   assert.deepEqual(r.json, { status: 200, contentType: "application/json", body: '{"ok":true}' });
   assert.doesNotMatch(JSON.stringify(r.json), new RegExp(SECRET));
   assert.equal(cap.calls.length, 1);
   assert.equal(cap.calls[0]!.headers["Authorization"], `Bearer ${SECRET}`);
-  const used = await usage.list({ slug: "x-firehose" });
+  const used = await usage.list(testTenant, { slug: "x-firehose" });
   assert.equal(used.length, 1);
   assert.equal(used[0]!.host, "api.x.com");
   assert.equal(used[0]!.status, "ok");
@@ -222,13 +233,13 @@ test("WHAT path allowlist: an out-of-allowlist path is refused", async () => {
 test("WHAT path allowlist: percent-encoded parent traversal never escapes the prefix", async () => {
   const mk = () => reader({ slug: "x-firehose", allowedPathPrefixes: ["/2/tweets/search"] });
   const evil = [
-    "https://api.x.com/2/tweets/search/../secrets", // literal
-    "https://api.x.com/2/tweets/search/..%2fsecrets", // encoded slash
-    "https://api.x.com/2/tweets/search/%2e%2e/secrets", // encoded dots (URL-normalized out of prefix)
-    "https://api.x.com/2/tweets/search/%2e%2e%2fsecrets", // fully encoded
-    "https://api.x.com/2/tweets/search/%252e%252e%252fsecrets", // double-encoded
-    "https://api.x.com/2/tweets/search/..%5csecrets", // encoded backslash
-    "https://api.x.com/2/tweets/search/%zz", // undecodable
+    "https://api.x.com/2/tweets/search/../secrets",
+    "https://api.x.com/2/tweets/search/..%2fsecrets",
+    "https://api.x.com/2/tweets/search/%2e%2e/secrets",
+    "https://api.x.com/2/tweets/search/%2e%2e%2fsecrets",
+    "https://api.x.com/2/tweets/search/%252e%252e%252fsecrets",
+    "https://api.x.com/2/tweets/search/..%5csecrets",
+    "https://api.x.com/2/tweets/search/%zz",
   ];
   for (const url of evil) {
     const cap = captureFetch();
@@ -239,7 +250,6 @@ test("WHAT path allowlist: percent-encoded parent traversal never escapes the pr
     assert.match(JSON.stringify(r.json), /path_not_allowed/, url);
     assert.equal(cap.calls.length, 0, `no upstream fetch for ${url}`);
   }
-  // benign lookalikes still pass: dots inside a segment are not dot segments
   const cap = captureFetch();
   const ok = await brokerCredentialCall(
     base({
@@ -298,7 +308,7 @@ test("a custom injection header + scheme is honored", async () => {
 });
 
 test("an upstream fetch error is reported generically (never leaks the URL/headers) + recorded", async () => {
-  const usage = createCredentialUsageSink();
+  const usage = createPostgresCredentialUsageSink(testDatabaseUrl());
   const r = await brokerCredentialCall(
     base({
       usage,
@@ -310,7 +320,7 @@ test("an upstream fetch error is reported generically (never leaks the URL/heade
   assert.equal(r.status, 502);
   assert.match(JSON.stringify(r.json), /upstream_unreachable/);
   assert.doesNotMatch(JSON.stringify(r.json), new RegExp(SECRET));
-  assert.equal((await usage.list({ slug: "x-firehose" }))[0]!.status, "error");
+  assert.equal((await usage.list(testTenant, { slug: "x-firehose" }))[0]!.status, "error");
 });
 
 test("a missing slug or url is a 400 bad_request", async () => {
@@ -321,25 +331,41 @@ test("a missing slug or url is a 400 bad_request", async () => {
   assert.equal((await brokerCredentialCall(base({ body: { credential: "x-firehose" } }))).status, 400);
 });
 
-test("actor attestation is opt-in and taken from capability claims", async () => {
+test("actor attestation is opt-in and taken from capability claims", async (t) => {
+  installPrincipalLinks({
+    canonical: () => undefined,
+    aliases: (id) => (id === "actor-42" ? ["provider:stable-7"] : []),
+    userId: () => undefined,
+    claim: () => {},
+  });
+  t.after(() => installPrincipalLinks(null));
   for (const actor of [undefined, false, true]) {
     const cap = captureFetch();
     const result = await brokerCredentialCall(
       base({
-        claims: { ...claims(["x-firehose"]), actorId: "actor-42" },
+        claims: {
+          ...claims(["x-firehose"]),
+          actorId: "actor-42",
+          scopeId: personalScope("actor-42"),
+          audienceScopeId: personalScope("actor-42"),
+        },
         reader: reader({ slug: "x-firehose", injection: actor === undefined ? {} : { actor } }),
         fetchImpl: cap.fetch,
       }),
     );
     assert.equal(result.status, 200);
     assert.equal(cap.calls[0]!.headers["x-qm-actor"], actor ? "actor-42" : undefined);
+    assert.equal(
+      cap.calls[0]!.headers["x-qm-actor-aliases"],
+      actor ? JSON.stringify(["provider:stable-7"]) : undefined,
+    );
     assert.equal(cap.calls[0]!.headers.Authorization, `Bearer ${SECRET}`);
   }
 });
 
 test("callers cannot supply an actor header even when attestation is disabled", async () => {
   for (const actor of [false, true]) {
-    for (const key of ["x-qm-actor", "X-QM-Actor"]) {
+    for (const key of ["x-qm-actor", "X-QM-Actor", "x-qm-actor-aliases", "X-QM-Actor-Aliases"]) {
       const cap = captureFetch();
       const result = await brokerCredentialCall(
         base({
@@ -349,7 +375,7 @@ test("callers cannot supply an actor header even when attestation is disabled", 
         }),
       );
       assert.equal(result.status, 400);
-      assert.deepEqual(result.json, { error: "reserved_header", message: "x-qm-actor is set only by the broker" });
+      assert.deepEqual(result.json, { error: "reserved_header", message: "actor headers are set only by the broker" });
       assert.equal(cap.calls.length, 0);
     }
   }
@@ -367,8 +393,17 @@ test("actor attestation fails closed for malformed identities and injection conf
     );
     assert.equal(result.status, 403);
     assert.equal(cap.calls.length, 0);
+    const denial = result.json as { error: string; message: string };
+    assert.equal(denial.error, "invalid_actor");
+    assert.match(denial.message, /1 to 256 visible ASCII characters with POST \/v1\/admin\/principal-links/);
   }
-  for (const injection of [{ actor: "yes" }, { header: "X-QM-Actor" }, { scheme: "Bearer\n" }]) {
+  for (const injection of [
+    { actor: "yes" },
+    { header: "X-QM-Actor" },
+    { header: "X-QM-Actor-Aliases" },
+    { headers: { "x-qm-actor-aliases": "[]" } },
+    { scheme: "Bearer\n" },
+  ]) {
     const cap = captureFetch();
     const result = await brokerCredentialCall(
       base({
@@ -385,22 +420,26 @@ test("actor-attested credentials require exact host while legacy subdomain match
   for (const actor of [false, true]) {
     const cap = captureFetch();
     const result = await brokerCredentialCall({
+      tenant: testTenant,
       claims: claims(["relay"]),
       body: { credential: "relay", url: "https://child.example.test/read" },
       orgScopeId: "org:default-org",
       reader: reader({ slug: "relay", host: "example.test", injection: { actor } }),
       fetchImpl: cap.fetch,
+      appBorrows: async () => true,
     });
     assert.equal(result.status, actor ? 403 : 200);
     assert.equal(cap.calls.length, actor ? 0 : 1);
   }
   const cap = captureFetch();
   const result = await brokerCredentialCall({
+    tenant: testTenant,
     claims: claims(["relay"]),
     body: { credential: "relay", url: "https://example.test/read" },
     orgScopeId: "org:default-org",
     reader: reader({ slug: "relay", host: "example.test", injection: { actor: true } }),
     fetchImpl: cap.fetch,
+    appBorrows: async () => true,
   });
   assert.equal(result.status, 200);
   assert.equal(cap.calls[0]!.headers["x-qm-actor"], "U1");
@@ -409,14 +448,122 @@ test("actor-attested credentials require exact host while legacy subdomain match
 test("actor attestation rejects alternate ports before sending credentials", async () => {
   const cap = captureFetch();
   const result = await brokerCredentialCall({
+    tenant: testTenant,
     claims: claims(["relay"]),
     body: { credential: "relay", url: "https://example.test:8443/read" },
     orgScopeId: "org:default-org",
     reader: reader({ slug: "relay", host: "example.test", injection: { actor: true } }),
     fetchImpl: cap.fetch,
+    appBorrows: async () => true,
   });
   assert.equal(result.status, 403);
   assert.equal(cap.calls.length, 0);
+});
+
+test("an actor-attested credential answers only to its person in their own private conversation", async () => {
+  const call = async (audienceScopeId: string, extra: Partial<CapabilityClaims> = {}) => {
+    const cap = captureFetch();
+    const result = await brokerCredentialCall(
+      base({
+        claims: { ...claims(["x-firehose"]), audienceScopeId, ...extra },
+        reader: reader({ slug: "x-firehose", injection: { actor: true } }),
+        fetchImpl: cap.fetch,
+      }),
+    );
+    return { result, calls: cap.calls };
+  };
+  const refused: Array<[string, Partial<CapabilityClaims>]> = [
+    ...["channel:C1", "group:G1", "team:T1", "org:default-org", personalScope("U2")].map(
+      (audienceScopeId): [string, Partial<CapabilityClaims>] => [audienceScopeId, {}],
+    ),
+    [personalScope("system:ambient:default-org"), { actorId: "system:ambient:default-org" }],
+  ];
+  for (const [audienceScopeId, extra] of refused) {
+    const { result, calls } = await call(audienceScopeId, extra);
+    assert.equal(result.status, 403, audienceScopeId);
+    assert.equal((result.json as { error: string }).error, "private_only");
+    assert.equal(calls.length, 0, "nothing reaches the upstream");
+  }
+  const own = await call(personalScope("U1"));
+  assert.equal(own.result.status, 200);
+  assert.equal(own.calls[0]!.headers["x-qm-actor"], "U1");
+  const published = {
+    ...claims(["x-firehose"]),
+    actorId: "publisher",
+    scopeId: personalScope("publisher"),
+    deployment: "dpl-1",
+  };
+  delete published.audienceScopeId;
+  const appCalls = captureFetch();
+  const app = await brokerCredentialCall(
+    base({
+      claims: published,
+      reader: reader({ slug: "x-firehose", injection: { actor: true } }),
+      fetchImpl: appCalls.fetch,
+    }),
+  );
+  assert.equal(app.status, 200, "a published app's token attests its publisher");
+  assert.equal(appCalls.calls[0]!.headers["x-qm-actor"], "publisher");
+  const unaddressed = claims(["x-firehose"]);
+  delete unaddressed.audienceScopeId;
+  const silent = captureFetch();
+  const unread = await brokerCredentialCall(
+    base({
+      claims: unaddressed,
+      reader: reader({ slug: "x-firehose", injection: { actor: true } }),
+      fetchImpl: silent.fetch,
+    }),
+  );
+  assert.equal((unread.json as { error: string }).error, "private_only", "a token with no audience never attests");
+  assert.equal(silent.calls.length, 0);
+  const unattested = captureFetch();
+  const plain = await brokerCredentialCall(
+    base({ claims: { ...claims(["x-firehose"]), audienceScopeId: "channel:C1" }, fetchImpl: unattested.fetch }),
+  );
+  assert.equal(plain.status, 200);
+  assert.equal(unattested.calls[0]!.headers["x-qm-actor"], undefined);
+});
+
+test("an actor-attested credential set to any audience serves the person who asked in shared conversations", async () => {
+  const call = async (injection: object, extra: Partial<CapabilityClaims>) => {
+    const cap = captureFetch();
+    const result = await brokerCredentialCall(
+      base({
+        claims: { ...claims(["x-firehose"]), ...extra, audienceScopeId: extra.scopeId },
+        reader: reader({ slug: "x-firehose", injection }),
+        fetchImpl: cap.fetch,
+      }),
+    );
+    return {
+      status: result.status,
+      error: (result.json as { error?: string }).error,
+      actor: cap.calls[0]?.headers["x-qm-actor"],
+    };
+  };
+  const any = { actor: true, audience: "any" };
+  assert.deepEqual(await call(any, { scopeId: "channel:C1", actAsActor: true }), {
+    status: 200,
+    error: undefined,
+    actor: "U1",
+  });
+  assert.deepEqual(await call(any, { scopeId: "group:G1", actAsActor: true }), {
+    status: 200,
+    error: undefined,
+    actor: "U1",
+  });
+  for (const extra of [
+    { scopeId: "channel:C1" },
+    { scopeId: "channel:C1", actAsActor: false },
+    { scopeId: "channel:C1", actorId: "system:channel:C1", actAsActor: true },
+  ])
+    assert.deepEqual(await call(any, extra), { status: 403, error: "private_only", actor: undefined });
+  assert.deepEqual(await call({ actor: true }, { scopeId: "channel:C1", actAsActor: true }), {
+    status: 403,
+    error: "private_only",
+    actor: undefined,
+  });
+  for (const injection of [{ audience: "any" }, { actor: true, audience: "everywhere" }])
+    assert.equal((await call(injection, { scopeId: "channel:C1", actAsActor: true })).status, 503);
 });
 
 test("a deployment token is refused when the credential is switched off for published apps, and audited with the app id when it is on", async () => {
@@ -445,11 +592,23 @@ test("a deployment token is refused when the credential is switched off for publ
   );
   assert.equal(on.status, 200);
   assert.equal(cap.calls.length, 1);
+  const outgrown = await brokerCredentialCall(
+    base({
+      claims: asApp,
+      reader: reader({ slug: "x-firehose", deployments: true, allowedPathPrefixes: ["/2/tweets/search/"] }),
+      fetchImpl: cap.fetch,
+      audit,
+      appBorrows: async (deployment, slug) => !(deployment === "dpl-1" && slug === "x-firehose"),
+    }),
+  );
+  assert.equal(outgrown.status, 403);
+  assert.equal(cap.calls.length, 1, "an app whose audience outgrew the grant fetches nothing");
   assert.deepEqual(
     audits.map((e) => [e.action, e.detail]),
     [
       ["credential.broker.denied", "not_available_to_deployments"],
       ["credential.broker.use", "deployment:dpl-1"],
+      ["credential.broker.denied", "not_granted_to_app_audience"],
     ],
   );
   const agent = await brokerCredentialCall(
@@ -475,10 +634,11 @@ test("generic credential broker cannot bypass Composio identity binding", async 
   assert.equal(cap.calls.length, 0);
 });
 
-test("a daily cap admits that many outbound calls per UTC day, then refuses with 429 without calling out", async () => {
+test("a daily cap admits that many outbound calls per UTC day, then refuses with 429 without calling out", async (t) => {
   const cap = captureFetch();
-  let clock = Date.UTC(2026, 9, 16, 23, 0);
-  const usage = createCredentialUsageSink(() => clock);
+  mock.timers.enable({ apis: ["Date"], now: Date.UTC(2026, 9, 16, 23, 0) });
+  t.after(() => mock.timers.reset());
+  const usage = createPostgresCredentialUsageSink(testDatabaseUrl());
   const capped = base({
     fetchImpl: cap.fetch,
     usage,
@@ -495,7 +655,7 @@ test("a daily cap admits that many outbound calls per UTC day, then refuses with
   assert.equal((refused.json as { error: string }).error, "daily_cap_reached");
   assert.equal(cap.calls.length, 2);
 
-  clock = Date.UTC(2026, 9, 17, 0, 1);
+  mock.timers.setTime(Date.UTC(2026, 9, 17, 0, 1));
   assert.equal((await brokerCredentialCall(capped)).status, 200);
   assert.equal(cap.calls.length, 3);
 });
@@ -503,4 +663,90 @@ test("a daily cap admits that many outbound calls per UTC day, then refuses with
 test("a capped credential refuses closed when no usage ledger can count its calls", async () => {
   const capped = { reader: reader({ slug: "x-firehose", allowedPathPrefixes: ["/2/"], maxRequestsPerDay: 3 }) };
   assert.equal((await brokerCredentialCall(base(capped))).status, 503);
+});
+
+test("realBrokerFetch uses publicFetch and refuses private addresses before connecting", async (t) => {
+  let tcpHits = 0;
+  const sock = createNetServer((s) => {
+    tcpHits++;
+    s.destroy();
+  });
+  sock.listen(0, "127.0.0.1");
+  await once(sock, "listening");
+  t.after(() => sock.close());
+  const port = (sock.address() as AddressInfo).port;
+  for (const host of ["127.0.0.1", "localhost"]) {
+    const res = await brokerCredentialCall(
+      base({
+        reader: reader({ slug: "x-firehose", host, allowedPathPrefixes: ["/"] }),
+        body: { credential: "x-firehose", method: "GET", url: `https://${host}:${port}/secret` },
+        fetchImpl: realBrokerFetch,
+      }),
+    );
+    assert.equal(res.status, 403, host);
+    assert.equal((res.json as { error: string }).error, "host_not_allowed");
+    assert.match((res.json as { message: string }).message, /PRIVATE_NETWORK_ALLOWED_ORIGINS/);
+  }
+  const conn = await brokerConnectorCall({
+    claims: { ...claims([]), deployment: "d1" },
+    body: { connector: "localhost", method: "GET", url: "https://localhost/v1/data" },
+    loadApp: async () => ({
+      id: "d1",
+      createdBy: "U1",
+      ownerScopeId: personalScope("U1"),
+      connectors: ["localhost"],
+    }),
+    tokens: { connectorAccessToken: async () => "tok" } as never,
+    fetchImpl: realBrokerFetch,
+  });
+  assert.equal(conn.status, 403);
+  assert.equal((conn.json as { error: string }).error, "host_not_allowed");
+  assert.equal(tcpHits, 0);
+  const withUserinfo = new URL("https://api.x.com/2/tweets/search/recent");
+  withUserinfo.username = "u";
+  withUserinfo.password = "p";
+  const userinfo = await brokerCredentialCall(
+    base({
+      body: { credential: "x-firehose", method: "GET", url: withUserinfo.toString() },
+      fetchImpl: captureFetch().fetch,
+    }),
+  );
+  assert.equal(userinfo.status, 403);
+  assert.equal((userinfo.json as { error: string }).error, "scheme_not_allowed");
+  const multiline = ["val1", "val2", ""].join("\n");
+  const audited: string[] = [];
+  const badSecret = await brokerCredentialCall(
+    base({
+      reader: reader({
+        slug: "x-firehose",
+        secret: multiline,
+        injection: { header: "X-Api-Key", scheme: "" },
+        allowedPathPrefixes: ["/2/"],
+      }),
+      fetchImpl: realBrokerFetch,
+      audit: (e) => audited.push(e.detail ?? ""),
+    }),
+  );
+  assert.equal(badSecret.status, 502);
+  assert.equal(audited.length, 1);
+  assert.match(audited[0]!, /redacted/);
+  assert.doesNotMatch(audited[0]!, /val1|val2/);
+  const connAudited: string[] = [];
+  const badConn = await brokerConnectorCall({
+    claims: { ...claims([]), deployment: "d1" },
+    body: { connector: "api.example.com", method: "GET", url: "https://api.example.com/v1/data" },
+    loadApp: async () => ({
+      id: "d1",
+      createdBy: "U1",
+      ownerScopeId: personalScope("U1"),
+      connectors: ["api.example.com"],
+    }),
+    tokens: { connectorAccessToken: async () => "conn-part1\nconn-part2\n" } as never,
+    fetchImpl: realBrokerFetch,
+    audit: (e) => connAudited.push(e.detail ?? ""),
+  });
+  assert.equal(badConn.status, 502);
+  assert.equal(connAudited.length, 1);
+  assert.match(connAudited[0]!, /redacted/);
+  assert.doesNotMatch(connAudited[0]!, /conn-part1|conn-part2/);
 });

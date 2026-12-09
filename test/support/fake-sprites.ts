@@ -23,6 +23,7 @@ export interface SpritesCall {
   method: string;
   path: string;
   script?: string;
+  token?: string;
 }
 
 export interface InjectedFailure {
@@ -44,13 +45,15 @@ export interface FakeSprites {
   wedge(name: string, clearedBy?: "restart" | "restore" | "replace"): void;
   failNext(status: number, opts?: InjectedFailure): void;
   refuseRestart(name: string): void;
-  unhealthy(name: string, reason: string): void;
+  unhealthy(name: string, reason: string, clearedBy?: "restore" | "replace"): void;
+  failRestore(name: string, reason: string): void;
+  platformCheckpoint(name: string): void;
+  failCheckpoints(name: string, reason?: string): void;
   health(name: string, status: string, reason: string): void;
   refuseDelete(status?: number): void;
   rateLimitCreate(retryAfterSeconds: number): void;
   breakPolicyReadback(name: string): void;
   repairPolicyReadback(name: string): void;
-  setPressure(name: string, p: { full10: number; full60: number; load1: number }): void;
   restarts(): string[];
   reset(): void;
   cleanup(): void;
@@ -174,14 +177,16 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
   const sprites = new Map<string, { home: string }>();
   const policies = new Map<string, NetworkRule[]>();
   const resources = new Map<string, { limitMB: number }>();
-  const checkpoints = new Map<string, Array<{ id: string; createTime: string; dir: string }>>();
+  const checkpoints = new Map<string, Array<{ id: string; createTime: string; dir: string; comment?: string }>>();
+  const restoreFailure = new Map<string, string>();
   const execScripts: string[] = [];
   const calls: SpritesCall[] = [];
   const gateway502 = new Set<string>();
   const wedged = new Map<string, "restart" | "restore" | "replace">();
   const stallAfterRun = new Set<string>();
   const refusedRestart = new Set<string>();
-  const unhealthy = new Map<string, string>();
+  const unhealthy = new Map<string, { reason: string; clearedBy: "restore" | "replace" }>();
+  const checkpointFailure = new Map<string, string>();
   const health = new Map<string, { status: string; reason: string }>();
   const brokenReadback = new Set<string>();
   const restarts: string[] = [];
@@ -219,8 +224,6 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
         .replace(/\btimeout \d+ /g, "")
         .replace(/\bsha256sum -c --status\b/g, "shasum -a 256 -c --status")
         .replace(/\bmv -Tf\b/g, process.platform === "darwin" ? "mv -fh" : "mv -Tf")
-        .replace(/\/proc\/pressure\/io/g, `${home}/.proc-pressure-io`)
-        .replace(/\/proc\/loadavg/g, `${home}/.proc-loadavg`)
         .replace(/\/usr\/local/g, `${home}/.usr-local`)
         .replace(/\/home\/sprite/g, home)
         .replace(remapPath, (m) => (m.startsWith(home) ? m : `${home}/tmp/`))
@@ -267,6 +270,8 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
     for (const cp of checkpoints.get(name) ?? []) rmSync(cp.dir, { recursive: true, force: true });
     sprites.delete(name);
     wedged.delete(name);
+    unhealthy.delete(name);
+    health.delete(name);
     policies.delete(name);
     resources.delete(name);
     checkpoints.delete(name);
@@ -290,7 +295,8 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
 
   const fetchImpl = async (url: URL, init?: RequestInit): Promise<Response> => {
     const method = init?.method ?? "GET";
-    calls.push({ method, path: url.pathname + url.search });
+    const token = new Headers(init?.headers).get("authorization")?.replace(/^Bearer /, "");
+    calls.push({ method, path: url.pathname + url.search, ...(token ? { token } : {}) });
     const at = injected.findIndex((f) => !f.match || f.match({ method, path: url.pathname }));
     if (at >= 0) {
       const [next] = injected.splice(at, 1);
@@ -336,7 +342,7 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
     }
     if (!sprites.has(name)) return notFound("sprite");
     if (sub === "check") {
-      const reason = unhealthy.get(name);
+      const reason = unhealthy.get(name)?.reason;
       return Response.json({
         sprite_name: name,
         sprite_id: `id-${name}`,
@@ -373,14 +379,15 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
       return new Response(null, { status: 204 });
     }
     if (sub === "checkpoint" && method === "POST") {
+      const failure = checkpointFailure.get(name);
+      if (failure) return ndjson([{ type: "error", error: failure }]);
       const body = JSON.parse(toBuf(init?.body).toString() || "{}") as { comment?: string };
       const id = `v${++checkpointSeq}`;
       const dir = join(root, ".checkpoints", name, id);
       cpSync(ensureDir(name), dir, { recursive: true });
       const list = checkpoints.get(name) ?? [];
-      list.push({ id, createTime: new Date(Date.now() + list.length).toISOString(), dir });
+      list.push({ id, createTime: new Date(Date.now() + list.length).toISOString(), dir, comment: body.comment });
       checkpoints.set(name, list);
-      void body;
       return ndjson([
         { type: "info", data: `checkpoint ${id}` },
         { type: "complete", data: id },
@@ -389,19 +396,21 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
     if (sub === "checkpoints" && method === "GET") {
       return Response.json([
         { id: "Current", create_time: new Date().toISOString() },
-        ...(checkpoints.get(name) ?? []).map((c) => ({ id: c.id, create_time: c.createTime, comment: "qm turn end" })),
+        ...(checkpoints.get(name) ?? []).map((c) => ({ id: c.id, create_time: c.createTime, comment: c.comment })),
       ]);
     }
     const restore = /^checkpoints\/([^/]+)\/restore$/.exec(sub);
     if (restore && method === "POST") {
       const cp = (checkpoints.get(name) ?? []).find((c) => c.id === decodeURIComponent(restore[1]!));
       if (!cp) return notFound("checkpoint");
+      const failure = restoreFailure.get(name);
+      if (failure) return ndjson([{ type: "error", error: failure }]);
       const home = ensureDir(name);
       rmSync(home, { recursive: true, force: true });
       cpSync(cp.dir, home, { recursive: true });
       gateway502.delete(name);
       if (wedged.get(name) !== "replace") wedged.delete(name);
-      unhealthy.delete(name);
+      if (unhealthy.get(name)?.clearedBy === "restore") unhealthy.delete(name);
       return ndjson([
         { type: "info", data: `restoring ${cp.id}` },
         { type: "complete", data: cp.id },
@@ -481,8 +490,23 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
     health: (name, status, reason) => {
       health.set(name, { status, reason });
     },
-    unhealthy: (name, reason) => {
-      unhealthy.set(name, reason);
+    unhealthy: (name, reason, clearedBy = "replace") => {
+      unhealthy.set(name, { reason, clearedBy });
+    },
+    failRestore: (name, reason) => {
+      restoreFailure.set(name, reason);
+    },
+    platformCheckpoint: (name) => {
+      const list = checkpoints.get(name) ?? [];
+      const id = `v${++checkpointSeq}`;
+      const dir = join(root, ".checkpoints", name, id);
+      cpSync(ensureDir(name), dir, { recursive: true });
+      list.push({ id, createTime: new Date(Date.now() + list.length).toISOString(), dir, comment: "pre-restore" });
+      checkpoints.set(name, list);
+    },
+    failCheckpoints: (name, reason) => {
+      if (reason) checkpointFailure.set(name, reason);
+      else checkpointFailure.delete(name);
     },
     refuseDelete: (status) => {
       refuseDeleteStatus = status;
@@ -496,14 +520,6 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
     repairPolicyReadback: (name) => {
       brokenReadback.delete(name);
     },
-    setPressure: (name, p) => {
-      const home = ensureDir(name);
-      writeFileSync(
-        join(home, ".proc-pressure-io"),
-        `some avg10=${p.full10} avg60=${p.full60} avg300=0.00 total=0\nfull avg10=${p.full10} avg60=${p.full60} avg300=0.00 total=0\n`,
-      );
-      writeFileSync(join(home, ".proc-loadavg"), `${p.load1} 0.00 0.00 1/100 1\n`);
-    },
     restarts: () => [...restarts],
     reset: () => {
       for (const name of Array.from(sprites.keys())) deleteSprite(name);
@@ -514,6 +530,7 @@ export function installFakeSprites(origin = `https://fake-sprites-${++nextOrigin
       wedged.clear();
       refusedRestart.clear();
       unhealthy.clear();
+      restoreFailure.clear();
       health.clear();
       brokenReadback.clear();
       restarts.length = 0;

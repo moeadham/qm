@@ -1,5 +1,6 @@
-import { buildContextWindow, type RecentMessage } from "../surfaces/conversation.ts";
-import type { SurfaceContextRequest } from "../types.ts";
+import { buildContextWindow, type ContextSourceMessage } from "../surfaces/context-window.ts";
+import { resolveMentions } from "../slack/mrkdwn.ts";
+import type { SurfaceContextRequest } from "../reach/reach.ts";
 import { errMessage } from "../util/errors.ts";
 import {
   discordDisplayName,
@@ -11,6 +12,7 @@ import {
 } from "./api.ts";
 import type { DiscordCoreClient } from "./core.ts";
 import { receiveDiscordFiles } from "./files.ts";
+import { snowflakeTime } from "./snowflake.ts";
 
 const PAGE = 100;
 const SCAN_PAGES_FOR_MATCH = 3;
@@ -47,20 +49,12 @@ export function createDiscordContextFulfiller(deps: {
       candidates.slice(0, 1),
       (bytes) => core.stageBlob(bytes),
       discordDisplayName(message.author),
+      channelId,
       deps.fetchImpl,
     );
     const got = attachments[0];
     if (!got) return { error: issues[0] ?? "I couldn't read that file" };
-    return {
-      messages: [],
-      file: {
-        blobId: got.blobId,
-        name: got.name,
-        mimetype: got.mimetype,
-        sizeBytes: got.sizeBytes,
-        ...(got.author ? { author: got.author } : {}),
-      },
-    };
+    return { messages: [], attachments: [got] };
   }
 
   return async (request) => {
@@ -91,23 +85,27 @@ export function createDiscordContextFulfiller(deps: {
       const before = typeof q.before === "string" && q.before ? q.before : undefined;
       const { raw, hasMore } = await readHistory(channelId, before, match || count > PAGE ? SCAN_PAGES_FOR_MATCH : 1);
       const nameById = new Map<string, string>();
-      const shaped: RecentMessage[] = raw
+      const shaped: ContextSourceMessage[] = raw
         .filter((m) => isConversationMessage(m) && (messageText(m).trim() || messageAttachments(m).length))
         .map((m) => {
           nameById.set(m.author.id, discordDisplayName(m.author));
           return {
             ts: m.id,
             name: discordDisplayName(m.author),
-            authorId: m.author.id,
             text: messageText(m),
             parentTs: channelId,
             ...(messageAttachments(m).length ? { files: messageAttachments(m).map((a) => a.filename) } : {}),
-            ...(m.author.bot ? { isBot: true } : {}),
             ...(m.author.id === deps.selfId ? { isSelf: true } : {}),
           };
         });
       return await post(
-        buildContextWindow(shaped, { count, ...(match ? { match } : {}), scanHasMore: hasMore, nameById }),
+        buildContextWindow(shaped, {
+          count,
+          ...(match ? { match } : {}),
+          scanHasMore: hasMore,
+          renderText: (text) => resolveMentions(text, nameById),
+          timeOf: snowflakeTime,
+        }),
       );
     } catch (error) {
       return await post({ error: `Discord read failed: ${errMessage(error)}` });

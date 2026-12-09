@@ -62,7 +62,7 @@ export function parseMessageEvent(event: unknown): SlackMessageEvent {
     user: str(e.user),
     username: str(e.username),
     bot_id: str(e.bot_id),
-    bot_profile: botProfile ? { name: str(botProfile.name) } : undefined,
+    bot_profile: botProfile ? { ...botProfile, name: str(botProfile.name) } : undefined,
     client_msg_id: str(e.client_msg_id),
     text: str(e.text),
     ts: coerced(e.ts) ?? "",
@@ -145,10 +145,33 @@ export function parseBlockAction<T extends string>(
   return actionId === undefined ? undefined : { actionId, value: String(a.value ?? "") };
 }
 
+function slackBotProfileName(m: { bot_profile?: unknown }): string | undefined {
+  const name =
+    m.bot_profile && typeof m.bot_profile === "object" ? (m.bot_profile as { name?: unknown }).name : undefined;
+  return typeof name === "string" && name.trim() ? name.trim() : undefined;
+}
+
+export function slackBotName(m: { username?: unknown; bot_profile?: unknown }): string | undefined {
+  const username = typeof m.username === "string" ? m.username.trim() : "";
+  return username || slackBotProfileName(m);
+}
+
+export function slackCustomBotName(
+  m: { username?: unknown; bot_profile?: unknown },
+  defaultName?: string,
+): string | undefined {
+  const username = typeof m.username === "string" ? m.username.trim() : "";
+  if (!username) return undefined;
+  const lower = username.toLowerCase();
+  const profile = slackBotProfileName(m);
+  if (profile && lower === profile.toLowerCase()) return undefined;
+  if (defaultName && lower === defaultName.trim().toLowerCase()) return undefined;
+  return username;
+}
+
 export interface SlackHistoryMessage {
   blocks?: unknown[];
   edited?: { ts?: string };
-  mentionsSelf?: boolean;
   ts?: string;
   user?: string;
   bot_id?: string;
@@ -197,6 +220,18 @@ export function parseChannelPage(res: unknown): Array<{ id?: string; is_member?:
   return Array.isArray(channels) ? channels : [];
 }
 
+export const SLACK_AUTH_ERRORS: ReadonlySet<string> = new Set([
+  "not_authed",
+  "invalid_auth",
+  "token_expired",
+  "token_revoked",
+  "account_inactive",
+]);
+
+export function isDirectChannelType(channelType: unknown): boolean {
+  return channelType === "im" || channelType === "mpim";
+}
+
 export function slackErrorCode(err: unknown): string | undefined {
   return str(rec(rec(err)?.data)?.error);
 }
@@ -214,11 +249,4 @@ export function parseLogLevel(v: string | undefined): LogLevel {
   if (match) return match;
   console.error(`[slack] unknown log level "${v}" — using info`);
   return bolt.LogLevel.INFO;
-}
-
-export function envelopeKey(account: string, body: Record<string, unknown>): string | null {
-  const event = body.event as { type?: string; channel?: string; ts?: string; event_ts?: string } | undefined;
-  if (body.type !== "event_callback" || !event?.type || !event.channel) return null;
-  const ts = event.ts ?? event.event_ts;
-  return ts ? `slack:${account}:${event.type}:${event.channel}:${ts}` : null;
 }

@@ -1,5 +1,5 @@
 import type { APIMessageComponentInteraction } from "@discordjs/core";
-import { approvalReplayTurn } from "../core/approval-store.ts";
+import { APPROVAL_EXPIRED, APPROVAL_REQUESTER_ONLY, replayableTurn } from "../surfaces/approval-cards.ts";
 import { userFacingFailureClause } from "../core/failure-copy.ts";
 import { samePerson } from "../directory/person.ts";
 import { isSubagentThreadRef } from "../sessions/session-syscalls.ts";
@@ -45,14 +45,14 @@ export function createApprovalButtons(deps: {
     const record = await core.getApproval(button.id);
     if (!record?.request) {
       await retire();
-      return tell("That approval was already decided or has expired.");
+      return tell(APPROVAL_EXPIRED);
     }
     const requester = (record.request.actor as { externalId?: unknown } | undefined)?.externalId;
     if (typeof requester !== "string" || !samePerson(clicker.externalId, requester))
-      return tell("Only the person who asked can approve or deny this.");
+      return tell(APPROVAL_REQUESTER_ONLY);
     const approved = button.scope !== "deny";
     const body = {
-      ...approvalReplayTurn(record.request),
+      ...replayableTurn(record.request),
       actor: clicker,
       approval: { requestId: button.id, approved, ...(approved ? { scope: button.scope } : {}) },
     } as CoreTurnBody;
@@ -68,9 +68,11 @@ export function createApprovalButtons(deps: {
   }
 
   function retryCard(record: StoredApprovalView, result: TurnResult | undefined): DiscordCard {
-    const card = commandApprovalCard(record);
     const note = result?.reason ?? "That didn't go through.";
-    return { ...card, content: `⚠️ ${note} The approval is still pending; try again.\n${card.content}` };
+    return commandApprovalCard(record, {
+      notice: `⚠️ ${note} The approval is still pending; try again.`,
+      originUrl: core.conversationUrl(record.sessionId),
+    });
   }
 
   async function decide(
@@ -90,7 +92,7 @@ export function createApprovalButtons(deps: {
       await retire();
       return tell("That access request is no longer available.");
     }
-    return show({ content: await core.decideDeploymentAccess(request, clicker, button.approve), buttons: [] });
+    return show({ content: await core.decideAppAccess(JSON.stringify(request), clicker, button.approve), buttons: [] });
   }
 
   async function handle(interaction: APIMessageComponentInteraction): Promise<void> {

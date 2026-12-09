@@ -1,9 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createApprovalStore } from "../src/core/approval-store.ts";
-import { createMemoryMap } from "../src/persistence/durable-map.ts";
+import { createApprovalStore as createRoutedApprovalStore } from "../src/surfaces/approval-store.ts";
+import { slackApprovalCardRoute } from "../src/slack/approval-cards.ts";
+import { genericChatApprovalCardRoute } from "../src/surfaces/generic-chat/approvals.ts";
+import { GENERIC_CHAT } from "../src/surfaces/generic-chat/protocol.ts";
 import { createDeliveryStore } from "../src/delivery/delivery-store.ts";
+import { slackSurfaceOrigin } from "../src/surfaces/slack/adapter.ts";
 import type { PendingApprovalRecord } from "../src/types.ts";
+import { testMap } from "./support/test-database.ts";
+import { personalScope } from "../src/types.ts";
+
+type StoreArgs = Parameters<typeof createRoutedApprovalStore>;
+const noSessions: StoreArgs[3] = { get: async () => null, updateParticipantView: async () => {} };
+const createApprovalStore = (backing: StoreArgs[0], deliveries: StoreArgs[1]) =>
+  createRoutedApprovalStore(backing, deliveries, { slack: slackApprovalCardRoute }, noSessions);
 
 function record(threadRef: string, createdAt = 1): PendingApprovalRecord {
   return {
@@ -23,7 +33,7 @@ function record(threadRef: string, createdAt = 1): PendingApprovalRecord {
 
 for (const threadRef of ["dm:D1", "agent:main:subagent:child"]) {
   test(`saving approval immediately delivers a native request for ${threadRef}`, async () => {
-    const backing = createMemoryMap<PendingApprovalRecord>();
+    const backing = testMap<PendingApprovalRecord>();
     const deliveries = createDeliveryStore();
     const approvals = createApprovalStore(backing, deliveries);
     await approvals.put("A1", record(threadRef));
@@ -42,7 +52,7 @@ for (const threadRef of ["dm:D1", "agent:main:subagent:child"]) {
 }
 
 test("persisted approvals recover after enqueue failure and restart without failing the turn", async () => {
-  const backing = createMemoryMap<PendingApprovalRecord>();
+  const backing = testMap<PendingApprovalRecord>();
   const failed = createApprovalStore(backing, {
     enqueue: async () => {
       throw new Error("delivery unavailable");
@@ -59,7 +69,7 @@ test("persisted approvals recover after enqueue failure and restart without fail
 
 test("web approvals remain on their native surface", async () => {
   const deliveries = createDeliveryStore();
-  const approvals = createApprovalStore(createMemoryMap<PendingApprovalRecord>(), deliveries);
+  const approvals = createApprovalStore(testMap<PendingApprovalRecord>(), deliveries);
   const approval = record("web:U1");
   approval.request!.surface = "web";
   await approvals.put("A1", approval);
@@ -67,21 +77,8 @@ test("web approvals remain on their native surface", async () => {
   assert.equal((await deliveries.pending("principal")).length, 0);
 });
 
-test("Discord approvals deliver a native request to the requester like Slack approvals", async () => {
-  const deliveries = createDeliveryStore();
-  const approvals = createApprovalStore(createMemoryMap<PendingApprovalRecord>(), deliveries);
-  const approval = record("discord:dm:D1");
-  approval.request!.surface = "discord";
-  approval.request!.actor.externalId = "alice@example.com";
-  await approvals.put("A1", approval);
-  const [delivery] = await deliveries.pending("principal");
-  assert.equal(delivery?.destination.commandApprovalId, "A1");
-  assert.equal(delivery?.destination.target, "alice@example.com");
-  assert.equal(delivery?.destination.threadTs, undefined);
-});
-
 test("system approvals stay pending without enqueuing or reviving an impossible Slack DM", async () => {
-  const backing = createMemoryMap<PendingApprovalRecord>();
+  const backing = testMap<PendingApprovalRecord>();
   const deliveries = createDeliveryStore({ maxAgeMs: 0 });
   const approvals = createApprovalStore(backing, deliveries);
   const approval = record("slack:C1:ambient:1.0");
@@ -109,18 +106,93 @@ test("system approvals stay pending without enqueuing or reviving an impossible 
 test("approvals requested from a Slack DM thread are delivered into that thread", async () => {
   for (const threadRef of ["dm:D1:1700.1", "agent:main:subagent:child"]) {
     const deliveries = createDeliveryStore();
-    const approvals = createApprovalStore(createMemoryMap<PendingApprovalRecord>(), deliveries);
+    const approvals = createApprovalStore(testMap<PendingApprovalRecord>(), deliveries);
     const approval = record(threadRef);
-    approval.request!.deliveryTarget = "D1:1700.1";
+    approval.request!.surfaceOrigin = slackSurfaceOrigin({
+      accountId: "default",
+      teamId: "T1",
+      userId: "U1",
+      replyThreadTs: "1700.1",
+    });
     await approvals.put("A1", approval);
     const [delivery] = await deliveries.pending("principal");
     assert.equal(delivery?.destination.threadTs, "1700.1");
   }
   const deliveries = createDeliveryStore();
-  const approvals = createApprovalStore(createMemoryMap<PendingApprovalRecord>(), deliveries);
+  const approvals = createApprovalStore(testMap<PendingApprovalRecord>(), deliveries);
   const channel = record("channel:C1:1700.2");
   channel.request!.conversation = { kind: "channel", threadRef: "channel:C1:1700.2" } as never;
-  channel.request!.deliveryTarget = "C1:1700.2";
+  channel.request!.surfaceOrigin = slackSurfaceOrigin({
+    accountId: "partner",
+    teamId: "T1",
+    userId: "U1",
+    replyThreadTs: "1700.2",
+  });
   await approvals.put("A2", channel);
-  assert.equal((await deliveries.pending("principal"))[0]?.destination.threadTs, undefined);
+  const [delivery] = await deliveries.pending("principal");
+  assert.equal(delivery?.destination.threadTs, undefined);
+  assert.deepEqual(delivery?.destination.account, { id: "partner", workspace: "T1" });
+});
+
+test("a Slack-originated approval goes to the Slack author even when the actor is a linked non-Slack principal", async () => {
+  const deliveries = createDeliveryStore();
+  const approvals = createApprovalStore(testMap<PendingApprovalRecord>(), deliveries);
+  const approval = record("dm:D1");
+  approval.request!.actor.externalId = "oidc:linked-principal";
+  approval.request!.surfaceOrigin = slackSurfaceOrigin({ accountId: "default", teamId: "T1", userId: "U9" });
+  await approvals.put("A1", approval);
+  const [delivery] = await deliveries.pending("principal");
+  assert.equal(delivery?.destination.target, "U9");
+  assert.equal(delivery?.destination.onBehalfOf, "oidc:linked-principal");
+  assert.equal(delivery?.destination.audienceScopeId, personalScope("oidc:linked-principal"));
+});
+
+test("automation approvals route through the fallback route and generic-chat destinations", async () => {
+  const deliveries = createDeliveryStore();
+  const store = createRoutedApprovalStore(
+    testMap<PendingApprovalRecord>(),
+    deliveries,
+    { slack: slackApprovalCardRoute },
+    noSessions,
+    (req) => genericChatApprovalCardRoute(req) ?? slackApprovalCardRoute(req),
+  );
+  const auto = {
+    ...record("cron:c1:1"),
+    request: {
+      ...record("cron:c1:1").request!,
+      surface: "cron",
+      origin: { kind: "automation" as const },
+    },
+  };
+  await store.put("a-cron", auto);
+  await store.put("a-chat", {
+    ...auto,
+    request: {
+      ...auto.request,
+      origin: { kind: "automation" as const, destination: { type: GENERIC_CHAT, target: "acc:room" } },
+    },
+  });
+  assert.deepEqual(
+    (await deliveries.pending("principal")).map((d) => [d.destination.commandApprovalId, d.destination.target]),
+    [["a-cron", "U1"]],
+  );
+  assert.deepEqual(
+    (await deliveries.pending(GENERIC_CHAT)).map((d) => [d.destination.commandApprovalId, d.destination.target]),
+    [["a-chat", "acc:room"]],
+  );
+});
+
+test("a fire's approval reaches its owner's DM whatever surface the run came from", async () => {
+  for (const surface of ["cron", "webhook", "loop", "approval"]) {
+    const deliveries = createDeliveryStore();
+    const approvals = createApprovalStore(testMap<PendingApprovalRecord>(), deliveries);
+    const approval = record(`cron:c1:${surface}`);
+    approval.request!.surface = surface;
+    approval.request!.actor.externalId = "owner@example.com";
+    await approvals.put("A1", approval);
+    const [delivery] = await deliveries.pending("principal");
+    assert.equal(delivery?.destination.target, "owner@example.com", surface);
+    assert.equal(delivery?.destination.commandApprovalId, "A1");
+    assert.equal((await approvals.get("A1"))?.cardTo, "owner@example.com");
+  }
 });

@@ -1,20 +1,16 @@
 import { escapeHtml } from "../../plugins/chassis/src/http.ts";
-import { mailerFor, type Mailer } from "../../plugins/chassis/src/email.ts";
-import type { EmailConfig } from "../../plugins/chassis/src/email-config.ts";
-
-export type InviteMailer = Pick<Mailer, "send">;
+import { mailerFor } from "../../plugins/auth/src/email.ts";
+import { emailConfigProblems, type EmailConfig } from "../../plugins/chassis/src/email-config.ts";
+import type { Mailer } from "../../plugins/chassis/src/resend.ts";
 
 export const INVITE_EMAIL_NOT_CONFIGURED =
   "invitation emails are not configured — configure AUTH_EMAIL_TRANSPORT and AUTH_EMAIL_FROM on core, with SMTP_HOST/SMTP_USERNAME/SMTP_PASSWORD for SMTP or RESEND_API_KEY for Resend";
 
-export function createInviteMailer(config?: EmailConfig, production = false): InviteMailer | null {
-  const mailer = config ? mailerFor(config) : null;
-  if (mailer && config?.transport === "smtp") {
-    if (!Number.isInteger(config.smtp.port) || config.smtp.port < 1 || config.smtp.port > 65535)
-      throw new Error("SMTP_PORT must be a TCP port number");
-    if (production && config.smtp.tls === "none") throw new Error("SMTP_TLS=none may not be used in production");
-  }
-  return mailer;
+export function createInviteMailer(config?: EmailConfig, production = false): Mailer | null {
+  if (!config) return null;
+  const problems = emailConfigProblems(config, production);
+  if (problems.length) throw new Error(problems.join("; "));
+  return mailerFor(config);
 }
 
 export function renderInviteEmail(a: {

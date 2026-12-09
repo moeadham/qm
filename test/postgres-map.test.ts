@@ -1,10 +1,11 @@
-import { test, before } from "node:test";
+import { before, test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { createMemoryMap, createPostgresMapFactory } from "../src/persistence/durable-map.ts";
+import { createPostgresMap, createPostgresMapFactory } from "../src/persistence/durable-map.ts";
 import { createCronStore } from "../src/cron/cron-store.ts";
 import { createWebhookStore, type WebhookHistory } from "../src/webhooks/webhook-store.ts";
-import { scopeId, type Webhook, type Cron } from "../src/types.ts";
+import { scopeId } from "../src/types.ts";
+import type { Webhook, Cron } from "../src/triggers/types.ts";
 import {
   createKeychain,
   KeychainError,
@@ -13,21 +14,28 @@ import {
   type KeychainGrant,
 } from "../src/credentials/keychain.ts";
 import { deriveConnectorKey } from "../src/connectors/connector-client-store.ts";
-import { applyPgMigrations, definePgMigration } from "../src/persistence/pg-pool.ts";
 import { materializeGrant } from "./support/materialize-grant.ts";
+import { createPostgresAdvisoryLock } from "../src/persistence/advisory-lock.ts";
+import { createTestMapTables, testAdvisoryLock, testMap, testDatabaseUrl } from "./support/test-database.ts";
+import { createPostgresCronFireStore } from "../src/cron/fire-store.ts";
 
 const URL = process.env.DATABASE_URL;
 const skip = URL ? false : "set DATABASE_URL (a Postgres) to run the Postgres map tests";
 
 before(async () => {
   if (!URL) return;
-  const pg = (await import("pg")).default;
-  const p = new pg.Pool({ connectionString: URL });
-  await p.query("DROP TABLE IF EXISTS qm_schema_migrations CASCADE");
-  await p.query(
-    "DROP TABLE IF EXISTS map_webhooks, map_webhook_history, map_widgets, map_wide_widgets, map_scoped_widgets, map_crons, map_keychain_creds, map_keychain_grants, map_keychain_asks, process_sessions, durable_map_versions CASCADE",
-  );
-  await p.end();
+  await createTestMapTables(URL, {
+    map_widgets: ["owner"],
+    map_wide_widgets: ["owner"],
+    map_scoped_widgets: ["owner"],
+    map_crons: [],
+    map_owned_crons: ["ownerScopeId"],
+    map_keychain_creds: ["ownerId"],
+    map_keychain_grants: ["ownerId"],
+    map_keychain_asks: [],
+    map_webhooks: [],
+    map_webhook_history: [],
+  });
 });
 
 interface Widget {
@@ -73,7 +81,9 @@ test("pg map: a value persists across map instances (no per-process cache to div
 });
 
 test("pg map: an artifact store rides the map (a cron round-trips through Postgres)", { skip }, async () => {
-  const store = createCronStore(createPostgresMapFactory(URL!).map<Cron>("map_crons"));
+  const store = createCronStore(createPostgresMapFactory(URL!).map<Cron>("map_crons"), {
+    fires: createPostgresCronFireStore(testDatabaseUrl()),
+  });
   const c = await store.create({
     schedule: { everyMs: 60_000 },
     action: "digest",
@@ -81,8 +91,10 @@ test("pg map: an artifact store rides the map (a cron round-trips through Postgr
     owner: "U1",
     createdBy: "U1",
   });
-  await store.markFired(c.id, 123);
-  const reader = createCronStore(createPostgresMapFactory(URL!).map<Cron>("map_crons"));
+  await store.markFired(c, 123);
+  const reader = createCronStore(createPostgresMapFactory(URL!).map<Cron>("map_crons"), {
+    fires: createPostgresCronFireStore(testDatabaseUrl()),
+  });
   const got = await reader.get(c.id);
   assert.equal(got?.action, "digest");
   assert.equal(got?.lastFiredAt, 123);
@@ -102,11 +114,16 @@ test(
   },
 );
 
-test("pg map: rejects an unsafe table name (the DDL/DML interpolation guard)", () => {
+test("pg map: rejects an unsafe table name (the DDL/DML interpolation guard)", async () => {
   const factory = createPostgresMapFactory("postgres://unused");
   assert.throws(() => factory.map("bad name"), /invalid table name/);
   assert.throws(() => factory.map("crons;--"), /invalid table name/);
-  assert.throws(() => factory.map<{ owner: string }>("map_widgets", ["bad field" as "owner"]), /invalid index field/);
+  await assert.rejects(
+    factory
+      .map<{ owner: string }>("map_widgets")
+      .select({ where: { field: "bad field" as "owner", anyOfFold: ["x"] } }),
+    /invalid select field/,
+  );
 });
 
 test(
@@ -162,6 +179,21 @@ test("pg map: a caller mutating an all() result cannot poison the cache", { skip
   assert.equal(again.nested.n, 1);
 });
 
+test("pg map: versioned: false skips durable_map_versions bumps", { skip }, async () => {
+  const { pool } = createPostgresMapFactory(URL!);
+  const m = createPostgresMap<Widget>(pool, "map_wide_widgets", [], { versioned: false });
+  const ver = async () =>
+    (await pool.q("SELECT v::text FROM durable_map_versions WHERE tbl = $1", ["map_wide_widgets"]))[0]?.v;
+  const before = await ver();
+  try {
+    await m.put("uv1", { name: "uv1", tags: [], nested: { n: 1 } });
+    assert.equal(await ver(), before);
+  } finally {
+    await m.delete("uv1");
+    await pool.close();
+  }
+});
+
 test("pg map: update transforms a row under a lock", { skip }, async () => {
   const m = createPostgresMapFactory(URL!).map<Widget>("map_widgets");
   await m.put("upd", { name: "upd", tags: [], nested: { n: 0 } });
@@ -184,7 +216,7 @@ test("pg map: select mirrors the memory map — folded field filter, projection,
   ];
   const factory = createPostgresMapFactory(URL!);
   let pgMap = factory.map<Owned>("map_widgets");
-  const memMap = createMemoryMap<Owned>();
+  const memMap = testMap<Owned>();
   for (const [id, row] of rows) {
     await pgMap.put(id, row);
     await memMap.put(id, row);
@@ -288,41 +320,10 @@ test("pg map: indexed fields accept wide values through migration and later writ
   }
 });
 
-test("pg map: original folded-index migration upgrades without changing its ledger", { skip }, async () => {
-  const factory = createPostgresMapFactory(URL!);
-  const unindexed = factory.map<{ owner: string }>("map_wide_widgets");
-  await unindexed.put("legacy", { owner: "short" });
-  const legacy = definePgMigration("durable-map/map_wide_widgets/select-owner", [
-    `CREATE INDEX CONCURRENTLY IF NOT EXISTS map_wide_widgets_owner_fold
-           ON map_wide_widgets (lower(json->>'owner'))`,
-    `CREATE INDEX CONCURRENTLY IF NOT EXISTS map_wide_widgets_owner_unicode
-           ON map_wide_widgets (id) WHERE json->>'owner' ~ '[^\\x01-\\x7f]'`,
-  ]);
-  try {
-    await factory.pool.q("DROP INDEX IF EXISTS map_wide_widgets_owner_fold, map_wide_widgets_owner_unicode");
-    await factory.pool.q(
-      "DELETE FROM qm_schema_migrations WHERE id LIKE 'durable-map/map_wide_widgets/%' AND id <> 'durable-map/map_wide_widgets/0001'",
-    );
-    await applyPgMigrations(await factory.pool.pool(), [legacy]);
-    const ledger = await factory.pool.q("SELECT * FROM qm_schema_migrations WHERE id = $1", [legacy.id]);
-    const indexed = factory.map<{ owner: string }>("map_wide_widgets", ["owner"]);
-    const owner = randomBytes(3000).toString("hex");
-    await indexed.put("legacy", { owner });
-    assert.deepEqual(await indexed.select({ where: { field: "owner", anyOfFold: [owner] } }), [{ owner }]);
-    assert.deepEqual(await factory.pool.q("SELECT * FROM qm_schema_migrations WHERE id = $1", [legacy.id]), ledger);
-    const [index] = await factory.pool.q(
-      "SELECT am.amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam WHERE c.oid = 'map_wide_widgets_owner_fold'::regclass",
-    );
-    assert.equal(index!.amname, "hash");
-  } finally {
-    await unindexed.delete("legacy");
-    await factory.pool.close();
-  }
-});
-
 test("pg keychain: listByOwner is a per-owner projected read with no secret material", { skip }, async () => {
   const factory = createPostgresMapFactory(URL!);
   const keychain = createKeychain({
+    lock: testAdvisoryLock(),
     creds: factory.map<KeychainCredential>("map_keychain_creds", ["ownerId"]),
     grants: factory.map<KeychainGrant>("map_keychain_grants", ["ownerId"]),
     asks: factory.map<KeychainAsk>("map_keychain_asks"),
@@ -354,12 +355,47 @@ test("pg keychain: listByOwner is a per-owner projected read with no secret mate
   }
 });
 
+test("pg keychain: separate processes refresh a rotating connector token once", { skip }, async () => {
+  const factories = [createPostgresMapFactory(URL!), createPostgresMapFactory(URL!)];
+  const provider = { valid: "rt-0", calls: 0 };
+  const keychains = factories.map((factory) =>
+    createKeychain({
+      lock: createPostgresAdvisoryLock(factory.pool, { pollMs: 10 }),
+      creds: factory.map<KeychainCredential>("map_keychain_creds", ["ownerId"]),
+      grants: factory.map<KeychainGrant>("map_keychain_grants", ["ownerId"]),
+      asks: factory.map<KeychainAsk>("map_keychain_asks"),
+      key: deriveConnectorKey("postgres-keychain-test-key"),
+      refreshConnector: async (_host, token) => {
+        provider.calls++;
+        await new Promise((r) => setTimeout(r, 50));
+        if (token.refreshToken !== provider.valid) throw new Error("invalid_grant");
+        provider.valid = `rt-${provider.calls}`;
+        return { accessToken: `at-${provider.calls}`, refreshToken: provider.valid, expiresAt: Date.now() + 3_600_000 };
+      },
+    }),
+  );
+  try {
+    const host = "gmail.googleapis.com";
+    await keychains[0]!.setConnectorToken(host, "U-refresh", {
+      accessToken: "at-0",
+      refreshToken: "rt-0",
+      expiresAt: Date.now() - 1,
+    });
+    const tokens = await Promise.all(keychains.map((k) => k.connectorAccessToken(host, "U-refresh")));
+    assert.deepEqual(tokens, ["at-1", "at-1"]);
+    assert.equal(provider.calls, 1);
+  } finally {
+    await Promise.all(factories.map((factory) => factory.pool.close()));
+  }
+});
+
 test("pg map: concurrent keychain instances claim a once grant exactly once", { skip }, async () => {
   const first = createPostgresMapFactory(URL!);
   const second = createPostgresMapFactory(URL!);
   const key = deriveConnectorKey("postgres-keychain-test-key");
   const build = (factory: ReturnType<typeof createPostgresMapFactory>) =>
     createKeychain({
+      lock: testAdvisoryLock(),
       creds: factory.map<KeychainCredential>("map_keychain_creds", ["ownerId"]),
       grants: factory.map<KeychainGrant>("map_keychain_grants", ["ownerId"]),
       asks: factory.map<KeychainAsk>("map_keychain_asks"),
@@ -441,7 +477,7 @@ for (const postgres of [false, true]) {
     async () => {
       type Row = { owner: string; secret: string; payload?: Record<string, unknown> | null };
       const factory = postgres ? createPostgresMapFactory(URL!) : undefined;
-      const map = factory ? factory.map<Row>("map_widgets") : createMemoryMap<Row>();
+      const map = factory ? factory.map<Row>("map_widgets") : testMap<Row>();
       const payload = { source: "gmail", automated: true, body: "x".repeat(64_000), nil: null };
       const rows: Row[] = [
         { owner: "projection", secret: "hidden", payload },
@@ -534,4 +570,25 @@ test("pg map: an indexed select plans both branches through their indexes", { sk
     await pg.q("DROP TABLE IF EXISTS map_scoped_widgets");
     await factory.pool.close();
   }
+});
+
+test("pg map: trigger stores list only the owner's rows", { skip }, async () => {
+  const f = createPostgresMapFactory(URL!);
+  const crons = createCronStore(f.map<Cron>("map_owned_crons", ["ownerScopeId"]), {
+    fires: createPostgresCronFireStore(URL!),
+  });
+  const upper = scopeId("personal", "OwnerU");
+  const lower = scopeId("personal", "owneru");
+  for (const owner of [upper, lower, scopeId("personal", "other")])
+    await crons.create({
+      owner: owner.slice("personal:".length),
+      createdBy: owner.slice("personal:".length),
+      ownerScopeId: owner,
+      schedule: { everyMs: 60_000 },
+      action: `check ${owner}`,
+    });
+  assert.deepEqual(
+    (await crons.ownedBy(upper)).map((cron) => cron.ownerScopeId),
+    [upper],
+  );
 });
