@@ -792,6 +792,29 @@ test("noteCron stores a flattened shift-change note, overwriting the previous on
   assert.equal(missing.ok ? "" : missing.code, "not_found");
 });
 
+test("a cron's own fire reads and pauses it in a room its token doesn't mark internal", async () => {
+  const { built, control } = setup();
+  const room = scopeId("channel", "C1");
+  await built.app.upsertDirectory([{ principalId: "U1", displayName: "Una", type: "internal" }]);
+  await built.app.upsertChannels(
+    [{ channelId: "C1", name: "dev", isPrivate: true }],
+    [{ channelId: "C1", principalId: "U1" }],
+  );
+  const { id } = await built.app.createCron({
+    owner: "U1",
+    createdBy: "U1",
+    ownerScopeId: room,
+    schedule: { everyMs: 3_600_000 },
+    action: "poll",
+  });
+  const fire = claims("U1", room, { threadRef: `cron:${id}:fire:abc123`, internalAudience: false });
+  assert.equal((await control.getCron(id, claims("U1", room, { internalAudience: false }))).ok, false);
+  assert.ok((await control.getCron(id, fire)).ok);
+  assert.equal((await control.setCronEnabled(id, true, fire)).ok, false);
+  const paused = await control.setCronEnabled(id, false, fire);
+  assert.ok(paused.ok && !paused.cron.enabled, JSON.stringify(paused));
+});
+
 test("a note from the cron's own fire is anonymous and stamped with that fire's start time; other writers are attributed and notified", async () => {
   const { built, control } = setup();
   const created = await control.createCron({ schedule: { everyMs: 3_600_000 }, action: "poll" }, claims("U1"));
