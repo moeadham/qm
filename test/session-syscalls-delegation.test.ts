@@ -401,17 +401,12 @@ test("a helper inherits person authority from a trusted Discord room", async () 
   assert.ok(opened.ok);
   const child = await freshSession(r.sessions, opened.sessionId);
   const run = (await r.runs.inFlightForThread(child.threadRef))[0]!;
-  const trustedRooms: string[] = [];
-  const trustedChatRoom = async (surface: string, channelRef: string) => {
-    trustedRooms.push(`${surface}:${channelRef}`);
-    return channelRef === "C1";
-  };
+  const trustedChatRoom = async (surface: string, channelRef: string) => surface === "discord" && channelRef === "C1";
   assert.equal(await delegatedAuthorization(run.request, r), undefined);
   assert.deepEqual(await delegatedAuthorization(run.request, { ...r, trustedChatRoom }), {
     origin: { kind: "ambient", live: true },
     surface: "discord",
   });
-  assert.deepEqual(trustedRooms, ["discord:C1"]);
   assert.equal(await delegatedAuthorization(run.request, { ...r, trustedChatRoom: async () => false }), undefined);
 });
 
