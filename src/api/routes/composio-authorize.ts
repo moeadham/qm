@@ -17,7 +17,7 @@ import {
   externalApps,
   request,
 } from "./composio.ts";
-import { returnPathSession } from "../../connectors/connection-wake.ts";
+import { privateWakeTarget, returnPathSession } from "../../connectors/connection-wake.ts";
 import { isToolkitId } from "../../mcp/connector-apps.ts";
 import { audit, isObj, requirePersonAuthority } from "./shared.ts";
 import type { ApiCtx, Route } from "./route.ts";
@@ -96,6 +96,7 @@ async function authorize(ctx: ApiCtx, linkSlack: boolean, callbackUrl: unknown):
     });
     if (typeof session.session_id !== "string" || !/^trs_[a-zA-Z0-9_-]+$/.test(session.session_id))
       throw new Error("Invalid session");
+    const wakeTarget = privateWakeTarget(ctx.capability ?? undefined);
     const wakeSession =
       ctx.capability?.sessionId ?? returnPathSession(typeof callbackUrl === "string" ? callbackUrl : null);
     const [link, firstLink] = await Promise.all([
@@ -122,6 +123,7 @@ async function authorize(ctx: ApiCtx, linkSlack: boolean, callbackUrl: unknown):
               principal: access.principal,
               accountId: link.connected_account_id,
               sessionId: wakeSession,
+              ...(wakeTarget ? { target: wakeTarget } : {}),
             },
           }
         : {}),

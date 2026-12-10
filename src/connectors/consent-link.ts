@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { DurableMap } from "../persistence/durable-map.ts";
 import type { AccountType } from "./oauth.ts";
+import type { WakeTarget } from "./connection-wake.ts";
 
 export interface ConsentLinkRecord {
   principalId: string;
@@ -9,6 +10,7 @@ export interface ConsentLinkRecord {
   accountType: AccountType;
   redirectUri: string;
   returnTo?: string;
+  wakeTarget?: WakeTarget;
   createdAt: number;
 }
 

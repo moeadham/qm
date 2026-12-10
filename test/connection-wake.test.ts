@@ -4,7 +4,7 @@ import { createConnectionWake } from "../src/connectors/connection-wake.ts";
 import { createDeliveryStore } from "../src/delivery/delivery-store.ts";
 import { createIdempotencyStore } from "../src/idempotency/idempotency-store.ts";
 import { createIdentityService } from "../src/identity/identity-service.ts";
-import { personalScope, type Session, type TurnRequest } from "../src/types.ts";
+import { personalScope, scopeId, type Session, type TurnRequest } from "../src/types.ts";
 import { testMap } from "./support/test-database.ts";
 
 const known: Record<string, Partial<Session>> = {
@@ -44,7 +44,7 @@ function harness(recent: string[]) {
   return { next, turns };
 }
 
-test("a new connection wakes the person's own web conversation once, never a shared or non-web one", async () => {
+test("a new connection wakes the person's own web conversation once, or the person's own DM that asked, never a shared one", async () => {
   const h = harness(["web:U1:recent"]);
   const turn = await h.next({ principal: "U1", connector: "gmail", linkId: "composio:ca_1", sessionId: "mine" });
   assert.equal(turn.conversation.threadRef, "web:U1:mine");
@@ -55,9 +55,26 @@ test("a new connection wakes the person's own web conversation once, never a sha
   assert.equal(shared.conversation.threadRef, "web:U1:recent");
   const slackDm = await h.next({ principal: "U1", connector: "exa", linkId: "composio:ca_3", sessionId: "slackDm" });
   assert.equal(slackDm.conversation.threadRef, "web:U1:recent");
+  const dm = { type: "discord", target: "D9", audienceScopeId: personalScope("U1") };
+  const asked = await h.next({
+    principal: "U1",
+    connector: "linear",
+    linkId: "oauth:n1",
+    target: { threadRef: "discord:dm:D9", destination: dm },
+  });
+  assert.equal(asked.conversation.threadRef, "discord:dm:D9");
+  assert.equal(asked.origin?.kind === "automation" ? asked.origin.destination?.target : null, "D9");
+  const room = { ...dm, audienceScopeId: scopeId("channel", "C1") };
+  const inRoom = await h.next({
+    principal: "U1",
+    connector: "jira",
+    linkId: "oauth:n2",
+    target: { threadRef: "C1:2", destination: room },
+  });
+  assert.equal(inRoom.conversation.threadRef, "web:U1:recent");
   h.next({ principal: "U1", connector: "gmail", linkId: "composio:ca_1", sessionId: "mine" });
   await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(h.turns.length, 3);
+  assert.equal(h.turns.length, 5);
 });
 
 test("a person with no web conversation gets a new one for the wake", async () => {
