@@ -805,6 +805,7 @@ test("a cron's own fire reads and pauses it in a room its token doesn't mark int
   assert.equal((await control.getCron(id, claims("U1", room, { internalAudience: false }))).ok, false);
   assert.ok((await control.getCron(id, fire)).ok);
   assert.equal((await control.setCronEnabled(id, true, fire)).ok, false);
+  assert.equal((await control.patchCron(id, { enabled: true, action: "rewritten" }, fire)).ok, false);
   const paused = await control.setCronEnabled(id, false, fire);
   assert.ok(paused.ok && !paused.cron.enabled, JSON.stringify(paused));
 });

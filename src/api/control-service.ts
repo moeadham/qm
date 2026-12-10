@@ -693,7 +693,7 @@ export function createControlService(app: App, scheduler?: Scheduler): ControlSe
     },
 
     async patchCron(id, req, capability) {
-      const auth = await authorizedCron(id, capability, true);
+      const auth = await authorizedCron(id, capability);
       if (!auth.ok) return auth;
       const before = auth.cron;
       const patch = patchFromCronPatchRequest(before, req, capability);
