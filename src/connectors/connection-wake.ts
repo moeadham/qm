@@ -5,6 +5,7 @@ import { buildEventWakeEnvelope } from "../wake/wake-envelope.ts";
 import { scopeId, type Destination } from "../types.ts";
 import type { CapabilityClaims } from "../auth/capability-token.ts";
 import { resolveCapabilityDestination } from "../api/capability-destination.ts";
+import { isSubagentThreadRef } from "../sessions/session-syscalls.ts";
 import { reportFailureAs } from "../util/errors.ts";
 
 interface NewConnection {
@@ -21,7 +22,8 @@ export interface WakeTarget {
 }
 
 export function privateWakeTarget(capability: CapabilityClaims | undefined): WakeTarget | undefined {
-  if (!capability?.threadRef) return undefined;
+  if (!capability?.threadRef || capability.origin !== "conversation" || isSubagentThreadRef(capability.threadRef))
+    return undefined;
   const resolved = resolveCapabilityDestination(capability, undefined);
   const destination = resolved.ok ? resolved.destination : undefined;
   return destination?.audienceScopeId === scopeId("personal", capability.actorId)
@@ -71,13 +73,9 @@ export function createConnectionWake(deps: TriggerDeps & { sessions: WakeSession
     await deps.sessions.addParticipant(created.id, principal);
     return created.threadRef;
   };
-  const ownTarget = (connection: NewConnection) =>
-    connection.target?.destination.audienceScopeId === scopeId("personal", connection.principal)
-      ? connection.target
-      : undefined;
   return (connection) =>
     void (async () =>
-      ownTarget(connection) ?? { threadRef: await conversation(connection.principal, connection.sessionId ?? null) })()
+      connection.target ?? { threadRef: await conversation(connection.principal, connection.sessionId ?? null) })()
       .then(({ threadRef, ...target }) =>
         runTrigger(deps, {
           owner: connection.principal,

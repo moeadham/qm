@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createConnectionWake } from "../src/connectors/connection-wake.ts";
+import { createConnectionWake, privateWakeTarget } from "../src/connectors/connection-wake.ts";
 import { createDeliveryStore } from "../src/delivery/delivery-store.ts";
 import { createIdempotencyStore } from "../src/idempotency/idempotency-store.ts";
 import { createIdentityService } from "../src/identity/identity-service.ts";
@@ -64,17 +64,28 @@ test("a new connection wakes the person's own web conversation once, or the pers
   });
   assert.equal(asked.conversation.threadRef, "discord:dm:D9");
   assert.equal(asked.origin?.kind === "automation" ? asked.origin.destination?.target : null, "D9");
-  const room = { ...dm, audienceScopeId: scopeId("channel", "C1") };
-  const inRoom = await h.next({
-    principal: "U1",
-    connector: "jira",
-    linkId: "oauth:n2",
-    target: { threadRef: "C1:2", destination: room },
-  });
-  assert.equal(inRoom.conversation.threadRef, "web:U1:recent");
   h.next({ principal: "U1", connector: "gmail", linkId: "composio:ca_1", sessionId: "mine" });
   await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(h.turns.length, 5);
+  assert.equal(h.turns.length, 4);
+});
+
+test("only the person's own DM conversation captures a wake target when it mints a link", () => {
+  const dm = { type: "discord", target: "D9", audienceScopeId: personalScope("U1") };
+  const cap = {
+    actorId: "U1",
+    scopeId: personalScope("U1"),
+    threadRef: "discord:dm:D9",
+    origin: "conversation",
+    destination: dm,
+    exp: 0,
+  } as const;
+  assert.deepEqual(privateWakeTarget(cap), { threadRef: "discord:dm:D9", destination: dm });
+  for (const other of [
+    { destination: { ...dm, audienceScopeId: scopeId("channel", "C1") } },
+    { origin: "cron" as const },
+    { threadRef: "agent:main:subagent:abc" },
+  ])
+    assert.equal(privateWakeTarget({ ...cap, ...other }), undefined);
 });
 
 test("a person with no web conversation gets a new one for the wake", async () => {

@@ -122,7 +122,7 @@ async function authorize(ctx: ApiCtx, linkSlack: boolean, callbackUrl: unknown):
             wake: {
               principal: access.principal,
               accountId: link.connected_account_id,
-              sessionId: wakeSession,
+              sessionId: wakeTarget ? null : wakeSession,
               ...(wakeTarget ? { target: wakeTarget } : {}),
             },
           }
