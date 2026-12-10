@@ -571,14 +571,16 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
           (!!conversation.publishMembers?.length && conversation.publishMembers.every((p) => p.type === "internal")));
       const authoredDetection =
         input.origin.kind === "ambient" && input.origin.live === true && conversation.kind !== "dm";
-      const delegated =
-        !external && deps.runs
-          ? await delegatedAuthorization(input, { runs: deps.runs, sessions: deps.sessions })
-          : undefined;
+      const delegationDeps = deps.runs && {
+        runs: deps.runs,
+        sessions: deps.sessions,
+        ...(deps.trustedChatRoom ? { trustedChatRoom: deps.trustedChatRoom } : {}),
+      };
+      const delegated = !external && delegationDeps ? await delegatedAuthorization(input, delegationDeps) : undefined;
       const delegatedOrigin = delegated?.origin;
       const readOnlyDelegation =
-        !delegated && !external && deps.runs && input.readOnly
-          ? await delegatedAuthorization(input, { runs: deps.runs, sessions: deps.sessions }, { allowReadOnly: true })
+        !delegated && !external && delegationDeps && input.readOnly
+          ? await delegatedAuthorization(input, delegationDeps, { allowReadOnly: true })
           : undefined;
       const authorizationOrigin = sessionTurn ? (delegatedOrigin ?? { kind: "automation" as const }) : input.origin;
       const internalAudience = allInternal && !external;
