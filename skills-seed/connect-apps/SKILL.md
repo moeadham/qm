@@ -19,7 +19,7 @@ curl -fsS "$AGENT_API_URL/v1/connectors/catalog" -H "x-agent-capability: $AGENT_
   | jq -r '.catalog[] | select(.configured) | .provider'
 ```
 
-Offer direct OAuth links only for those providers, and none when the list is empty. Mint a single-use link for the selected provider by calling `ask_person` with kind `connect` and body `{"provider":"<configured-provider>"}`, then give the user the full URL to open. A turn that can't list the catalog can call it directly: `oauth_not_configured` means that provider isn't set up. Without that tool, POST the same body from `execute` to `$AGENT_API_URL/v1/connectors/oauth/consent/mint` with the header `X-Agent-Capability: $AGENT_OAUTH_CONSENT_TOKEN`.
+Offer direct OAuth links only for those providers, and none when the list is empty. Mint a single-use link for the selected provider by calling `ask_person` with kind `connect` and body `{"provider":"<configured-provider>"}`, then give the user the full URL to open. A turn that can't list the catalog can call it directly. Without that tool, POST the same body from `execute` to `$AGENT_API_URL/v1/connectors/oauth/consent/mint` with the header `X-Agent-Capability: $AGENT_OAUTH_CONSENT_TOKEN`.
 
 - The response has `connectUrl` — give the user THAT exact URL (it is the full public tap-through
   link). Do NOT build it yourself or prepend `$AGENT_API_URL` — that private base isn't reachable

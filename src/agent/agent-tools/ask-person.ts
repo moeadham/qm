@@ -29,8 +29,15 @@ export function askPersonTool(kit: ToolKit) {
       body: Type.Record(Type.String(), Type.Unknown()),
     }),
     async execute(callId, params: { kind: AskKind; body: Record<string, unknown> }) {
-      const selfApi = (params.kind === "connect" ? ref.current!.consentApi : undefined) ?? ref.current!.selfApi!;
+      const selfApi = params.kind === "connect" ? ref.current!.consentApi : ref.current!.selfApi;
       await recordCall(callId, { tool: "ask_person", ...params });
+      if (!selfApi)
+        return recordResult(
+          callId,
+          { tool: "ask_person", kind: params.kind, error: "unavailable" },
+          text("[error] direct connect links aren't available on this turn."),
+          true,
+        );
       let response;
       try {
         response = await selfApi("POST", ROUTES[params.kind], params.body, ref.abortSignal);
