@@ -239,7 +239,7 @@ export function createAgentTools(ref: ToolContextRef, opts?: AgentToolsOptions):
     ...(controlTools || surfaceTools ? [guidance] : []),
     ...(surfaceTools ? [surface] : [attach]),
     ...(opts?.surfaceName === "web" ? [cardTool(kit)] : []),
-    askPersonTool(kit),
+    ...(ref.current?.selfApi ? [askPersonTool(kit)] : []),
     finishSilently,
     withdrawApproval,
     ...(ref.current?.editSideChatSource ? [editSideChatSource] : []),

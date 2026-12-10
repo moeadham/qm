@@ -3747,6 +3747,7 @@ test("a coordinator asks a person for a secret, an app sign-in or access without
     ["POST /v1/keychain/drops", "POST /v1/composio/authorize", "POST /v1/keychain/asks"],
   );
   assert.deepEqual(posted[0]![2], { service: "vertex", envKey: "VERTEX_KEY", purpose: "p" });
+  assert.ok(!createAgentTools({ current: fakeToolContext() }).some((tool) => tool.name === "ask_person"));
 });
 
 test("subagents open exposes noComputer and preserves the internal restriction", async () => {

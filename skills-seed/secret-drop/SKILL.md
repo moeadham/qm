@@ -26,6 +26,8 @@ Call `ask_person` with kind `secret` and this body:
 }
 ```
 
+If this turn has no `ask_person` tool, POST the same body from `execute` to `$AGENT_API_URL/v1/keychain/drops` with the header `x-agent-capability: $AGENT_API_TOKEN`.
+
 - `service` names the credential; `purpose` is one plain sentence the person sees on the form.
 - `fields` declares the form inputs (1–8). Keys are env var names; `secret:false` shows the
   input in clear text (usernames, emails). For a single token, omit `fields` and pass

@@ -22,6 +22,8 @@ Call `ask_person` with kind `access` and this body:
 }
 ```
 
+If this turn has no `ask_person` tool, POST the same body from `execute` to `$AGENT_API_URL/v1/keychain/asks` with the header `x-agent-capability: $AGENT_API_TOKEN`.
+
 - The server finds the credential from `owner` and `service`. If it can't tell which one you mean,
   it answers 404 or 409 with `candidates`; pick one and send `{"credential":"<its credential id>", ...}` instead.
 - `purpose` is one plain sentence about the command, not the whole task.
