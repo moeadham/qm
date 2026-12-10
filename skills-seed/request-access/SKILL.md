@@ -12,10 +12,14 @@ Use this when a command needs someone's credential and the Credentials section s
 One call, from this session or any sub-agent. The approval belongs to the whole conversation,
 so every session in it sees the same grant.
 
-```sh
-curl -sS -X POST "$AGENT_API_URL/v1/keychain/asks" \
-  -H "x-agent-capability: $AGENT_API_TOKEN" -H 'content-type: application/json' \
-  -d '{"owner":"<their name or principal id>","service":"<service, e.g. github>","purpose":"<what the command will do>"}'
+Call `ask_person` with kind `access` and this body:
+
+```json
+{
+  "owner": "<their name or principal id>",
+  "service": "<service, e.g. github>",
+  "purpose": "<what the command will do>"
+}
 ```
 
 - The server finds the credential from `owner` and `service`. If it can't tell which one you mean,

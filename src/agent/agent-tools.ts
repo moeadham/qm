@@ -13,6 +13,7 @@ import { createToolKit } from "./agent-tools/kit.ts";
 import { computerTools, validateSandboxTool } from "./agent-tools/computer.ts";
 import { turnTools } from "./agent-tools/turn.ts";
 import { cardTool } from "./agent-tools/card.ts";
+import { askPersonTool } from "./agent-tools/ask-person.ts";
 import { workspaceTools } from "./agent-tools/workspace.ts";
 import { codeTools } from "./agent-tools/code.ts";
 import { appFileTools } from "./agent-tools/app-files.ts";
@@ -176,6 +177,7 @@ const EPHEMERAL_OMITTED_TOOLS = new Set([
   "admin",
   "guidance",
   "goal",
+  "ask_person",
 ]);
 
 export function createAgentTools(ref: ToolContextRef, opts?: AgentToolsOptions): ToolDefinition[] {
@@ -237,6 +239,7 @@ export function createAgentTools(ref: ToolContextRef, opts?: AgentToolsOptions):
     ...(controlTools || surfaceTools ? [guidance] : []),
     ...(surfaceTools ? [surface] : [attach]),
     ...(opts?.surfaceName === "web" ? [cardTool(kit)] : []),
+    askPersonTool(kit),
     finishSilently,
     withdrawApproval,
     ...(ref.current?.editSideChatSource ? [editSideChatSource] : []),

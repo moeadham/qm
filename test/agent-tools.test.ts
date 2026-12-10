@@ -3724,6 +3724,31 @@ test("conversation coordinators cannot execute commands through any command tool
   );
 });
 
+test("a coordinator asks a person for a secret, an app sign-in or access without a command", async () => {
+  const posted: Array<[string, string, unknown]> = [];
+  const tc = fakeToolContext();
+  tc.selfApi = async (method, path, body) => {
+    posted.push([method, path, body]);
+    return path === "/v1/keychain/asks"
+      ? { status: 409, body: { error: "ambiguous", candidates: ["c1"] } }
+      : { status: 201, body: { url: `https://qm.example${path}/link` } };
+  };
+  const ask = createAgentTools({ current: tc }, { surfaceTools: true, delegateWork: true }).find(
+    (tool) => tool.name === "ask_person",
+  )!;
+  const secret = await call(ask, { kind: "secret", body: { service: "vertex", envKey: "VERTEX_KEY", purpose: "p" } });
+  assert.match(textOut(secret), /https:\/\/qm\.example\/v1\/keychain\/drops\/link/);
+  const app = await call(ask, { kind: "app", body: { toolkit: "linear" } });
+  assert.match(textOut(app), /composio\/authorize\/link/);
+  const access = await call(ask, { kind: "access", body: { owner: "U1", service: "linear", purpose: "p" } });
+  assert.match(textOut(access), /\[error\] HTTP 409[\s\S]*candidates/);
+  assert.deepEqual(
+    posted.map(([method, path]) => `${method} ${path}`),
+    ["POST /v1/keychain/drops", "POST /v1/composio/authorize", "POST /v1/keychain/asks"],
+  );
+  assert.deepEqual(posted[0]![2], { service: "vertex", envKey: "VERTEX_KEY", purpose: "p" });
+});
+
 test("subagents open exposes noComputer and preserves the internal restriction", async () => {
   const opened: Array<{ readOnly?: boolean }> = [];
   const emitted: Emitted[] = [];

@@ -6,8 +6,6 @@ import { createHash } from "node:crypto";
 import { mkdtempSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { type Core } from "../src/wiring.ts";
@@ -37,7 +35,6 @@ import type { Run } from "../src/runs/run-store.ts";
 import { createPostgresReplayDedupe } from "../src/auth/replay-dedupe.ts";
 
 const SECRET = "secret-drop-test-secret".repeat(3);
-const execFileAsync = promisify(execFile);
 
 describe("SecretDropStore", () => {
   it("mint → peek (non-consuming) → redeem (single-use)", async () => {
@@ -528,14 +525,15 @@ describe("/v1/keychain/drops — mint, form, redeem", async () => {
     assert.equal(ok.status, 200, "the same token in x-agent-capability mints");
   });
 
-  it("the secret-drop skill's mint command works as written", async () => {
+  it("the secret-drop skill's mint body works as written", async () => {
     const skill = readFileSync(new URL("../skills-seed/secret-drop/SKILL.md", import.meta.url), "utf8");
-    const start = skill.indexOf("```sh\n") + "```sh\n".length;
-    const command = skill.slice(start, skill.indexOf("```", start));
-    const { stdout } = await execFileAsync("sh", ["-c", command], {
-      env: { PATH: process.env.PATH, AGENT_API_URL: base, AGENT_API_TOKEN: await capFor("U_A") },
-    });
-    assert.match((JSON.parse(stdout) as { formPath: string }).formPath, /^\/drop\//);
+    const start = skill.indexOf("```json\n") + "```json\n".length;
+    const res = await post(
+      "/v1/keychain/drops",
+      JSON.parse(skill.slice(start, skill.indexOf("```", start))),
+      await capFor("U_A"),
+    );
+    assert.match(((await res.json()) as { formPath: string }).formPath, /^\/drop\//);
   });
 
   it("rejects a malformed fields[] at mint", async () => {
