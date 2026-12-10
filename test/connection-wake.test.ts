@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { createConnectionWake } from "../src/connectors/connection-wake.ts";
+import { createConnectionWake, privateWakeTarget } from "../src/connectors/connection-wake.ts";
 import { createDeliveryStore } from "../src/delivery/delivery-store.ts";
 import { createIdempotencyStore } from "../src/idempotency/idempotency-store.ts";
 import { createIdentityService } from "../src/identity/identity-service.ts";
-import { personalScope, type Session, type TurnRequest } from "../src/types.ts";
+import { personalScope, scopeId, type Session, type TurnRequest } from "../src/types.ts";
 import { testMap } from "./support/test-database.ts";
 
 const known: Record<string, Partial<Session>> = {
@@ -44,7 +44,7 @@ function harness(recent: string[]) {
   return { next, turns };
 }
 
-test("a new connection wakes the person's own web conversation once, never a shared or non-web one", async () => {
+test("a new connection wakes the person's own web conversation once, or the person's own DM that asked, never a shared one", async () => {
   const h = harness(["web:U1:recent"]);
   const turn = await h.next({ principal: "U1", connector: "gmail", linkId: "composio:ca_1", sessionId: "mine" });
   assert.equal(turn.conversation.threadRef, "web:U1:mine");
@@ -55,9 +55,37 @@ test("a new connection wakes the person's own web conversation once, never a sha
   assert.equal(shared.conversation.threadRef, "web:U1:recent");
   const slackDm = await h.next({ principal: "U1", connector: "exa", linkId: "composio:ca_3", sessionId: "slackDm" });
   assert.equal(slackDm.conversation.threadRef, "web:U1:recent");
+  const dm = { type: "discord", target: "D9", audienceScopeId: personalScope("U1") };
+  const asked = await h.next({
+    principal: "U1",
+    connector: "linear",
+    linkId: "oauth:n1",
+    target: { threadRef: "discord:dm:D9", destination: dm },
+  });
+  assert.equal(asked.conversation.threadRef, "discord:dm:D9");
+  assert.equal(asked.origin?.kind === "automation" ? asked.origin.destination?.target : null, "D9");
   h.next({ principal: "U1", connector: "gmail", linkId: "composio:ca_1", sessionId: "mine" });
   await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(h.turns.length, 3);
+  assert.equal(h.turns.length, 4);
+});
+
+test("only the person's own DM conversation captures a wake target when it mints a link", () => {
+  const dm = { type: "discord", target: "D9", audienceScopeId: personalScope("U1") };
+  const cap = {
+    actorId: "U1",
+    scopeId: personalScope("U1"),
+    threadRef: "discord:dm:D9",
+    origin: "conversation",
+    destination: dm,
+    exp: 0,
+  } as const;
+  assert.deepEqual(privateWakeTarget(cap), { threadRef: "discord:dm:D9", destination: dm });
+  for (const other of [
+    { destination: { ...dm, audienceScopeId: scopeId("channel", "C1") } },
+    { origin: "cron" as const },
+    { threadRef: "agent:main:subagent:abc" },
+  ])
+    assert.equal(privateWakeTarget({ ...cap, ...other }), undefined);
 });
 
 test("a person with no web conversation gets a new one for the wake", async () => {

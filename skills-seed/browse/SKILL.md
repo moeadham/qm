@@ -104,7 +104,7 @@ their handles in your keychain manifest and name them in `credentials` on every 
 2. **Registered to the person themselves** → if its handle is in your manifest, use it in
    `credentials`. Otherwise send an ask (step 3); they approve it on the card.
 3. **Registered to someone else** (the provider key usually lives with whoever set it up) →
-   send an ask: `POST /v1/keychain/asks` with the credential id and the person's words as
+   send an ask (see request-access): `ask_person` kind `access` with the credential id and the person's words as
    the purpose. Core DMs the owner and wakes this conversation when they answer; tell the
    person whose approval you're waiting on. The approved grant's handle then works in
    `credentials`.

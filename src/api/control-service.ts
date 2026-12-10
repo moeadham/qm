@@ -673,13 +673,12 @@ export function createControlService(app: App, scheduler?: Scheduler): ControlSe
     },
 
     async getCron(id, capability) {
-      if (!(await inInternalRoom(capability))) return { ok: false, code: "not_found", message: `no cron ${id}` };
-      const cron = await app.getCron(id);
-      if (!cron) return { ok: false, code: "not_found", message: `no cron ${id}` };
-      if (await administersCron(app, cron, capability)) return { ok: true, cron: await app.cronSharing(cron) };
+      const auth = await authorizedCron(id, capability, true);
+      if (auth.ok) return { ok: true, cron: await app.cronSharing(auth.cron) };
+      if (auth.code === "not_found") return auth;
       const { visible } = await app.listCronsForViewer(capability.actorId);
-      if (visible.some((c) => c.id === id)) return { ok: true, cron };
-      return { ok: false, code: "forbidden", message: "not your cron" };
+      const cron = visible.find((c) => c.id === id);
+      return cron ? { ok: true, cron } : { ok: false, code: "forbidden", message: "not your cron" };
     },
 
     async getCronRuns(id, req, capability) {
@@ -797,7 +796,7 @@ export function createControlService(app: App, scheduler?: Scheduler): ControlSe
     },
 
     async setCronEnabled(id, enabled, capability) {
-      const auth = await authorizedCron(id, capability, false, enabled ? administersCron : retiresCron);
+      const auth = await authorizedCron(id, capability, !enabled, enabled ? administersCron : retiresCron);
       if (!auth.ok) return auth;
       if (auth.cron.enabled === enabled) return { ok: true, cron: auth.cron };
       await app.setCronEnabled(id, enabled);

@@ -372,6 +372,44 @@ test("delegated human origin keeps its identity boundaries", async () => {
   assert.equal(await delegatedAuthorization(r.run.request, r), undefined);
 });
 
+test("a helper inherits person authority from a trusted Discord room", async () => {
+  const r = await rig();
+  const room: Conversation = {
+    kind: "channel",
+    channelRef: "C1",
+    threadRef: "discord:ch:C1:T1",
+    audience: [actor],
+  };
+  const roomScope = scopeId("channel", "C1");
+  const session = await r.sessions.getOrCreateByThread(room.threadRef, "channel", roomScope, undefined, "discord");
+  const parent = await r.runs.enqueue({
+    sessionId: room.threadRef,
+    request: {
+      actor,
+      conversation: room,
+      surface: "discord",
+      origin: { kind: "ambient", live: true },
+      text: "file it",
+    },
+  });
+  const api = testSessionSyscalls({ ...r, maxAttempts: 3 }).forTurn({
+    session,
+    scopeId: roomScope,
+    request: { ...parent.run.request, runId: parent.run.id },
+  });
+  const opened = await api.open({ task: "file it", persistent: true });
+  assert.ok(opened.ok);
+  const child = await freshSession(r.sessions, opened.sessionId);
+  const run = (await r.runs.inFlightForThread(child.threadRef))[0]!;
+  const trustedChatRoom = async (surface: string, channelRef: string) => surface === "discord" && channelRef === "C1";
+  assert.equal(await delegatedAuthorization(run.request, r), undefined);
+  assert.deepEqual(await delegatedAuthorization(run.request, { ...r, trustedChatRoom }), {
+    origin: { kind: "ambient", live: true },
+    surface: "discord",
+  });
+  assert.equal(await delegatedAuthorization(run.request, { ...r, trustedChatRoom: async () => false }), undefined);
+});
+
 test("read-only delegation proves model authority without becoming live delegated authority", async () => {
   const r = await delegatedHumanRig({ readOnly: true });
   assert.equal(await delegatedAuthorization(r.run.request, r), undefined);

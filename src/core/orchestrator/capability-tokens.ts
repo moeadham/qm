@@ -259,6 +259,8 @@ async function mintControlPlaneTokens(
         {
           ...scopeAttestation,
           ...runBinding,
+          ...(defaultDestination ? { destination: defaultDestination } : {}),
+          origin,
           aud: OAUTH_CONSENT_AUD,
           exp: sandboxTokenExpiry,
         },

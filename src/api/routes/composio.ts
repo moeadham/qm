@@ -1,3 +1,4 @@
+import type { WakeTarget } from "../../connectors/connection-wake.ts";
 import { LRUCache } from "lru-cache";
 import { hasSlackAccount } from "./slack-composio.ts";
 import { actionApproved } from "../action-approval.ts";
@@ -563,7 +564,7 @@ export interface ComposioReturn {
   url: string | null;
   toolkit: string;
   expiresAt: number;
-  wake?: { principal: string; accountId: string; sessionId: string | null };
+  wake?: { principal: string; accountId: string; sessionId: string | null; target?: WakeTarget };
 }
 
 export function wakeComposioLink(ctx: ApiCtx, saved: ComposioReturn | null): void {
@@ -573,6 +574,7 @@ export function wakeComposioLink(ctx: ApiCtx, saved: ComposioReturn | null): voi
       connector: saved.toolkit,
       linkId: `composio:${saved.wake.accountId}`,
       sessionId: saved.wake.sessionId,
+      ...(saved.wake.target ? { target: saved.wake.target } : {}),
     });
 }
 

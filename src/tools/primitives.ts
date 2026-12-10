@@ -226,6 +226,7 @@ export interface ToolContext extends SurfaceToolDeps {
   editSideChatSource?: SideChatSourceEdit;
   admin?: AdminToolAccess;
   selfApi?: SelfApiCall;
+  consentApi?: SelfApiCall;
   runtime?(request: RuntimeRequest, signal?: AbortSignal): Promise<RuntimeResult>;
   attach: AttachFiles;
   sessionSyscalls?: SessionSyscalls;
@@ -517,6 +518,7 @@ export interface ToolContextDeps {
   desktopCall?: DesktopCall | undefined;
   admin?: AdminToolAccess;
   selfApi?: SelfApiCall;
+  consentApi?: SelfApiCall;
   sandbox: Sandbox;
   commandCredentials?: readonly CommandCredential[];
   resolveCommandCredentials?: (handles: readonly string[]) => Promise<readonly CommandCredential[]>;
@@ -820,6 +822,7 @@ export function createToolContext(deps: ToolContextDeps): ToolContext {
   return {
     ...(deps.admin ? { admin: deps.admin } : {}),
     ...(deps.selfApi ? { selfApi: deps.selfApi } : {}),
+    ...(deps.consentApi ? { consentApi: deps.consentApi } : {}),
     ...(deps.toolOutput ? { toolOutput: deps.toolOutput } : {}),
     ...(deps.editingApp
       ? {

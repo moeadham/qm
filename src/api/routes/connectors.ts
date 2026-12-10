@@ -27,7 +27,7 @@ import { sendJson, sendRedirect } from "../http.ts";
 import { audit, isObj, requirePersonAuthority, resolveSelfRead } from "./shared.ts";
 import type { ApiCtx, BaseCtx, Route } from "./route.ts";
 import { forInboxLoopsPeople } from "./loops.ts";
-import { returnPathSession } from "../../connectors/connection-wake.ts";
+import { privateWakeTarget, returnPathSession } from "../../connectors/connection-wake.ts";
 
 const OAUTH_STATE_MAX_AGE_MS = 10 * 60_000;
 function oauthStateSecret(deps: ServerDeps, signingSecret: string | undefined): string {
@@ -194,16 +194,19 @@ async function oauthCallback(ctx: BaseCtx): Promise<void> {
       resource: provider,
       scopeLabel: state.principalId,
     });
+    const consent =
+      state.consentLinkId && deps.consentLinks
+        ? await deps.consentLinks.redeem(state.consentLinkId).catch(swallowAs("connectors: redeem consent link", null))
+        : null;
+    const wakeTarget = consent?.ok ? consent.rec.wakeTarget : undefined;
     if (!linkedBefore)
       deps.connectionWake({
         principal: state.principalId,
         connector: oauthProvider(provider)?.label ?? provider,
         linkId: `oauth:${state.nonce}`,
         sessionId: returnPathSession(state.returnTo),
+        ...(wakeTarget ? { target: wakeTarget } : {}),
       });
-    if (state.consentLinkId && deps.consentLinks) {
-      await deps.consentLinks.redeem(state.consentLinkId).catch(swallowAs("connectors: redeem consent link", null));
-    }
     if (state.returnTo) {
       const dest = new URL(state.returnTo, "http://localhost");
       dest.searchParams.set("connector", provider);
@@ -359,6 +362,7 @@ async function consentMint(ctx: ApiCtx): Promise<void> {
   const returnTo =
     safeReturnTo(typeof b.returnTo === "string" ? b.returnTo : null) ??
     (deps.portalUrl ? keychainRowPath(provider) : undefined);
+  const wakeTarget = privateWakeTarget(capability);
   const { linkId } = await deps.consentLinks.mint({
     principalId: capability.actorId,
     orgId: configOrgId(),
@@ -366,6 +370,7 @@ async function consentMint(ctx: ApiCtx): Promise<void> {
     accountType,
     redirectUri,
     ...(returnTo ? { returnTo } : {}),
+    ...(wakeTarget ? { wakeTarget } : {}),
   });
   audit(ctx, {
     principalId: capability.actorId,

@@ -1,5 +1,5 @@
 import { isAgentReply, type Item, proseText } from "./items.ts";
-import { isSessionTurn, sessionTurnOrigin } from "../core/turn-origin.ts";
+import { inTrustedRoom, internalRoom, isSessionTurn, sessionTurnOrigin, spokenByPerson } from "../core/turn-origin.ts";
 import type { SessionMailbox, SessionMessage } from "./session-mailbox.ts";
 import { conversationScope } from "../resolution/resolution-service.ts";
 import { ambientActorId } from "../resolution/ambient-wake.ts";
@@ -81,7 +81,11 @@ export function isPersonFire(request: Pick<OrchestratorInput, "origin" | "botAct
 
 export async function delegatedAuthorization(
   request: OrchestratorInput,
-  deps: { runs: Pick<RunStore, "get">; sessions: Pick<SessionStore, "get" | "getByThread"> },
+  deps: {
+    runs: Pick<RunStore, "get">;
+    sessions: Pick<SessionStore, "get" | "getByThread">;
+    trustedChatRoom?: (surface: string, channelRef: string) => Promise<boolean>;
+  },
   options: { allowReadOnly?: boolean } = {},
 ): Promise<Pick<OrchestratorInput, "origin" | "surface"> | undefined> {
   const seen = new Set<string>();
@@ -130,17 +134,20 @@ export async function delegatedAuthorization(
       current.conversation.audience.some((person) => !audience.has(person.id))
     )
       return;
-    const internal =
-      parent.conversation.audience.every((person) => person.type === "internal") &&
-      (parent.conversation.kind === "dm" ||
-        (!!parent.conversation.publishMembers?.length &&
-          parent.conversation.publishMembers.every((person) => person.type === "internal")));
+    const internalPeople = parent.conversation.audience.every((person) => person.type === "internal");
+    const authorized =
+      parent.origin.kind === "human" ||
+      isPersonFire(parent) ||
+      (parent.origin.kind === "ambient" && parent.origin.live === true && parent.conversation.kind !== "dm");
     if (
       !isSessionTurn(parent) &&
-      internal &&
-      (parent.origin.kind === "human" ||
-        isPersonFire(parent) ||
-        (parent.origin.kind === "ambient" && parent.origin.live === true && parent.conversation.kind !== "dm"))
+      internalPeople &&
+      authorized &&
+      internalRoom(
+        parent.conversation,
+        parent.origin,
+        spokenByPerson(parent.origin) && (await inTrustedRoom(parent, child.scopeId, deps.trustedChatRoom)),
+      )
     )
       return { origin: parent.origin, surface: parent.surface };
     current = parent;

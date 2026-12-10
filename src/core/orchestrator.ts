@@ -85,7 +85,8 @@ import {
   firesOnOwnersModel,
   runStarter,
   spokenByPerson,
-  trustedRoomSurface,
+  inTrustedRoom,
+  internalRoom,
 } from "./turn-origin.ts";
 import { resolveTurnFastMode, turnRuntimePurpose } from "./turn-options.ts";
 import { orgId } from "../config.ts";
@@ -558,27 +559,23 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
       const sessionTurn = isSessionTurn(input);
       const humanInput = humanTurn && !sessionTurn;
       const scopeId = deps.resolution.scopeFor(conversation, actor);
-      const roomSurface = trustedRoomSurface(input, scopeId);
-      const inTrustedRoom =
-        !!roomSurface && (await deps.trustedChatRoom?.(roomSurface, conversation.channelRef!)) === true;
+      const roomTrusted = await inTrustedRoom(input, scopeId, deps.trustedChatRoom);
       const internalPeople = deps.identity.audienceIsAllInternal(conversation.audience);
-      const trustedRoom = inTrustedRoom && spokenByPerson(input.origin);
-      const trustedCronRoom = inTrustedRoom && internalPeople && !trustedRoom;
-      const allInternal =
-        internalPeople &&
-        (conversation.kind === "dm" ||
-          trustedRoom ||
-          (!!conversation.publishMembers?.length && conversation.publishMembers.every((p) => p.type === "internal")));
+      const trustedRoom = roomTrusted && spokenByPerson(input.origin);
+      const trustedCronRoom = roomTrusted && internalPeople && !trustedRoom;
+      const allInternal = internalPeople && internalRoom(conversation, input.origin, roomTrusted);
       const authoredDetection =
         input.origin.kind === "ambient" && input.origin.live === true && conversation.kind !== "dm";
-      const delegated =
-        !external && deps.runs
-          ? await delegatedAuthorization(input, { runs: deps.runs, sessions: deps.sessions })
-          : undefined;
+      const delegationDeps = deps.runs && {
+        runs: deps.runs,
+        sessions: deps.sessions,
+        ...(deps.trustedChatRoom ? { trustedChatRoom: deps.trustedChatRoom } : {}),
+      };
+      const delegated = !external && delegationDeps ? await delegatedAuthorization(input, delegationDeps) : undefined;
       const delegatedOrigin = delegated?.origin;
       const readOnlyDelegation =
-        !delegated && !external && deps.runs && input.readOnly
-          ? await delegatedAuthorization(input, { runs: deps.runs, sessions: deps.sessions }, { allowReadOnly: true })
+        !delegated && !external && delegationDeps && input.readOnly
+          ? await delegatedAuthorization(input, delegationDeps, { allowReadOnly: true })
           : undefined;
       const authorizationOrigin = sessionTurn ? (delegatedOrigin ?? { kind: "automation" as const }) : input.origin;
       const internalAudience = allInternal && !external;
@@ -1992,7 +1989,12 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
           ...(deps.apiBaseUrl && connectorEnv.AGENT_API_TOKEN
             ? {
                 ...(securityPolicy.posture !== "strict"
-                  ? { selfApi: createSelfApiCall(deps.apiBaseUrl, connectorEnv.AGENT_API_TOKEN) }
+                  ? {
+                      selfApi: createSelfApiCall(deps.apiBaseUrl, connectorEnv.AGENT_API_TOKEN),
+                      ...(connectorEnv.AGENT_OAUTH_CONSENT_TOKEN
+                        ? { consentApi: createSelfApiCall(deps.apiBaseUrl, connectorEnv.AGENT_OAUTH_CONSENT_TOKEN) }
+                        : {}),
+                    }
                   : {}),
                 admin: {
                   call: createAdminCall(deps.apiBaseUrl, connectorEnv.AGENT_API_TOKEN),

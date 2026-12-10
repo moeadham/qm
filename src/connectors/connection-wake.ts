@@ -2,7 +2,10 @@ import { randomUUID } from "node:crypto";
 import { runTrigger, type TriggerDeps } from "../triggers/run-trigger.ts";
 import type { SessionStore } from "../sessions/session-store.ts";
 import { buildEventWakeEnvelope } from "../wake/wake-envelope.ts";
-import { scopeId } from "../types.ts";
+import { scopeId, type Destination } from "../types.ts";
+import type { CapabilityClaims } from "../auth/capability-token.ts";
+import { resolveCapabilityDestination } from "../api/capability-destination.ts";
+import { isSubagentThreadRef } from "../sessions/session-syscalls.ts";
 import { reportFailureAs } from "../util/errors.ts";
 
 interface NewConnection {
@@ -10,6 +13,22 @@ interface NewConnection {
   connector: string;
   linkId: string;
   sessionId?: string | null;
+  target?: WakeTarget;
+}
+
+export interface WakeTarget {
+  threadRef: string;
+  destination: Destination;
+}
+
+export function privateWakeTarget(capability: CapabilityClaims | undefined): WakeTarget | undefined {
+  if (!capability?.threadRef || capability.origin !== "conversation" || isSubagentThreadRef(capability.threadRef))
+    return undefined;
+  const resolved = resolveCapabilityDestination(capability, undefined);
+  const destination = resolved.ok ? resolved.destination : undefined;
+  return destination?.audienceScopeId === scopeId("personal", capability.actorId)
+    ? { threadRef: capability.threadRef, destination }
+    : undefined;
 }
 
 export type ConnectionWake = (connection: NewConnection) => void;
@@ -55,8 +74,9 @@ export function createConnectionWake(deps: TriggerDeps & { sessions: WakeSession
     return created.threadRef;
   };
   return (connection) =>
-    void conversation(connection.principal, connection.sessionId ?? null)
-      .then((threadRef) =>
+    void (async () =>
+      connection.target ?? { threadRef: await conversation(connection.principal, connection.sessionId ?? null) })()
+      .then(({ threadRef, ...target }) =>
         runTrigger(deps, {
           owner: connection.principal,
           ownerScopeId: scopeId("personal", connection.principal),
@@ -65,6 +85,7 @@ export function createConnectionWake(deps: TriggerDeps & { sessions: WakeSession
           fireKey: `connection:${connection.linkId}`,
           surface: "connection",
           threadRef,
+          ...("destination" in target ? { destination: target.destination } : {}),
         }),
       )
       .then((outcome) => {
