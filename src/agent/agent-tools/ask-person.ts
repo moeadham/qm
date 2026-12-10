@@ -6,6 +6,7 @@ import { text, type ToolKit } from "./kit.ts";
 const ROUTES = {
   secret: "/v1/keychain/drops",
   app: "/v1/composio/authorize",
+  connect: "/v1/connectors/oauth/consent/mint",
   access: "/v1/keychain/asks",
 } as const;
 
@@ -19,15 +20,16 @@ export function askPersonTool(kit: ToolKit) {
     description:
       "Ask a person for something only they can give, without running a command. " +
       "secret: a one-time link that saves a new credential (body as in the secret-drop skill). " +
-      "app: a sign-in link that connects one of their apps (body {toolkit}, as in the composio skill). " +
+      "app: a sign-in link that connects one of their apps through Composio (body {toolkit}, as in the composio skill). " +
+      "connect: a sign-in link for an app the org connects directly, for this person only (body {provider}, as in the connect-apps skill). " +
       "access: an approval card asking a credential's owner for access (body as in the request-access skill). " +
       "Returns the API response; relay any url exactly as returned.",
     parameters: Type.Object({
-      kind: Type.Union([Type.Literal("secret"), Type.Literal("app"), Type.Literal("access")]),
+      kind: Type.Union([Type.Literal("secret"), Type.Literal("app"), Type.Literal("connect"), Type.Literal("access")]),
       body: Type.Record(Type.String(), Type.Unknown()),
     }),
     async execute(callId, params: { kind: AskKind; body: Record<string, unknown> }) {
-      const selfApi = ref.current!.selfApi!;
+      const selfApi = (params.kind === "connect" ? ref.current!.consentApi : undefined) ?? ref.current!.selfApi!;
       await recordCall(callId, { tool: "ask_person", ...params });
       let response;
       try {
