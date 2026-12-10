@@ -27,6 +27,27 @@ export function trustedRoomSurface(
     : undefined;
 }
 
+export async function inTrustedRoom(
+  input: Parameters<typeof trustedRoomSurface>[0],
+  scopeId: ScopeId,
+  trustedChatRoom: ((surface: string, channelRef: string) => Promise<boolean>) | undefined,
+): Promise<boolean> {
+  const surface = trustedRoomSurface(input, scopeId);
+  return !!surface && (await trustedChatRoom?.(surface, input.conversation.channelRef!)) === true;
+}
+
+export function internalRoom(
+  conversation: { kind: string; publishMembers?: ReadonlyArray<{ type: string }> },
+  origin: TurnOrigin,
+  trustedRoom: boolean,
+): boolean {
+  return (
+    conversation.kind === "dm" ||
+    (trustedRoom && spokenByPerson(origin)) ||
+    (!!conversation.publishMembers?.length && conversation.publishMembers.every((p) => p.type === "internal"))
+  );
+}
+
 export function firesOnOwnersModel(request: Partial<Pick<TurnRequest, "origin" | "surface">>): boolean {
   return (
     request.origin?.kind === "automation" &&

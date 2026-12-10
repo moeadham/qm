@@ -1,5 +1,5 @@
 import { isAgentReply, type Item, proseText } from "./items.ts";
-import { isSessionTurn, sessionTurnOrigin, spokenByPerson, trustedRoomSurface } from "../core/turn-origin.ts";
+import { inTrustedRoom, internalRoom, isSessionTurn, sessionTurnOrigin, spokenByPerson } from "../core/turn-origin.ts";
 import type { SessionMailbox, SessionMessage } from "./session-mailbox.ts";
 import { conversationScope } from "../resolution/resolution-service.ts";
 import { ambientActorId } from "../resolution/ambient-wake.ts";
@@ -139,16 +139,17 @@ export async function delegatedAuthorization(
       parent.origin.kind === "human" ||
       isPersonFire(parent) ||
       (parent.origin.kind === "ambient" && parent.origin.live === true && parent.conversation.kind !== "dm");
-    if (!isSessionTurn(parent) && internalPeople && authorized) {
-      const roomSurface = spokenByPerson(parent.origin) ? trustedRoomSurface(parent, child.scopeId) : undefined;
-      if (
-        parent.conversation.kind === "dm" ||
-        (!!parent.conversation.publishMembers?.length &&
-          parent.conversation.publishMembers.every((person) => person.type === "internal")) ||
-        (!!roomSurface && (await deps.trustedChatRoom?.(roomSurface, parent.conversation.channelRef!)) === true)
+    if (
+      !isSessionTurn(parent) &&
+      internalPeople &&
+      authorized &&
+      internalRoom(
+        parent.conversation,
+        parent.origin,
+        spokenByPerson(parent.origin) && (await inTrustedRoom(parent, child.scopeId, deps.trustedChatRoom)),
       )
-        return { origin: parent.origin, surface: parent.surface };
-    }
+    )
+      return { origin: parent.origin, surface: parent.surface };
     current = parent;
   }
 }

@@ -59,6 +59,7 @@ Call `ask_person` with kind `secret` and this body:
 { "memoryBrain": "acme-personal", "purpose": "connect the Acme personal memory brain" }
 ```
 
+- Without `ask_person`, POST this body the same way as above.
 - Only `memoryBrain` and `purpose`: no `service`, `fields`, `envKey` or `onBehalfOf`.
 - The form shows them where memory goes (the brain and who is bound to it) before they submit.
 - The secret goes straight to QM's memory registry. It never enters a keychain, can't be granted

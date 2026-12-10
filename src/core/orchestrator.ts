@@ -85,7 +85,8 @@ import {
   firesOnOwnersModel,
   runStarter,
   spokenByPerson,
-  trustedRoomSurface,
+  inTrustedRoom,
+  internalRoom,
 } from "./turn-origin.ts";
 import { resolveTurnFastMode, turnRuntimePurpose } from "./turn-options.ts";
 import { orgId } from "../config.ts";
@@ -558,17 +559,11 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
       const sessionTurn = isSessionTurn(input);
       const humanInput = humanTurn && !sessionTurn;
       const scopeId = deps.resolution.scopeFor(conversation, actor);
-      const roomSurface = trustedRoomSurface(input, scopeId);
-      const inTrustedRoom =
-        !!roomSurface && (await deps.trustedChatRoom?.(roomSurface, conversation.channelRef!)) === true;
+      const roomTrusted = await inTrustedRoom(input, scopeId, deps.trustedChatRoom);
       const internalPeople = deps.identity.audienceIsAllInternal(conversation.audience);
-      const trustedRoom = inTrustedRoom && spokenByPerson(input.origin);
-      const trustedCronRoom = inTrustedRoom && internalPeople && !trustedRoom;
-      const allInternal =
-        internalPeople &&
-        (conversation.kind === "dm" ||
-          trustedRoom ||
-          (!!conversation.publishMembers?.length && conversation.publishMembers.every((p) => p.type === "internal")));
+      const trustedRoom = roomTrusted && spokenByPerson(input.origin);
+      const trustedCronRoom = roomTrusted && internalPeople && !trustedRoom;
+      const allInternal = internalPeople && internalRoom(conversation, input.origin, roomTrusted);
       const authoredDetection =
         input.origin.kind === "ambient" && input.origin.live === true && conversation.kind !== "dm";
       const delegationDeps = deps.runs && {
