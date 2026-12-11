@@ -404,6 +404,30 @@ test("webhook fire accounting failures remain contained when recording the failu
   assert.equal((await webhooks.get(wh.id))?.lastError, undefined);
 });
 
+test("events sharing a conversationKey value continue one conversation; others start their own", async () => {
+  const { webhooks, calls, receiver } = agent();
+  const wh = await webhooks.create({
+    ownerScopeId: scopeId("personal", "U1"),
+    owner: "U1",
+    createdBy: "U1",
+    action: "work the session",
+    verification: { scheme: "github", secret: SECRET },
+  });
+  const deliver = async (session: string, n: number) => {
+    await receiver.deliver(wh.id, githubReq(JSON.stringify({ agentSession: { id: session }, n }), `d-${n}`));
+    await flush();
+    return calls.at(-1)!.conversation.threadRef;
+  };
+  assert.notEqual(await deliver("s1", 1), await deliver("s1", 2));
+  await webhooks.update(wh.id, { conversationKey: "agentSession.id" });
+  const first = await deliver("s1", 3);
+  assert.equal(first, `webhook:${wh.id}:s1`);
+  assert.equal(await deliver("s1", 4), first);
+  assert.equal(await deliver("s2", 5), `webhook:${wh.id}:s2`);
+  const recorded = (await webhooks.listEvents(wh.id)).flatMap((e) => (e.threadRef ? [e.threadRef] : []));
+  assert.deepEqual(recorded.sort(), [`webhook:${wh.id}:s1`, `webhook:${wh.id}:s1`, `webhook:${wh.id}:s2`]);
+});
+
 test("an edited task applies to the next delivery at the same URL and secret", async () => {
   const { webhooks, calls, receiver } = agent();
   const wh = await webhooks.create({

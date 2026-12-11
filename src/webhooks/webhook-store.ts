@@ -19,11 +19,13 @@ export interface CreateWebhookInput extends CreateTriggerInput {
   action: string;
   verification: Webhook["verification"];
   filters?: Webhook["filters"];
+  conversationKey?: string;
 }
 
 export interface WebhookPatch {
   title?: string;
   action?: string;
+  conversationKey?: string | null;
 }
 
 export interface WebhookEvent {
@@ -31,6 +33,7 @@ export interface WebhookEvent {
   receivedAt: number;
   payload: string;
   pending?: boolean;
+  threadRef?: string;
 }
 
 export interface WebhookHistory {
@@ -77,9 +80,7 @@ export function createWebhookStore(backing: DurableMap<Webhook>, history: Durabl
         if (!value.events.some((e) => e.deliveryId === deliveryId && e.pending)) return value;
         return {
           events: value.events.map((e) =>
-            e.deliveryId === deliveryId
-              ? { deliveryId: e.deliveryId, receivedAt: e.receivedAt, payload: e.payload }
-              : e,
+            e.deliveryId === deliveryId ? (({ pending: _settled, ...settled }) => settled)(e) : e,
           ),
         };
       });
@@ -118,6 +119,7 @@ export function createWebhookStore(backing: DurableMap<Webhook>, history: Durabl
         throw new Error("every webhook filter requires a path and at least one value");
       }
       const filters = input.filters?.length ? input.filters : undefined;
+      const conversationKey = input.conversationKey?.trim() || undefined;
       const title = normalizeTitle(input.title);
       const contentId = hashId([
         contentPart(input.owner),
@@ -125,6 +127,7 @@ export function createWebhookStore(backing: DurableMap<Webhook>, history: Durabl
         contentPart(input.action),
         contentPart(input.verification),
         contentPart(filters),
+        ...(conversationKey ? [contentPart(conversationKey)] : []),
         contentPart(input.destination),
         ...(title ? [contentPart(title)] : []),
       ]);
@@ -134,6 +137,7 @@ export function createWebhookStore(backing: DurableMap<Webhook>, history: Durabl
         action: input.action,
         verification: input.verification,
         ...(filters ? { filters } : {}),
+        ...(conversationKey ? { conversationKey } : {}),
       }));
       if (webhook.enabled) return webhook;
       await setTriggerEnabled(backing, webhook.id, true);
@@ -149,6 +153,7 @@ export function createWebhookStore(backing: DurableMap<Webhook>, history: Durabl
       return backing.merge(id, {
         ...(patch.title !== undefined ? { title: normalizeTitle(patch.title) } : {}),
         ...(patch.action !== undefined ? { action: patch.action } : {}),
+        ...(patch.conversationKey !== undefined ? { conversationKey: patch.conversationKey?.trim() || undefined } : {}),
       });
     },
     async recordFire(id, info) {

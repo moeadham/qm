@@ -85,6 +85,7 @@ export interface Webhook extends TriggerBase {
   action: string;
   verification: WebhookVerification;
   filters?: WebhookFilter[];
+  conversationKey?: string;
   lastDeliveryId?: string;
   lastError?: string;
 }

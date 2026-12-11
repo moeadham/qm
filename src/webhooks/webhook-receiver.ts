@@ -50,6 +50,11 @@ function getPath(obj: unknown, path: string): unknown {
   return path.split(".").reduce<unknown>((o, k) => (isObj(o) ? o[k] : undefined), obj);
 }
 
+function conversationThread(wh: Webhook, parsed: unknown): string | undefined {
+  const value = wh.conversationKey ? getPath(parsed, wh.conversationKey) : undefined;
+  return (typeof value === "string" && value) || typeof value === "number" ? `webhook:${wh.id}:${value}` : undefined;
+}
+
 function passesFilters(filters: Webhook["filters"], parsed: unknown): boolean {
   if (!filters || filters.length === 0) return true;
   return filters.every((f) => {
@@ -110,6 +115,7 @@ export function createWebhookReceiver(deps: WebhookReceiverDeps): WebhookReceive
     event: { input: string; securityScreenData: string },
     deliveryId: string,
     fireKey: string,
+    threadRef: string | undefined,
   ): Promise<void> {
     const destination: Destination | undefined = wh.destination;
     const settle = () =>
@@ -124,6 +130,7 @@ export function createWebhookReceiver(deps: WebhookReceiverDeps): WebhookReceive
           input: event.input,
           securityScreenData: event.securityScreenData,
           fireKey,
+          ...(threadRef ? { threadRef } : {}),
           surface: "webhook",
           sourceId: wh.id,
           redrivesHandOff: true,
@@ -180,14 +187,16 @@ export function createWebhookReceiver(deps: WebhookReceiverDeps): WebhookReceive
 
       const receivedAt = now();
       const event = renderEvent(wh, deliveryId, parsed, req.rawBody, new Date(receivedAt));
+      const threadRef = conversationThread(wh, parsed);
       await deps.webhooks.recordEvent(wh.id, {
         deliveryId,
         receivedAt,
         payload: event.securityScreenData,
         pending: true,
+        ...(threadRef ? { threadRef } : {}),
       });
 
-      void dispatch(wh, event, deliveryId, fireKey);
+      void dispatch(wh, event, deliveryId, fireKey, threadRef);
 
       return { status: 202 };
     },
@@ -217,6 +226,7 @@ export function createWebhookReceiver(deps: WebhookReceiverDeps): WebhookReceive
             buildEvent(wh, event.deliveryId, event.payload, new Date(event.receivedAt)),
             event.deliveryId,
             fireKey,
+            event.threadRef,
           );
         }
       });
