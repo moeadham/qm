@@ -605,6 +605,7 @@ export function createTurnMethods(
         ...(dedupKey ? { dedupKey } : {}),
         routed: Boolean(req.approval || req.spawned || replay),
         ...(req.botActor ? { bot: true } : {}),
+        ...(origin.kind === "automation" && req.midTurn === "steer" ? { steer: true } : {}),
       };
       const notShared = approvedRequest
         ? undefined

@@ -318,25 +318,33 @@ test("linear rejects signed untimed deliveries and threads an agent session's ev
     assert.equal((await deliver(rawBody)).status, 401);
   await flush();
   assert.equal(calls.length, 0);
-  const threads: string[] = [];
-  for (const [type, id] of [
-    ["AgentSessionEvent", "s1"],
-    ["AgentSessionEvent", "s1"],
-    ["AgentSessionEvent", "s2"],
-    ["Issue", "s1"],
-  ]) {
-    const body = { type, agentSession: { id }, n: threads.length, webhookTimestamp: Date.now() };
-    assert.equal((await deliver(JSON.stringify(body))).status, 202);
+  const thread = (n: number) => `webhook:${wh.id}:conversation:s${n}`;
+  const runs: string[] = [];
+  for (const [type, action, id, queued] of [
+    ["AgentSessionEvent", "created", "s1", false],
+    ["AgentSessionEvent", "prompted", "s1", false],
+    ["AgentSessionEvent", "prompted", "s1", true],
+    ["AgentSessionEvent", "created", "s2", false],
+    ["Issue", "update", "s1", false],
+  ] as const) {
+    const event = { type, action, agentSession: { id }, agentActivity: { queued }, webhookTimestamp: Date.now() };
+    assert.equal((await deliver(JSON.stringify(event))).status, 202);
     await flush();
-    threads.push(calls.at(-1)!.conversation.threadRef);
+    runs.push(`${calls.at(-1)!.conversation.threadRef} ${calls.at(-1)!.midTurn ?? "-"}`);
   }
+  const expected = [
+    [1, "queue"],
+    [1, "steer"],
+    [1, "queue"],
+    [2, "queue"],
+  ] as const;
   assert.deepEqual(
-    threads.slice(0, 3),
-    [1, 1, 2].map((n) => `webhook:${wh.id}:conversation:s${n}`),
+    runs.slice(0, 4),
+    expected.map(([n, mode]) => `${thread(n)} ${mode}`),
   );
-  assert.doesNotMatch(threads[3]!, /:conversation:/);
-  const settled = (await webhooks.listEvents(wh.id)).filter((e) => !e.pending && e.threadRef === threads[0]);
-  assert.equal(settled.length, 2);
+  assert.match(runs[4]!, /^webhook:[^:]+:[0-9a-f]+ -$/);
+  const settled = (await webhooks.listEvents(wh.id)).filter((e) => !e.pending && e.threadRef === thread(1));
+  assert.equal(settled.length, 3);
 });
 
 const historyWebhook = {

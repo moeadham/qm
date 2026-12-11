@@ -24,6 +24,9 @@ test("a message already routed once, or from automation or a direct caller, is a
   assert.deepEqual(routeIncoming({ ...person, routed: true }, live, steer), { kind: "turn", reason: "not-mid-turn" });
   for (const origin of ["automation", "direct"] as const)
     assert.deepEqual(routeIncoming({ ...person, origin }, live, steer), { kind: "turn", reason: "not-mid-turn" });
+  const reply = { ...person, origin: "automation", person: false, steer: true } as const;
+  assert.deepEqual(routeIncoming(reply, { ...live, origin: "automation" }, steer), { kind: "steer" });
+  assert.deepEqual(routeIncoming(reply, live, { midTurn: "queue" }), { kind: "turn", reason: "queue-preference" });
 });
 
 test("a different model account queues; a personal account steers only its owner's turn", () => {

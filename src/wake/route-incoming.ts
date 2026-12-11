@@ -22,6 +22,7 @@ export interface Incoming {
   dedupKey?: string;
   routed: boolean;
   bot?: boolean;
+  steer?: boolean;
 }
 
 export type LiveTurn =
@@ -57,7 +58,10 @@ export type IncomingRoute =
   { kind: "turn"; reason: TurnReason } | { kind: "steer" } | { kind: "abort" } | { kind: "drop"; reason: "empty" };
 
 export function mayMeetLiveTurn(message: Incoming): boolean {
-  return !message.routed && (message.origin === "human" || message.origin === "ambient");
+  return (
+    !message.routed &&
+    (message.origin === "human" || message.origin === "ambient" || (message.origin === "automation" && !!message.steer))
+  );
 }
 
 export function stopsLiveWork(message: Pick<Incoming, "origin" | "text" | "selfHandle">, fromStarter = false): boolean {
