@@ -38,12 +38,11 @@ export async function inTrustedRoom(
 
 export function internalRoom(
   conversation: { kind: string; publishMembers?: ReadonlyArray<{ type: string }> },
-  origin: TurnOrigin,
   trustedRoom: boolean,
 ): boolean {
   return (
     conversation.kind === "dm" ||
-    (trustedRoom && spokenByPerson(origin)) ||
+    trustedRoom ||
     (!!conversation.publishMembers?.length && conversation.publishMembers.every((p) => p.type === "internal"))
   );
 }

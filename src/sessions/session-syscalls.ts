@@ -1,5 +1,5 @@
 import { isAgentReply, type Item, proseText } from "./items.ts";
-import { inTrustedRoom, internalRoom, isSessionTurn, sessionTurnOrigin, spokenByPerson } from "../core/turn-origin.ts";
+import { inTrustedRoom, internalRoom, isSessionTurn, sessionTurnOrigin } from "../core/turn-origin.ts";
 import type { SessionMailbox, SessionMessage } from "./session-mailbox.ts";
 import { conversationScope } from "../resolution/resolution-service.ts";
 import { ambientActorId } from "../resolution/ambient-wake.ts";
@@ -143,11 +143,7 @@ export async function delegatedAuthorization(
       !isSessionTurn(parent) &&
       internalPeople &&
       authorized &&
-      internalRoom(
-        parent.conversation,
-        parent.origin,
-        spokenByPerson(parent.origin) && (await inTrustedRoom(parent, child.scopeId, deps.trustedChatRoom)),
-      )
+      internalRoom(parent.conversation, await inTrustedRoom(parent, child.scopeId, deps.trustedChatRoom))
     )
       return { origin: parent.origin, surface: parent.surface };
     current = parent;

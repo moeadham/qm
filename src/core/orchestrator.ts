@@ -561,9 +561,6 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
       const scopeId = deps.resolution.scopeFor(conversation, actor);
       const roomTrusted = await inTrustedRoom(input, scopeId, deps.trustedChatRoom);
       const internalPeople = deps.identity.audienceIsAllInternal(conversation.audience);
-      const trustedRoom = roomTrusted && spokenByPerson(input.origin);
-      const trustedCronRoom = roomTrusted && internalPeople && !trustedRoom;
-      const allInternal = internalPeople && internalRoom(conversation, input.origin, roomTrusted);
       const authoredDetection =
         input.origin.kind === "ambient" && input.origin.live === true && conversation.kind !== "dm";
       const delegationDeps = deps.runs && {
@@ -573,6 +570,7 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
       };
       const delegated = !external && delegationDeps ? await delegatedAuthorization(input, delegationDeps) : undefined;
       const delegatedOrigin = delegated?.origin;
+      const allInternal = internalPeople && (internalRoom(conversation, roomTrusted) || !!delegated);
       const readOnlyDelegation =
         !delegated && !external && delegationDeps && input.readOnly
           ? await delegatedAuthorization(input, delegationDeps, { allowReadOnly: true })
@@ -1377,7 +1375,6 @@ export function createOrchestrator(deps: OrchestratorDeps): Orchestrator {
         strictReadOnly,
         internalAudience,
         ownerAuthorityTurn: personAuthorityTurn || personFireTurn,
-        trustedCronRoom,
         scopeId,
         environmentId,
         resolution,

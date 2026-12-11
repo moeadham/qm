@@ -35,7 +35,6 @@ export interface CredentialCatalogTurn {
   strictReadOnly: boolean;
   internalAudience: boolean;
   ownerAuthorityTurn: boolean;
-  trustedCronRoom: boolean;
   scopeId: ScopeId;
   environmentId: string;
   resolution: Awaited<ReturnType<OrchestratorDeps["resolution"]["resolve"]>>;
@@ -298,7 +297,6 @@ export async function registerServiceCredentials(
     external,
     strictReadOnly,
     internalAudience,
-    trustedCronRoom,
     resolution,
     serviceAllowed,
     grantedServiceCredSlugs,
@@ -364,7 +362,7 @@ export async function registerServiceCredentials(
     const grantScope = granted.get(credential.slug);
     const lent = grantScope ? { grantScope } : {};
     if (credential.delivery === "env") {
-      if ((!internalAudience && !trustedCronRoom && !external) || !credential.envKey) continue;
+      if ((!internalAudience && !external) || !credential.envKey) continue;
       addCredential(
         {
           handle: credential.slug,
