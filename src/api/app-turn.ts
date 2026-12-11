@@ -209,10 +209,9 @@ export function createTurnMethods(
       };
     }
     const runResult = await awaitRun(ownerRunId);
-    if (settled === "consumed") return { ...runResult, steered: true };
-    if (!signalRef) return runResult;
-    const after = await resolveSteeredTurn(ownerRunId, signalRef, false);
-    return after && after !== "consumed" ? after : runResult;
+    const after = settled ?? (signalRef ? await resolveSteeredTurn(ownerRunId, signalRef, false) : undefined);
+    if (after === "consumed") return { ...runResult, steered: true };
+    return after ?? runResult;
   }
   async function liveTurnsFor(
     threadRef: string,

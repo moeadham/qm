@@ -320,6 +320,22 @@ test("a person's reply never steers into a live AUTOMATION run — it enqueues b
   );
 });
 
+test("an automation message that asks to steer joins the live run and leaves its reply to that run", async () => {
+  const built = freshApp();
+  const live = (await built.app.turn(automationRun("C16", "1600.1"))).runId!;
+  const joined = built.app.turn({
+    ...automationRun("C16", "1600.1"),
+    text: "send now",
+    async: false,
+    midTurn: "steer",
+  });
+  while (!(await built.signals.pending(live)).length) await new Promise((r) => setTimeout(r, 5));
+  await built.signals.acknowledge(live, (await built.signals.pending(live))[0]!.id);
+  await built.runs.complete(live, (await built.runs.get(live))!.leaseToken!, { status: "ok", reply: "LIVE-RUN-REPLY" });
+  const out = await joined;
+  assert.deepEqual([out.steered, out.reply], [true, "LIVE-RUN-REPLY"]);
+});
+
 test("the owner's reply steers into the turn their secret-drop resumed, but still queues behind their own cron", async () => {
   const built = freshApp();
   const resumed = await built.app.turn({

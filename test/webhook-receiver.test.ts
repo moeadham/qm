@@ -301,14 +301,13 @@ test("a third-party principal destination delivers to the recipient", async () =
 });
 
 test("linear rejects signed untimed deliveries and threads an agent session's events as one conversation", async () => {
-  const { webhooks, deliveries, calls, receiver } = agent({ status: "ok", reply: "LIVE-RUN-REPLY", steered: true });
+  const { webhooks, calls, receiver } = agent();
   const wh = await webhooks.create({
     ownerScopeId: scopeId("personal", "U1"),
     owner: "U1",
     createdBy: "U1",
     action: "triage",
     verification: { scheme: "linear", secret: SECRET },
-    destination: { type: "slack", target: "D1", audienceScopeId: scopeId("personal", "U1") },
   });
   const deliver = (rawBody: string) =>
     receiver.deliver(wh.id, {
@@ -326,21 +325,12 @@ test("linear rejects signed untimed deliveries and threads an agent session's ev
     ["prompted", "s1", true],
     ["created", "s2", false],
   ] as const) {
-    const event = {
-      type: "AgentSessionEvent",
-      action,
-      agentSession: { id },
-      agentActivity: { queued },
-      webhookTimestamp: Date.now(),
-    };
-    assert.equal((await deliver(JSON.stringify(event))).status, 202);
+    const event = { type: "AgentSessionEvent", action, agentSession: { id }, agentActivity: { queued } };
+    assert.equal((await deliver(JSON.stringify({ ...event, webhookTimestamp: Date.now() }))).status, 202);
     await flush();
-    runs.push(
-      `${calls.at(-1)!.conversation.threadRef.replace(`webhook:${wh.id}:conversation:`, "")} ${calls.at(-1)!.midTurn}`,
-    );
+    runs.push(`${calls.at(-1)!.conversation.threadRef.split(":conversation:")[1]} ${calls.at(-1)!.midTurn}`);
   }
   assert.deepEqual(runs, ["s1 queue", "s1 steer", "s1 queue", "s2 queue"]);
-  assert.deepEqual(await deliveries.pending("slack"), [], "a steered run's reply is left to the live run");
   const settled = await webhooks.listEvents(wh.id);
   assert.equal(settled.filter((e) => !e.pending && e.threadRef === `webhook:${wh.id}:conversation:s1`).length, 3);
 });
