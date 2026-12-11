@@ -19,10 +19,10 @@ export function controlPlaneTools(kit: ToolKit) {
     label: "webhook",
     description:
       "Inbound webhooks: a turn runs whenever an external system POSTs to the URL. Confirm with the user before creating one.\n" +
-      'create: always set `title`, a distinctive 2-5 word label for what the webhook is FOR (e.g. "GitHub PR review"), never the command or a generic word; `task` (what to do per event; the payload is appended), `verification`, optional `filters`, `conversationKey` and `destinationKey` (same delivery menu as crons). ' +
+      'create: always set `title`, a distinctive 2-5 word label for what the webhook is FOR (e.g. "GitHub PR review"), never the command or a generic word; `task` (what to do per event; the payload is appended), `verification`, optional `filters` and `destinationKey` (same delivery menu as crons). ' +
       "For hmac-sha256 and token (senders that cannot sign) generate a strong random secret; for every other scheme the user supplies the sender's signing secret. " +
       "The result shows the public `url` and `secret` once; relay both verbatim to the user, who must configure the sender before it fires.\n" +
-      "list: 25 per page, secrets elided. update: replace one's title, task and/or conversationKey (same URL and secret). disable: pause one.",
+      "list: 25 per page, secrets elided. update: replace one's title and/or task (same URL and secret). disable: pause one.",
     parameters: Type.Object({
       action: Type.Union([
         Type.Literal("create"),
@@ -54,12 +54,6 @@ export function controlPlaneTools(kit: ToolKit) {
           }),
           { description: 'create: skip the turn unless the payload matches, e.g. [{path:"action",in:["opened"]}].' },
         ),
-      ),
-      conversationKey: Type.Optional(
-        Type.Union([Type.Null(), Type.String()], {
-          description:
-            'create/update: dotted payload path whose value groups events into one ongoing conversation, e.g. "agentSession.id"; events with the same value continue one session. null clears it.',
-        }),
       ),
       destinationKey: Type.Optional(
         Type.String({ description: 'create: a key from the "Where scheduled tasks post" menu.' }),
@@ -94,7 +88,6 @@ export function controlPlaneTools(kit: ToolKit) {
               action: params.task,
               verification: params.verification,
               ...(params.filters?.length ? { filters: params.filters } : {}),
-              ...(params.conversationKey ? { conversationKey: params.conversationKey } : {}),
               ...(params.destinationKey !== undefined ? { destinationKey: params.destinationKey } : {}),
               ...(params.persona !== undefined ? { persona: params.persona } : {}),
             })
@@ -163,7 +156,6 @@ export function controlPlaneTools(kit: ToolKit) {
           const r = await tc.webhookUpdate(id, {
             ...(params.title !== undefined ? { title: params.title } : {}),
             ...(params.task !== undefined ? { action: params.task } : {}),
-            ...(params.conversationKey !== undefined ? { conversationKey: params.conversationKey } : {}),
           });
           if (isUnavailable(r)) return unavailable(callId, "webhook");
           if (!r.ok)

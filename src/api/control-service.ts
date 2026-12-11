@@ -105,7 +105,6 @@ export interface WebhookCreateRequest {
   action: string;
   verification: Webhook["verification"];
   filters?: Webhook["filters"];
-  conversationKey?: string;
   destinationKey?: string;
   persona?: string | null;
 }
@@ -305,8 +304,8 @@ const WEBHOOK_OWNER_ONLY =
   "only the webhook's owner can edit it — its fires run as them. Create your own webhook to run a different task as yourself.";
 
 function validateWebhookPatch(patch: WebhookPatch): ControlErr<"bad_request"> | null {
-  if (patch.action === undefined && patch.title === undefined && patch.conversationKey === undefined)
-    return { ok: false, code: "bad_request", message: "expected a new task, title and/or conversationKey" };
+  if (patch.action === undefined && patch.title === undefined)
+    return { ok: false, code: "bad_request", message: "expected a new task and/or title" };
   if (patch.action !== undefined && !patch.action.trim())
     return { ok: false, code: "bad_request", message: "task cannot be empty" };
   if (patch.title !== undefined && !patch.title.trim())
@@ -876,7 +875,6 @@ export function createControlService(app: App, scheduler?: Scheduler): ControlSe
         createdBy: capability.actorId,
         ownerScopeId: home ?? capability.scopeId,
         ...(req.filters?.length ? { filters: req.filters } : {}),
-        ...(req.conversationKey ? { conversationKey: req.conversationKey } : {}),
         ...(resolved.destination ? { destination: resolved.destination } : {}),
       };
       try {

@@ -50,11 +50,6 @@ function getPath(obj: unknown, path: string): unknown {
   return path.split(".").reduce<unknown>((o, k) => (isObj(o) ? o[k] : undefined), obj);
 }
 
-function conversationThread(wh: Webhook, parsed: unknown): string | undefined {
-  const value = wh.conversationKey ? getPath(parsed, wh.conversationKey) : undefined;
-  return (typeof value === "string" && value) || typeof value === "number" ? `webhook:${wh.id}:${value}` : undefined;
-}
-
 function passesFilters(filters: Webhook["filters"], parsed: unknown): boolean {
   if (!filters || filters.length === 0) return true;
   return filters.every((f) => {
@@ -187,7 +182,8 @@ export function createWebhookReceiver(deps: WebhookReceiverDeps): WebhookReceive
 
       const receivedAt = now();
       const event = renderEvent(wh, deliveryId, parsed, req.rawBody, new Date(receivedAt));
-      const threadRef = conversationThread(wh, parsed);
+      const conversation = verifier.conversationId?.(parsed);
+      const threadRef = conversation ? `webhook:${wh.id}:conversation:${conversation}` : undefined;
       await deps.webhooks.recordEvent(wh.id, {
         deliveryId,
         receivedAt,

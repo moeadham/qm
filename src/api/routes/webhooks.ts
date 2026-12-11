@@ -98,8 +98,6 @@ function personWebhook(body: unknown, owner: string): CreateWebhookInput | { err
     return { error: "unsupported_verification", message: "verification requires a scheme" };
   if (body.filters !== undefined && !isWebhookFilters(body.filters))
     return { error: "invalid_filters", message: FILTERS_MESSAGE };
-  if (body.conversationKey !== undefined && typeof body.conversationKey !== "string")
-    return { error: "bad_request", message: "conversationKey must be a string" };
   if (body.destination !== undefined)
     return {
       error: "invalid_destination",
@@ -122,7 +120,6 @@ function personWebhook(body: unknown, owner: string): CreateWebhookInput | { err
     action,
     verification: verification as Webhook["verification"],
     ...(body.filters ? { filters: body.filters as Webhook["filters"] } : {}),
-    ...(typeof body.conversationKey === "string" ? { conversationKey: body.conversationKey } : {}),
   };
 }
 
@@ -134,7 +131,6 @@ async function createWebhook(ctx: ApiCtx): Promise<void> {
       verification?: unknown;
       action?: unknown;
       filters?: unknown;
-      conversationKey?: unknown;
       destinationKey?: unknown;
       persona?: unknown;
     };
@@ -153,7 +149,6 @@ async function createWebhook(ctx: ApiCtx): Promise<void> {
         action: b.action,
         verification: { scheme: ver.scheme as Webhook["verification"]["scheme"], secret: ver.secret as string },
         ...(Array.isArray(b.filters) ? { filters: b.filters as Webhook["filters"] } : {}),
-        ...(typeof b.conversationKey === "string" ? { conversationKey: b.conversationKey } : {}),
         ...(typeof b.destinationKey === "string" ? { destinationKey: b.destinationKey } : {}),
         ...(typeof b.persona === "string" || b.persona === null ? { persona: b.persona } : {}),
       },
@@ -234,10 +229,6 @@ async function updateWebhook(ctx: ApiCtx): Promise<void> {
       return sendJson(res, 400, { error: "bad_request", message: `${field} must be a string` });
     if (typeof value === "string") patch[field] = value;
   }
-  const conversationKey = isObj(body) ? body.conversationKey : undefined;
-  if (conversationKey !== undefined && conversationKey !== null && typeof conversationKey !== "string")
-    return sendJson(res, 400, { error: "bad_request", message: "conversationKey must be a string or null" });
-  if (conversationKey !== undefined) patch.conversationKey = conversationKey;
   const principalId = actor?.p ?? url.searchParams.get("principalId");
   if (!capability && !principalId) return sendJson(res, 404, { error: "not_found" });
   const r = capability

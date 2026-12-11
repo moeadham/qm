@@ -300,7 +300,7 @@ test("a third-party principal destination delivers to the recipient", async () =
   assert.equal(pending[0]?.text, "DID-THE-WORK");
 });
 
-test("linear rejects signed untimed deliveries without firing a turn", async () => {
+test("linear rejects signed untimed deliveries and threads an agent session's events as one conversation", async () => {
   const { webhooks, calls, receiver } = agent();
   const wh = await webhooks.create({
     ownerScopeId: scopeId("personal", "U1"),
@@ -309,27 +309,34 @@ test("linear rejects signed untimed deliveries without firing a turn", async () 
     action: "triage",
     verification: { scheme: "linear", secret: SECRET },
   });
-  for (const rawBody of [
-    "not json",
-    JSON.stringify({ action: "create" }),
-    JSON.stringify({ webhookTimestamp: null }),
-  ]) {
-    const out = await receiver.deliver(wh.id, {
+  const deliver = (rawBody: string) =>
+    receiver.deliver(wh.id, {
       rawBody,
       headers: { "linear-signature": createHmac("sha256", SECRET).update(rawBody).digest("hex") },
     });
-    assert.equal(out.status, 401);
-  }
+  for (const rawBody of ["not json", JSON.stringify({ action: "create" }), JSON.stringify({ webhookTimestamp: null })])
+    assert.equal((await deliver(rawBody)).status, 401);
   await flush();
   assert.equal(calls.length, 0);
-  const rawBody = JSON.stringify({ action: "create", webhookTimestamp: Date.now() });
-  const out = await receiver.deliver(wh.id, {
-    rawBody,
-    headers: { "linear-signature": createHmac("sha256", SECRET).update(rawBody).digest("hex") },
-  });
-  assert.equal(out.status, 202);
-  await flush();
-  assert.equal(calls.length, 1);
+  const threads: string[] = [];
+  for (const [type, id] of [
+    ["AgentSessionEvent", "s1"],
+    ["AgentSessionEvent", "s1"],
+    ["AgentSessionEvent", "s2"],
+    ["Issue", "s1"],
+  ]) {
+    const body = { type, agentSession: { id }, n: threads.length, webhookTimestamp: Date.now() };
+    assert.equal((await deliver(JSON.stringify(body))).status, 202);
+    await flush();
+    threads.push(calls.at(-1)!.conversation.threadRef);
+  }
+  assert.deepEqual(
+    threads.slice(0, 3),
+    [1, 1, 2].map((n) => `webhook:${wh.id}:conversation:s${n}`),
+  );
+  assert.doesNotMatch(threads[3]!, /:conversation:/);
+  const settled = (await webhooks.listEvents(wh.id)).filter((e) => !e.pending && e.threadRef === threads[0]);
+  assert.equal(settled.length, 2);
 });
 
 const historyWebhook = {
@@ -402,30 +409,6 @@ test("webhook fire accounting failures remain contained when recording the failu
   await flush();
   assert.equal(calls.length, 2);
   assert.equal((await webhooks.get(wh.id))?.lastError, undefined);
-});
-
-test("events sharing a conversationKey value continue one conversation; others start their own", async () => {
-  const { webhooks, calls, receiver } = agent();
-  const wh = await webhooks.create({
-    ownerScopeId: scopeId("personal", "U1"),
-    owner: "U1",
-    createdBy: "U1",
-    action: "work the session",
-    verification: { scheme: "github", secret: SECRET },
-  });
-  const deliver = async (session: string, n: number) => {
-    await receiver.deliver(wh.id, githubReq(JSON.stringify({ agentSession: { id: session }, n }), `d-${n}`));
-    await flush();
-    return calls.at(-1)!.conversation.threadRef;
-  };
-  assert.notEqual(await deliver("s1", 1), await deliver("s1", 2));
-  await webhooks.update(wh.id, { conversationKey: "agentSession.id" });
-  const first = await deliver("s1", 3);
-  assert.equal(first, `webhook:${wh.id}:s1`);
-  assert.equal(await deliver("s1", 4), first);
-  assert.equal(await deliver("s2", 5), `webhook:${wh.id}:s2`);
-  const recorded = (await webhooks.listEvents(wh.id)).flatMap((e) => (e.threadRef ? [e.threadRef] : []));
-  assert.deepEqual(recorded.sort(), [`webhook:${wh.id}:s1`, `webhook:${wh.id}:s1`, `webhook:${wh.id}:s2`]);
 });
 
 test("an edited task applies to the next delivery at the same URL and secret", async () => {
