@@ -20,13 +20,15 @@ const live: LiveTurn = {
 };
 const steer = { midTurn: "steer" } as const;
 
-test("a message already routed once, or from automation or a direct caller, is always its own turn", () => {
+test("a routed or direct message is always its own turn; automation meets a live turn only when it asks to steer", () => {
   assert.deepEqual(routeIncoming({ ...person, routed: true }, live, steer), { kind: "turn", reason: "not-mid-turn" });
-  for (const origin of ["automation", "direct"] as const)
-    assert.deepEqual(routeIncoming({ ...person, origin }, live, steer), { kind: "turn", reason: "not-mid-turn" });
-  const reply = { ...person, origin: "automation", person: false, steer: true } as const;
+  assert.deepEqual(routeIncoming({ ...person, origin: "direct" }, live, steer), {
+    kind: "turn",
+    reason: "not-mid-turn",
+  });
+  const reply = { ...person, origin: "automation", person: false } as const;
   assert.deepEqual(routeIncoming(reply, { ...live, origin: "automation" }, steer), { kind: "steer" });
-  assert.deepEqual(routeIncoming(reply, live, { midTurn: "queue" }), { kind: "turn", reason: "queue-preference" });
+  assert.deepEqual(routeIncoming(reply, live, { midTurn: "queue" }), { kind: "turn", reason: "not-mid-turn" });
 });
 
 test("a different model account queues; a personal account steers only its owner's turn", () => {

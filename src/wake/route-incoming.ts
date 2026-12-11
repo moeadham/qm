@@ -22,7 +22,6 @@ export interface Incoming {
   dedupKey?: string;
   routed: boolean;
   bot?: boolean;
-  steer?: boolean;
 }
 
 export type LiveTurn =
@@ -57,10 +56,12 @@ type TurnReason =
 export type IncomingRoute =
   { kind: "turn"; reason: TurnReason } | { kind: "steer" } | { kind: "abort" } | { kind: "drop"; reason: "empty" };
 
-export function mayMeetLiveTurn(message: Incoming): boolean {
+export function mayMeetLiveTurn(message: Incoming, midTurn?: IncomingPrefs["midTurn"]): boolean {
   return (
     !message.routed &&
-    (message.origin === "human" || message.origin === "ambient" || (message.origin === "automation" && !!message.steer))
+    (message.origin === "human" ||
+      message.origin === "ambient" ||
+      (message.origin === "automation" && midTurn === "steer"))
   );
 }
 
@@ -85,7 +86,7 @@ export function liveTurnOf(run: Run, handlesThisMessage = false): LiveTurn {
 }
 
 export function routeIncoming(message: Incoming, live: LiveTurn | null, prefs: IncomingPrefs): IncomingRoute {
-  if (!mayMeetLiveTurn(message)) return { kind: "turn", reason: "not-mid-turn" };
+  if (!mayMeetLiveTurn(message, prefs.midTurn)) return { kind: "turn", reason: "not-mid-turn" };
   if (!live) return { kind: "turn", reason: "nothing-live" };
   if (live.kind === "run" && message.dedupKey && message.dedupKey === live.dedupKey)
     return { kind: "turn", reason: "duplicate" };

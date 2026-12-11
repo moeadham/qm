@@ -365,7 +365,7 @@ export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<
     sessionId = res.sessionId;
     heldForApproval = res.pendingApprovals?.some((approval) => !releasesQuarantinedContent(approval)) === true;
     scriptVerdict = res.scriptVerdict;
-    if (res.status === "silent") return;
+    if (res.status === "silent" || res.steered) return;
     if (res.status === "pending_approval") {
       const reasons = (res.pendingApprovals ?? []).map((approval) => approval.reason).join("; ");
       note = `is waiting on an approval card sent to its owner${reasons ? `: ${reasons}` : ""}`;

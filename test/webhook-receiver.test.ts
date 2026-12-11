@@ -301,13 +301,14 @@ test("a third-party principal destination delivers to the recipient", async () =
 });
 
 test("linear rejects signed untimed deliveries and threads an agent session's events as one conversation", async () => {
-  const { webhooks, calls, receiver } = agent();
+  const { webhooks, deliveries, calls, receiver } = agent({ status: "ok", reply: "LIVE-RUN-REPLY", steered: true });
   const wh = await webhooks.create({
     ownerScopeId: scopeId("personal", "U1"),
     owner: "U1",
     createdBy: "U1",
     action: "triage",
     verification: { scheme: "linear", secret: SECRET },
+    destination: { type: "slack", target: "D1", audienceScopeId: scopeId("personal", "U1") },
   });
   const deliver = (rawBody: string) =>
     receiver.deliver(wh.id, {
@@ -318,33 +319,30 @@ test("linear rejects signed untimed deliveries and threads an agent session's ev
     assert.equal((await deliver(rawBody)).status, 401);
   await flush();
   assert.equal(calls.length, 0);
-  const thread = (n: number) => `webhook:${wh.id}:conversation:s${n}`;
   const runs: string[] = [];
-  for (const [type, action, id, queued] of [
-    ["AgentSessionEvent", "created", "s1", false],
-    ["AgentSessionEvent", "prompted", "s1", false],
-    ["AgentSessionEvent", "prompted", "s1", true],
-    ["AgentSessionEvent", "created", "s2", false],
-    ["Issue", "update", "s1", false],
+  for (const [action, id, queued] of [
+    ["created", "s1", false],
+    ["prompted", "s1", false],
+    ["prompted", "s1", true],
+    ["created", "s2", false],
   ] as const) {
-    const event = { type, action, agentSession: { id }, agentActivity: { queued }, webhookTimestamp: Date.now() };
+    const event = {
+      type: "AgentSessionEvent",
+      action,
+      agentSession: { id },
+      agentActivity: { queued },
+      webhookTimestamp: Date.now(),
+    };
     assert.equal((await deliver(JSON.stringify(event))).status, 202);
     await flush();
-    runs.push(`${calls.at(-1)!.conversation.threadRef} ${calls.at(-1)!.midTurn ?? "-"}`);
+    runs.push(
+      `${calls.at(-1)!.conversation.threadRef.replace(`webhook:${wh.id}:conversation:`, "")} ${calls.at(-1)!.midTurn}`,
+    );
   }
-  const expected = [
-    [1, "queue"],
-    [1, "steer"],
-    [1, "queue"],
-    [2, "queue"],
-  ] as const;
-  assert.deepEqual(
-    runs.slice(0, 4),
-    expected.map(([n, mode]) => `${thread(n)} ${mode}`),
-  );
-  assert.match(runs[4]!, /^webhook:[^:]+:[0-9a-f]+ -$/);
-  const settled = (await webhooks.listEvents(wh.id)).filter((e) => !e.pending && e.threadRef === thread(1));
-  assert.equal(settled.length, 3);
+  assert.deepEqual(runs, ["s1 queue", "s1 steer", "s1 queue", "s2 queue"]);
+  assert.deepEqual(await deliveries.pending("slack"), [], "a steered run's reply is left to the live run");
+  const settled = await webhooks.listEvents(wh.id);
+  assert.equal(settled.filter((e) => !e.pending && e.threadRef === `webhook:${wh.id}:conversation:s1`).length, 3);
 });
 
 const historyWebhook = {

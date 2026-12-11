@@ -209,7 +209,8 @@ export function createTurnMethods(
       };
     }
     const runResult = await awaitRun(ownerRunId);
-    if (!signalRef || settled === "consumed") return runResult;
+    if (settled === "consumed") return { ...runResult, steered: true };
+    if (!signalRef) return runResult;
     const after = await resolveSteeredTurn(ownerRunId, signalRef, false);
     return after && after !== "consumed" ? after : runResult;
   }
@@ -605,14 +606,13 @@ export function createTurnMethods(
         ...(dedupKey ? { dedupKey } : {}),
         routed: Boolean(req.approval || req.spawned || replay),
         ...(req.botActor ? { bot: true } : {}),
-        ...(origin.kind === "automation" && req.midTurn === "steer" ? { steer: true } : {}),
       };
       const notShared = approvedRequest
         ? undefined
         : await unsharedAppRefusal(deps.personas, input, actor.id, conversationScope(req.conversation, actor.id));
       if (notShared && !stopsLiveWork(incoming)) return notShared;
       let botTurn: Run | undefined;
-      if (deps.signals && !queuedBefore && mayMeetLiveTurn(incoming)) {
+      if (deps.signals && !queuedBefore && mayMeetLiveTurn(incoming, req.midTurn)) {
         const ambientRef =
           spineRouted && origin.kind === "human" && origin.messageTs
             ? `${req.surface}:${conversation.channelRef ?? conversation.threadRef}:ambient:${origin.messageTs}`
