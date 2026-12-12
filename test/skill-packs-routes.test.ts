@@ -664,12 +664,17 @@ test("tracked sync updates, archives and adds upstream skills, but never restore
     const added = listed.skills.find((k: any) => k.name === "sync-new");
     await fetch(`${s.base}/v1/admin/skills/${added.id}?scope=org:default-org`, { method: "DELETE", headers: ADMIN });
     writeSkill("sync-new", "CHANGED");
+    writeSkill("sync-keep");
     g("add", "-A");
-    g("commit", "-q", "-m", "touch archived");
+    g("commit", "-q", "-m", "touch archived, restore removed");
     const resynced = await json(
       await fetch(`${s.base}/v1/admin/skill-packs/${id}/sync`, { method: "POST", headers: ADMIN, body: "{}" }),
     );
-    assert.deepEqual([...resynced.imported, ...resynced.updated], [], "an admin-archived skill stays archived");
+    assert.deepEqual(
+      [...resynced.imported, ...resynced.updated],
+      ["sync-keep"],
+      "a skill restored upstream returns, but one an admin archived stays archived",
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
     await s.close();
