@@ -52,3 +52,10 @@ test("create carries pack provenance, kept out of the signature", async () => {
   assert.deepEqual(s.pack, { packId: "src1", commit: "abc123", upstreamName: "demo" });
   assert.ok(skills.verify(s));
 });
+
+test("a pack skill cannot be moved out of the scope its pack was imported into", async () => {
+  const skills = createSkillStore({ advisoryLock: testAdvisoryLock(), backing: testMap() });
+  const pack = { packId: "p1", commit: "c1", upstreamName: "demo" };
+  const s = await skills.create({ scopeId: org, manifest, createdBy: "pack:p1", pack });
+  await assert.rejects(skills.move(s.id, scopeId("channel", "C1")), /import the pack into that scope/);
+});

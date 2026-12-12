@@ -406,6 +406,8 @@ export function createSkillStore(opts: SkillStoreOptions): SkillStore {
       const s = await load(id);
       if (!s) throw new Error(`unknown skill: ${id}`);
       assertSafeSkillName(s.manifest.name);
+      if (s.pack)
+        throw new Error("a pack skill lives where its pack was imported; import the pack into that scope instead");
       if (scopeKind(toScopeId) === "org") {
         throw new Error("ceding a skill to the org goes through promote (admin-gated), not move");
       }
