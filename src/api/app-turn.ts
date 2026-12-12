@@ -209,9 +209,9 @@ export function createTurnMethods(
       };
     }
     const runResult = await awaitRun(ownerRunId);
-    if (!signalRef || settled === "consumed") return runResult;
-    const after = await resolveSteeredTurn(ownerRunId, signalRef, false);
-    return after && after !== "consumed" ? after : runResult;
+    const after = settled ?? (signalRef ? await resolveSteeredTurn(ownerRunId, signalRef, false) : undefined);
+    if (after === "consumed") return { ...runResult, steered: true };
+    return after ?? runResult;
   }
   async function liveTurnsFor(
     threadRef: string,
@@ -611,7 +611,7 @@ export function createTurnMethods(
         : await unsharedAppRefusal(deps.personas, input, actor.id, conversationScope(req.conversation, actor.id));
       if (notShared && !stopsLiveWork(incoming)) return notShared;
       let botTurn: Run | undefined;
-      if (deps.signals && !queuedBefore && mayMeetLiveTurn(incoming)) {
+      if (deps.signals && !queuedBefore && mayMeetLiveTurn(incoming, req.midTurn)) {
         const ambientRef =
           spineRouted && origin.kind === "human" && origin.messageTs
             ? `${req.surface}:${conversation.channelRef ?? conversation.threadRef}:ambient:${origin.messageTs}`

@@ -110,6 +110,8 @@ export function createWebhookReceiver(deps: WebhookReceiverDeps): WebhookReceive
     event: { input: string; securityScreenData: string },
     deliveryId: string,
     fireKey: string,
+    threadRef: string | undefined,
+    steer?: boolean,
   ): Promise<void> {
     const destination: Destination | undefined = wh.destination;
     const settle = () =>
@@ -124,6 +126,7 @@ export function createWebhookReceiver(deps: WebhookReceiverDeps): WebhookReceive
           input: event.input,
           securityScreenData: event.securityScreenData,
           fireKey,
+          ...(threadRef ? { threadRef, midTurn: steer ? ("steer" as const) : ("queue" as const) } : {}),
           surface: "webhook",
           sourceId: wh.id,
           redrivesHandOff: true,
@@ -180,14 +183,17 @@ export function createWebhookReceiver(deps: WebhookReceiverDeps): WebhookReceive
 
       const receivedAt = now();
       const event = renderEvent(wh, deliveryId, parsed, req.rawBody, new Date(receivedAt));
+      const conversation = verifier.conversation?.(parsed);
+      const threadRef = conversation ? `webhook:${wh.id}:conversation:${conversation.id}` : undefined;
       await deps.webhooks.recordEvent(wh.id, {
         deliveryId,
         receivedAt,
         payload: event.securityScreenData,
         pending: true,
+        ...(threadRef ? { threadRef } : {}),
       });
 
-      void dispatch(wh, event, deliveryId, fireKey);
+      void dispatch(wh, event, deliveryId, fireKey, threadRef, conversation?.steer);
 
       return { status: 202 };
     },
@@ -217,6 +223,7 @@ export function createWebhookReceiver(deps: WebhookReceiverDeps): WebhookReceive
             buildEvent(wh, event.deliveryId, event.payload, new Date(event.receivedAt)),
             event.deliveryId,
             fireKey,
+            event.threadRef,
           );
         }
       });

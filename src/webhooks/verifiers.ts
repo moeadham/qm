@@ -14,6 +14,7 @@ export interface Verifier {
   verify(input: VerifierInput): boolean | string;
   deliveryId(input: VerifierInput): string;
   handshake?(input: VerifierInput, parsedBody: unknown): string | null;
+  conversation?(parsedBody: unknown): { id: string; steer: boolean } | undefined;
 }
 
 function header(headers: VerifierInput["headers"], name: string): string | undefined {
@@ -138,6 +139,12 @@ const linear: Verifier = {
   },
   deliveryId({ rawBody }) {
     return bodyHash(rawBody);
+  },
+  conversation(body) {
+    if (!isObj(body) || body.type !== "AgentSessionEvent" || !isObj(body.agentSession)) return undefined;
+    const { id } = body.agentSession;
+    const queued = isObj(body.agentActivity) && body.agentActivity.queued === true;
+    return typeof id === "string" && id ? { id, steer: body.action === "prompted" && !queued } : undefined;
   },
 };
 

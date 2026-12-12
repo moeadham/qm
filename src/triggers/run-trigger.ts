@@ -54,6 +54,7 @@ export interface TriggerSpec extends Pick<
   | "botActor"
   | "approval"
   | "displayText"
+  | "midTurn"
 > {
   runtime?: import("../agent/agent.ts").RuntimeChoice | null;
   title?: string;
@@ -348,6 +349,7 @@ export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<
       ...(spec.attachments?.length ? { attachments: spec.attachments } : {}),
       ...(spec.readOnly ? { readOnly: true } : {}),
       ...(spec.approval ? { approval: spec.approval } : {}),
+      ...(spec.midTurn ? { midTurn: spec.midTurn } : {}),
       ...(spec.memoryNotebookOnly ? { memoryNotebookOnly: true } : {}),
       ...(typeof spec.turnWallClockMs === "number" ? { turnWallClockMs: spec.turnWallClockMs } : {}),
       ...(liveDelivery ? { surfaceTools: true, addressed: true } : {}),
@@ -363,7 +365,7 @@ export async function runTrigger(deps: TriggerDeps, spec: TriggerSpec): Promise<
     sessionId = res.sessionId;
     heldForApproval = res.pendingApprovals?.some((approval) => !releasesQuarantinedContent(approval)) === true;
     scriptVerdict = res.scriptVerdict;
-    if (res.status === "silent") return;
+    if (res.status === "silent" || res.steered) return;
     if (res.status === "pending_approval") {
       const reasons = (res.pendingApprovals ?? []).map((approval) => approval.reason).join("; ");
       note = `is waiting on an approval card sent to its owner${reasons ? `: ${reasons}` : ""}`;

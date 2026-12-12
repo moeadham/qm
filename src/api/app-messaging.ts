@@ -316,7 +316,7 @@ export function createMessagingMethods(
       const memberships = new Map<string, Promise<boolean | undefined>>();
       return Promise.all(
         events.map(async (event) => {
-          const session = await deps.sessions.getByThread(`webhook:${id}:${event.deliveryId}`);
+          const session = await deps.sessions.getByThread(event.threadRef ?? `webhook:${id}:${event.deliveryId}`);
           const visible = session && (await h.sessionForViewer(session.id, viewer, false, memberships));
           return { ...event, ...(visible ? { sessionId: session.id } : {}) };
         }),

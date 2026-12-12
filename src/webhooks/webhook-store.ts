@@ -31,6 +31,7 @@ export interface WebhookEvent {
   receivedAt: number;
   payload: string;
   pending?: boolean;
+  threadRef?: string;
 }
 
 export interface WebhookHistory {
@@ -77,9 +78,7 @@ export function createWebhookStore(backing: DurableMap<Webhook>, history: Durabl
         if (!value.events.some((e) => e.deliveryId === deliveryId && e.pending)) return value;
         return {
           events: value.events.map((e) =>
-            e.deliveryId === deliveryId
-              ? { deliveryId: e.deliveryId, receivedAt: e.receivedAt, payload: e.payload }
-              : e,
+            e.deliveryId === deliveryId ? (({ pending: _settled, ...settled }) => settled)(e) : e,
           ),
         };
       });

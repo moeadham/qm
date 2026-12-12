@@ -20,9 +20,9 @@ const live: LiveTurn = {
 };
 const steer = { midTurn: "steer" } as const;
 
-test("a message already routed once, or from automation or a direct caller, is always its own turn", () => {
+test("a message already routed once, or from a direct caller, is always its own turn", () => {
   assert.deepEqual(routeIncoming({ ...person, routed: true }, live, steer), { kind: "turn", reason: "not-mid-turn" });
-  for (const origin of ["automation", "direct"] as const)
+  for (const origin of ["direct"] as const)
     assert.deepEqual(routeIncoming({ ...person, origin }, live, steer), { kind: "turn", reason: "not-mid-turn" });
 });
 

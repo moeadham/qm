@@ -300,7 +300,7 @@ test("a third-party principal destination delivers to the recipient", async () =
   assert.equal(pending[0]?.text, "DID-THE-WORK");
 });
 
-test("linear rejects signed untimed deliveries without firing a turn", async () => {
+test("linear rejects signed untimed deliveries and threads an agent session's events as one conversation", async () => {
   const { webhooks, calls, receiver } = agent();
   const wh = await webhooks.create({
     ownerScopeId: scopeId("personal", "U1"),
@@ -309,27 +309,30 @@ test("linear rejects signed untimed deliveries without firing a turn", async () 
     action: "triage",
     verification: { scheme: "linear", secret: SECRET },
   });
-  for (const rawBody of [
-    "not json",
-    JSON.stringify({ action: "create" }),
-    JSON.stringify({ webhookTimestamp: null }),
-  ]) {
-    const out = await receiver.deliver(wh.id, {
+  const deliver = (rawBody: string) =>
+    receiver.deliver(wh.id, {
       rawBody,
       headers: { "linear-signature": createHmac("sha256", SECRET).update(rawBody).digest("hex") },
     });
-    assert.equal(out.status, 401);
-  }
+  for (const rawBody of ["not json", JSON.stringify({ action: "create" }), JSON.stringify({ webhookTimestamp: null })])
+    assert.equal((await deliver(rawBody)).status, 401);
   await flush();
   assert.equal(calls.length, 0);
-  const rawBody = JSON.stringify({ action: "create", webhookTimestamp: Date.now() });
-  const out = await receiver.deliver(wh.id, {
-    rawBody,
-    headers: { "linear-signature": createHmac("sha256", SECRET).update(rawBody).digest("hex") },
-  });
-  assert.equal(out.status, 202);
-  await flush();
-  assert.equal(calls.length, 1);
+  const runs: string[] = [];
+  for (const [action, id, queued] of [
+    ["created", "s1", false],
+    ["prompted", "s1", false],
+    ["prompted", "s1", true],
+    ["created", "s2", false],
+  ] as const) {
+    const event = { type: "AgentSessionEvent", action, agentSession: { id }, agentActivity: { queued } };
+    assert.equal((await deliver(JSON.stringify({ ...event, webhookTimestamp: Date.now() }))).status, 202);
+    await flush();
+    runs.push(`${calls.at(-1)!.conversation.threadRef.split(":conversation:")[1]} ${calls.at(-1)!.midTurn}`);
+  }
+  assert.deepEqual(runs, ["s1 queue", "s1 steer", "s1 queue", "s2 queue"]);
+  const settled = await webhooks.listEvents(wh.id);
+  assert.equal(settled.filter((e) => !e.pending && e.threadRef === `webhook:${wh.id}:conversation:s1`).length, 3);
 });
 
 const historyWebhook = {
