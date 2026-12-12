@@ -220,6 +220,7 @@ export async function importPack(
   ctx: {
     pack: SkillPack;
     selected: "all" | string[];
+    excluded?: string[];
     nativeNames: Set<string>;
     targetScopeId?: ScopeId;
     claimedPaths?: Map<string, string>;
@@ -231,6 +232,7 @@ export async function importPack(
   const result: ImportResult = { imported: [], updated: [], skipped: [], archived: [], counts: plan.counts };
   const wanted = (name: string): boolean =>
     (ctx.selected === "all" || ctx.selected.includes(name)) &&
+    !ctx.excluded?.includes(name) &&
     (ctx.pack.subset === "all" || ctx.pack.subset.includes(name));
 
   const toWrite: Array<{ upstreamName: string; manifest: SkillManifest }> = [];

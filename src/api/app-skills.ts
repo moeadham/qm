@@ -125,6 +125,7 @@ async function archiveRemoved(deps: AppDeps, packId: string, scopeId: ScopeId, k
 interface ReconcileTarget {
   scopeId: ScopeId;
   selected: "all" | string[];
+  excluded?: string[];
 }
 
 function skillPackSourceIdentity(pack: SkillPack): string {
@@ -191,6 +192,7 @@ async function reconcilePack(
         const { kept, ...base } = await importPack(repo, deps.skills, {
           pack,
           selected: target.selected,
+          excluded: target.excluded ?? [],
           targetScopeId: target.scopeId,
           nativeNames,
           claimedPaths,
@@ -399,7 +401,6 @@ export function createSkillMethods(
       const pack = await packs.get(id);
       if (!pack) throw new Error(`unknown skill pack: ${id}`);
       const scopes = scopeIds && scopeIds.length ? scopeIds : [pack.targetScopeId];
-      await packs.update(id, { subset: selected });
       return reconcilePack(
         deps,
         packs,
@@ -418,10 +419,18 @@ export function createSkillMethods(
         arr.push(upstreamName);
         importedByScope.set(scopeId, arr);
       }
-      const targets = [...importedByScope].map(([scopeId, imported]) => ({
-        scopeId,
-        selected: pack.subset === "all" ? ("all" as const) : imported,
-      }));
+      const archived = (await deps.skills.list()).flatMap((s) =>
+        s.status === "archived" && s.pack?.packId === id ? [{ scopeId: s.scopeId, name: s.pack.upstreamName }] : [],
+      );
+      const targets = [...importedByScope].map(([scopeId, imported]) =>
+        pack.syncMode === "tracked"
+          ? {
+              scopeId,
+              selected: "all" as const,
+              excluded: archived.filter((a) => a.scopeId === scopeId && !imported.includes(a.name)).map((a) => a.name),
+            }
+          : { scopeId, selected: imported },
+      );
       if (!targets.length) targets.push({ scopeId: pack.targetScopeId, selected: [] });
       return reconcilePack(deps, packs, fetcher, id, targets);
     },

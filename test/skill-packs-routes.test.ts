@@ -600,7 +600,7 @@ test("re-import archives removed/renamed/now-ineligible skills and keeps unchang
   }
 });
 
-test("sync refreshes a hand-picked import without adding skills, and imports new skills once everything was imported", async () => {
+test("tracked sync updates, archives and adds upstream skills, but never restores one an admin archived", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-sync-"));
   const env = {
     ...process.env,
@@ -635,7 +635,7 @@ test("sync refreshes a hand-picked import without adding skills, and imports new
     await fetch(`${s.base}/v1/admin/skill-packs/${id}/import`, {
       method: "POST",
       headers: ADMIN,
-      body: JSON.stringify({ selected: ["sync-a", "sync-keep"] }),
+      body: JSON.stringify({ selected: "all" }),
     });
 
     const patched = await json(
@@ -658,20 +658,18 @@ test("sync refreshes a hand-picked import without adding skills, and imports new
     );
     assert.deepEqual(synced.updated, ["sync-a"], "a changed imported skill is updated");
     assert.deepEqual(synced.archived, ["sync-keep"], "an imported skill removed upstream is archived");
-    assert.deepEqual(synced.imported, [], "sync does NOT add a skill that was never imported");
+    assert.deepEqual(synced.imported, ["sync-new"], "tracked sync adds a skill new upstream");
 
-    await fetch(`${s.base}/v1/admin/skill-packs/${id}/import`, {
-      method: "POST",
-      headers: ADMIN,
-      body: JSON.stringify({ selected: "all" }),
-    });
-    writeSkill("sync-newer");
+    const listed = await json(await fetch(`${s.base}/v1/admin/skills?scope=org:default-org`, { headers: ADMIN }));
+    const added = listed.skills.find((k: any) => k.name === "sync-new");
+    await fetch(`${s.base}/v1/admin/skills/${added.id}?scope=org:default-org`, { method: "DELETE", headers: ADMIN });
+    writeSkill("sync-new", "CHANGED");
     g("add", "-A");
-    g("commit", "-q", "-m", "add another");
+    g("commit", "-q", "-m", "touch archived");
     const resynced = await json(
       await fetch(`${s.base}/v1/admin/skill-packs/${id}/sync`, { method: "POST", headers: ADMIN, body: "{}" }),
     );
-    assert.deepEqual(resynced.imported, ["sync-newer"], "after importing everything, sync imports new upstream skills");
+    assert.deepEqual([...resynced.imported, ...resynced.updated], [], "an admin-archived skill stays archived");
   } finally {
     rmSync(dir, { recursive: true, force: true });
     await s.close();
