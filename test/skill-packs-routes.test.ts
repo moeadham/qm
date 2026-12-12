@@ -675,6 +675,18 @@ test("tracked sync updates, archives and adds upstream skills, but never restore
       ["sync-keep"],
       "a skill restored upstream returns, but one an admin archived stays archived",
     );
+
+    for (const name of ["sync-a", "sync-keep"]) rmSync(join(dir, "skills", name), { recursive: true, force: true });
+    g("add", "-A");
+    g("commit", "-q", "-m", "empty");
+    await fetch(`${s.base}/v1/admin/skill-packs/${id}/sync`, { method: "POST", headers: ADMIN, body: "{}" });
+    writeSkill("sync-a");
+    g("add", "-A");
+    g("commit", "-q", "-m", "restore");
+    const restored = await json(
+      await fetch(`${s.base}/v1/admin/skill-packs/${id}/sync`, { method: "POST", headers: ADMIN, body: "{}" }),
+    );
+    assert.deepEqual(restored.updated, ["sync-a"], "a scope whose skills all left upstream still syncs");
   } finally {
     rmSync(dir, { recursive: true, force: true });
     await s.close();

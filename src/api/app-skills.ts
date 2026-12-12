@@ -420,8 +420,9 @@ export function createSkillMethods(
       );
       const importedByScope = new Map<ScopeId, Set<string>>();
       for (const r of records) {
-        if (r.status === "published")
-          importedByScope.set(r.scopeId, (importedByScope.get(r.scopeId) ?? new Set()).add(r.name));
+        const names = importedByScope.get(r.scopeId) ?? new Set<string>();
+        if (r.status === "published") importedByScope.set(r.scopeId, names.add(r.name));
+        else if (r.bySync) importedByScope.set(r.scopeId, names);
       }
       const targets: ReconcileTarget[] = [...importedByScope].map(([scopeId, imported]) => ({
         scopeId,
