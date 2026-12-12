@@ -399,6 +399,7 @@ export function createSkillMethods(
       const pack = await packs.get(id);
       if (!pack) throw new Error(`unknown skill pack: ${id}`);
       const scopes = scopeIds && scopeIds.length ? scopeIds : [pack.targetScopeId];
+      await packs.update(id, { subset: selected });
       return reconcilePack(
         deps,
         packs,
@@ -417,7 +418,10 @@ export function createSkillMethods(
         arr.push(upstreamName);
         importedByScope.set(scopeId, arr);
       }
-      const targets = [...importedByScope].map(([scopeId, selected]) => ({ scopeId, selected }));
+      const targets = [...importedByScope].map(([scopeId, imported]) => ({
+        scopeId,
+        selected: pack.subset === "all" ? ("all" as const) : imported,
+      }));
       if (!targets.length) targets.push({ scopeId: pack.targetScopeId, selected: [] });
       return reconcilePack(deps, packs, fetcher, id, targets);
     },
