@@ -600,7 +600,7 @@ test("re-import archives removed/renamed/now-ineligible skills and keeps unchang
   }
 });
 
-test("sync refreshes IMPORTED skills (update + archive) but does NOT add un-imported ones; PATCH flips syncMode", async () => {
+test("tracked sync updates, archives and adds upstream skills, but never restores one an admin archived", async () => {
   const dir = mkdtempSync(join(tmpdir(), "qm-sync-"));
   const env = {
     ...process.env,
@@ -658,21 +658,35 @@ test("sync refreshes IMPORTED skills (update + archive) but does NOT add un-impo
     );
     assert.deepEqual(synced.updated, ["sync-a"], "a changed imported skill is updated");
     assert.deepEqual(synced.archived, ["sync-keep"], "an imported skill removed upstream is archived");
-    assert.ok(!synced.imported.includes("sync-new"), "sync does NOT add a skill that was never imported");
+    assert.deepEqual(synced.imported, ["sync-new"], "tracked sync adds a skill new upstream");
 
-    const afterSync = await json(await fetch(`${s.base}/v1/admin/skill-packs`, { headers: ADMIN }));
-    assert.equal(afterSync.packs[0].lastImport.counts.imported, 0, "sync adds nothing new");
-    assert.equal(afterSync.packs[0].lastImport.counts.updated, 1, "the changed imported skill counts as updated");
-    assert.equal(afterSync.packs[0].lastImport.counts.archived, 1, "the removed imported skill counts as archived");
+    const listed = await json(await fetch(`${s.base}/v1/admin/skills?scope=org:default-org`, { headers: ADMIN }));
+    const added = listed.skills.find((k: any) => k.name === "sync-new");
+    await fetch(`${s.base}/v1/admin/skills/${added.id}?scope=org:default-org`, { method: "DELETE", headers: ADMIN });
+    writeSkill("sync-new", "CHANGED");
+    writeSkill("sync-keep");
+    g("add", "-A");
+    g("commit", "-q", "-m", "touch archived, restore removed");
+    const resynced = await json(
+      await fetch(`${s.base}/v1/admin/skill-packs/${id}/sync`, { method: "POST", headers: ADMIN, body: "{}" }),
+    );
+    assert.deepEqual(
+      [...resynced.imported, ...resynced.updated],
+      ["sync-keep"],
+      "a skill restored upstream returns, but one an admin archived stays archived",
+    );
 
-    const published = (
-      await json(await fetch(`${s.base}/v1/admin/skills?scope=org:default-org`, { headers: ADMIN }))
-    ).skills
-      .filter((k: any) => k.status === "published")
-      .map((k: any) => k.name);
-    assert.ok(published.includes("sync-a"), "the updated skill stays live");
-    assert.ok(!published.includes("sync-keep"), "the removed-upstream skill is archived");
-    assert.ok(!published.includes("sync-new"), "the new upstream skill is NOT auto-added by sync");
+    for (const name of ["sync-a", "sync-keep"]) rmSync(join(dir, "skills", name), { recursive: true, force: true });
+    g("add", "-A");
+    g("commit", "-q", "-m", "empty");
+    await fetch(`${s.base}/v1/admin/skill-packs/${id}/sync`, { method: "POST", headers: ADMIN, body: "{}" });
+    writeSkill("sync-a");
+    g("add", "-A");
+    g("commit", "-q", "-m", "restore");
+    const restored = await json(
+      await fetch(`${s.base}/v1/admin/skill-packs/${id}/sync`, { method: "POST", headers: ADMIN, body: "{}" }),
+    );
+    assert.deepEqual(restored.updated, ["sync-a"], "a scope whose skills all left upstream still syncs");
   } finally {
     rmSync(dir, { recursive: true, force: true });
     await s.close();

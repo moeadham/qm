@@ -59,7 +59,7 @@ export interface Skill {
   createdAt?: number;
   updatedAt?: number;
   lastUsedAt?: number;
-  pack?: { packId: string; commit: string; upstreamName: string };
+  pack?: { packId: string; commit: string; upstreamName: string; archivedBySync?: true };
 }
 
 export interface GrantedSkillRef {
@@ -95,7 +95,7 @@ export interface SkillStore {
   verify(skill: Skill): boolean;
   review(id: string, reviewer: string, grantCapabilities: string[]): Promise<Skill>;
   publish(id: string): Promise<Skill>;
-  archive(id: string): Promise<Skill>;
+  archive(id: string, opts?: { bySync?: boolean }): Promise<Skill>;
   restore(skill: Skill): Promise<void>;
   delete(id: string): Promise<void>;
   recordUse(id: string, at?: number): Promise<void>;
@@ -330,7 +330,7 @@ export function createSkillStore(opts: SkillStoreOptions): SkillStore {
       return s;
     },
 
-    async archive(id) {
+    async archive(id, opts) {
       const existing = await load(id);
       if (!existing) throw new Error(`unknown skill: ${id}`);
       return withNameLock(existing.scopeId, existing.manifest.name, async () => {
@@ -339,6 +339,10 @@ export function createSkillStore(opts: SkillStoreOptions): SkillStore {
         if (s.status === "archived") return s;
         s.status = "archived";
         s.updatedAt = Date.now();
+        if (s.pack) {
+          const { packId, commit, upstreamName } = s.pack;
+          s.pack = { packId, commit, upstreamName, ...(opts?.bySync ? { archivedBySync: true as const } : {}) };
+        }
         await skills.put(s.id, s);
         return s;
       });
@@ -402,6 +406,8 @@ export function createSkillStore(opts: SkillStoreOptions): SkillStore {
       const s = await load(id);
       if (!s) throw new Error(`unknown skill: ${id}`);
       assertSafeSkillName(s.manifest.name);
+      if (s.pack)
+        throw new Error("a pack skill lives where its pack was imported; import the pack into that scope instead");
       if (scopeKind(toScopeId) === "org") {
         throw new Error("ceding a skill to the org goes through promote (admin-gated), not move");
       }

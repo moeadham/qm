@@ -115,7 +115,7 @@ async function archiveRemoved(deps: AppDeps, packId: string, scopeId: ScopeId, k
     if (s.pack?.packId !== packId || s.scopeId !== scopeId || s.status === "archived") continue;
     const upstream = s.pack?.upstreamName;
     if (upstream && !keptSet.has(upstream)) {
-      await deps.skills.archive(s.id);
+      await deps.skills.archive(s.id, { bySync: true });
       archived.push(s.manifest.name);
     }
   }
@@ -125,6 +125,7 @@ async function archiveRemoved(deps: AppDeps, packId: string, scopeId: ScopeId, k
 interface ReconcileTarget {
   scopeId: ScopeId;
   selected: "all" | string[];
+  excluded?: string[];
 }
 
 function skillPackSourceIdentity(pack: SkillPack): string {
@@ -191,6 +192,7 @@ async function reconcilePack(
         const { kept, ...base } = await importPack(repo, deps.skills, {
           pack,
           selected: target.selected,
+          ...(target.excluded ? { excluded: target.excluded } : {}),
           targetScopeId: target.scopeId,
           nativeNames,
           claimedPaths,
@@ -411,13 +413,24 @@ export function createSkillMethods(
       const { packs, fetcher } = requireRegistry(deps);
       const pack = await packs.get(id);
       if (!pack) throw new Error(`unknown skill pack: ${id}`);
-      const importedByScope = new Map<ScopeId, string[]>();
-      for (const { scopeId, upstreamName } of await importedPackSkills(deps, id)) {
-        const arr = importedByScope.get(scopeId) ?? [];
-        arr.push(upstreamName);
-        importedByScope.set(scopeId, arr);
+      const records = (await deps.skills.list()).flatMap((s) =>
+        s.pack?.packId === id
+          ? [{ scopeId: s.scopeId, name: s.pack.upstreamName, status: s.status, bySync: s.pack.archivedBySync }]
+          : [],
+      );
+      const importedByScope = new Map<ScopeId, Set<string>>();
+      for (const r of records) {
+        const names = importedByScope.get(r.scopeId) ?? new Set<string>();
+        if (r.status === "published") importedByScope.set(r.scopeId, names.add(r.name));
+        else if (r.bySync) importedByScope.set(r.scopeId, names);
       }
-      const targets = [...importedByScope].map(([scopeId, selected]) => ({ scopeId, selected }));
+      const targets: ReconcileTarget[] = [...importedByScope].map(([scopeId, imported]) => ({
+        scopeId,
+        selected: "all",
+        excluded: records
+          .filter((r) => r.scopeId === scopeId && r.status === "archived" && !r.bySync && !imported.has(r.name))
+          .map((r) => r.name),
+      }));
       if (!targets.length) targets.push({ scopeId: pack.targetScopeId, selected: [] });
       return reconcilePack(deps, packs, fetcher, id, targets);
     },

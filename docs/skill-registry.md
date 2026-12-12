@@ -24,7 +24,8 @@ git pack ──fetch(pinned ref)──▶ general normalizer ──▶ planInges
   different pack / native seed), `binary-asset`, `malformed`.
 - **Pinned** in Phase A: an install is frozen at the pack's `ref`. "Update" = bump the ref + re-import
   (idempotent; unchanged skills are skipped, changed ones re-published, upstream-removed ones archived
-  on `remove`). The sync engine (tracked mode) is Phase B.
+  on `remove`). A sync, whether **Sync** or a tracked pack's webhook and poll, gives each scope the pack
+  was imported into every eligible skill, including ones added upstream, except one an admin archived there.
 - **Any scope**: an import goes to every scope in `scopeIds` (Admin UI: **Add to scopes**), such as the
   org, a team, a channel or a project; with none it goes to the org. Authz: any `org_admin`.
 
