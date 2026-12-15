@@ -100,6 +100,7 @@ test("loops and cron-spawned subagents keep their purposes", () => {
   assert.equal(turnRuntimePurpose({ automated: true, surface: "cron", infrequentCron: true }, true), "subagent");
   assert.equal(turnRuntimePurpose({ automated: false, surface: "cron", infrequentCron: true }), undefined);
   assert.deepEqual(turnModelOptions({ automated: true, surface: "loop", infrequentCron: true }), {});
+  assert.equal(turnModelOptions({ automated: true, surface: "webhook" }).thinkingLevel, "high");
 });
 
 test("a session's stored runtime serves turns with no model, below requested and purpose runtimes", async () => {

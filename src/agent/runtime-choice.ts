@@ -15,6 +15,7 @@ import { governGoal, type GoalGovernorInput } from "./goal.ts";
 import { infrequentCronTurn, turnRuntimePurpose } from "../core/turn-options.ts";
 
 export const NON_INTERACTIVE_THINKING_LEVEL = "xhigh";
+const WEBHOOK_THINKING_LEVEL = "high";
 export const NON_INTERACTIVE_FAST_MODE = false;
 
 export function turnModelOptions(input: {
@@ -30,7 +31,8 @@ export function turnModelOptions(input: {
   const chatDefaults = infrequentCronTurn(input);
   const nonInteractiveDefaults = input.automated && !chatDefaults && turnRuntimePurpose(input) !== "cron";
   let thinkingLevel = input.thinkingLevel;
-  if (!thinkingLevel && nonInteractiveDefaults) thinkingLevel = NON_INTERACTIVE_THINKING_LEVEL;
+  if (!thinkingLevel && nonInteractiveDefaults)
+    thinkingLevel = input.surface === "webhook" ? WEBHOOK_THINKING_LEVEL : NON_INTERACTIVE_THINKING_LEVEL;
   let fastMode = input.fastMode;
   if (typeof fastMode !== "boolean" && (nonInteractiveDefaults || chatDefaults)) fastMode = NON_INTERACTIVE_FAST_MODE;
   return {
