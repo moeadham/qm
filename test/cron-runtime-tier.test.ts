@@ -117,3 +117,13 @@ test("a session's stored runtime serves turns with no model, below requested and
   );
   assert.equal((await resolve(turn, "cron", "claude-opus-5-5")).modelId, cronSetting.modelId);
 });
+
+test("webhook turns run on the org webhook setting, and on xhigh without one", async () => {
+  const config = await setup();
+  const turn = { automated: true, surface: "webhook" };
+  const run = () => resolveRuntimeChoice(config, ORG, SCOPE, fallback, {}, undefined, turnRuntimePurpose(turn));
+  assert.deepEqual(turnModelOptions(turn), {});
+  assert.deepEqual(await run(), { ...chat, effortLevel: "xhigh", fastMode: false });
+  await config.setPurposeRuntime("webhook", { modelId: "claude-opus-5", effortLevel: "high" });
+  assert.deepEqual(await run(), { modelId: "claude-opus-5", effortLevel: "high" });
+});

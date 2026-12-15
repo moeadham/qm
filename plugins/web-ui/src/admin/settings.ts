@@ -23,7 +23,7 @@ import { errMessage } from "../../../chassis/src/errors.ts";
 
 type Model = { id: string; name?: string };
 type Data = Record<string, any>;
-const runtimeKeys = ["runtime", "cron-runtime", "subagent-runtime", "fallback-runtime"];
+const runtimeKeys = ["runtime", "cron-runtime", "webhook-runtime", "subagent-runtime", "fallback-runtime"];
 export const RECALL = "memory-embedding-model";
 export const COMPACTION = "compaction-keep-percent";
 export const BUDGET = "history-budget-tokens";

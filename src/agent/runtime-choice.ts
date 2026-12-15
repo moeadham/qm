@@ -28,7 +28,7 @@ export function turnModelOptions(input: {
   fastMode?: boolean;
 } {
   const chatDefaults = infrequentCronTurn(input);
-  const nonInteractiveDefaults = input.automated && !chatDefaults && turnRuntimePurpose(input) !== "cron";
+  const nonInteractiveDefaults = input.automated && !chatDefaults && !turnRuntimePurpose(input);
   let thinkingLevel = input.thinkingLevel;
   if (!thinkingLevel && nonInteractiveDefaults) thinkingLevel = NON_INTERACTIVE_THINKING_LEVEL;
   let fastMode = input.fastMode;
@@ -108,7 +108,7 @@ export async function resolveRuntimeChoice(
       throw new NonRetryableTurnError(`fast mode is not supported by ${choice.modelId}`);
     return choice;
   }
-  if (purpose === "cron")
+  if (purpose === "cron" || purpose === "webhook")
     requested = { effortLevel: NON_INTERACTIVE_THINKING_LEVEL, fastMode: NON_INTERACTIVE_FAST_MODE, ...requested };
   const configuredOrg: RuntimeChoice = orgStored ? storedChoice(orgStored) : { modelId: orgLegacy ?? fallback.modelId };
   const sessionStored =

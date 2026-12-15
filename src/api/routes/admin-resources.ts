@@ -119,6 +119,7 @@ export const PURPOSE_RUNTIME_RESOURCES: readonly {
   label?: string;
 }[] = [
   { id: "cron-runtime", purpose: "cron", name: "Cron model" },
+  { id: "webhook-runtime", purpose: "webhook", name: "Webhook model" },
   { id: "subagent-runtime", purpose: "subagent", name: "Subagent model" },
   { id: "fallback-runtime", purpose: "fallback", name: "Fallback model" },
   {

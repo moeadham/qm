@@ -75,12 +75,13 @@ export interface PersistedBaseModel {
   subagentRuntime?: RuntimeSelection;
   fallbackRuntime?: RuntimeSelection;
   appEditRuntime?: RuntimeSelection;
+  webhookRuntime?: RuntimeSelection;
   orgRevision?: number;
   revision?: number;
   effortLevel?: string;
   fastMode?: boolean;
 }
-type RuntimePurpose = "cron" | "subagent" | "fallback" | "appEdit";
+type RuntimePurpose = "cron" | "webhook" | "subagent" | "fallback" | "appEdit";
 const ORG_MODEL_FIELDS = [
   "embeddingModelId",
   "compactionKeepPercent",
@@ -89,6 +90,7 @@ const ORG_MODEL_FIELDS = [
   "subagentRuntime",
   "fallbackRuntime",
   "appEditRuntime",
+  "webhookRuntime",
 ] as const satisfies readonly (keyof PersistedBaseModel)[];
 export type TurnRuntimePurpose = RuntimePurpose | "infrequentCron";
 
