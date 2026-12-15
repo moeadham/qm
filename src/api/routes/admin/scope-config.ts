@@ -257,7 +257,6 @@ const SETTINGS_RESOURCES = {
     "baseModel",
     "runtime",
     "cronRuntime",
-    "webhookRuntime",
     "subagentRuntime",
     "fallbackRuntime",
     "appEditRuntime",
@@ -353,7 +352,6 @@ async function scopeModelOptions(deps: ApiCtx["deps"], values: Record<string, un
   };
   const purposeRuntimes = [
     values.cronRuntime,
-    values.webhookRuntime,
     values.subagentRuntime,
     values.fallbackRuntime,
     values.appEditRuntime,

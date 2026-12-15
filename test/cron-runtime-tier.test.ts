@@ -100,6 +100,7 @@ test("loops and cron-spawned subagents keep their purposes", () => {
   assert.equal(turnRuntimePurpose({ automated: true, surface: "cron", infrequentCron: true }, true), "subagent");
   assert.equal(turnRuntimePurpose({ automated: false, surface: "cron", infrequentCron: true }), undefined);
   assert.deepEqual(turnModelOptions({ automated: true, surface: "loop", infrequentCron: true }), {});
+  assert.equal(turnModelOptions({ automated: true, surface: "webhook" }).thinkingLevel, "high");
 });
 
 test("a session's stored runtime serves turns with no model, below requested and purpose runtimes", async () => {
@@ -116,14 +117,4 @@ test("a session's stored runtime serves turns with no model, below requested and
     "claude-haiku-4-5",
   );
   assert.equal((await resolve(turn, "cron", "claude-opus-5-5")).modelId, cronSetting.modelId);
-});
-
-test("webhook turns run on the org webhook setting, and on xhigh without one", async () => {
-  const config = await setup();
-  const turn = { automated: true, surface: "webhook" };
-  const run = () => resolveRuntimeChoice(config, ORG, SCOPE, fallback, {}, undefined, turnRuntimePurpose(turn));
-  assert.deepEqual(turnModelOptions(turn), {});
-  assert.deepEqual(await run(), { ...chat, effortLevel: "xhigh", fastMode: false });
-  await config.setPurposeRuntime("webhook", { modelId: "claude-opus-5", effortLevel: "high" });
-  assert.deepEqual(await run(), { modelId: "claude-opus-5", effortLevel: "high" });
 });

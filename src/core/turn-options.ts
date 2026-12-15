@@ -11,7 +11,6 @@ export function turnRuntimePurpose(
   if (subagent) return "subagent";
   if (infrequentCronTurn(input)) return "infrequentCron";
   if (input.automated && (input.surface === "cron" || input.surface === "loop")) return "cron";
-  if (input.automated && input.surface === "webhook") return "webhook";
   return undefined;
 }
 

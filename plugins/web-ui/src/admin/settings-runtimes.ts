@@ -9,7 +9,6 @@ import { BUDGET, COMPACTION, RECALL, runtimeCardKeys, states, type SettingsState
 const rows: [key: string, label: string, inherit?: string][] = [
   ["runtime", "Conversation runtime"],
   ["cron-runtime", "Cron runtime (more than daily)", "Job's scope default"],
-  ["webhook-runtime", "Webhook runtime", "Owner's scope default"],
   ["subagent-runtime", "Subagent runtime", "Child's scope default"],
   ["fallback-runtime", "Fallback runtime", "No fallback"],
 ];
