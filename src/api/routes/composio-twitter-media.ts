@@ -1,6 +1,6 @@
 import { ACCOUNT_ID, composioUserIds, credential, activeOwnedAccount, request } from "./composio.ts";
 import { sendJson } from "../http.ts";
-import { sniffImageDimensions } from "../../core/image-downscale.ts";
+import { imageMimeType } from "../../core/image-downscale.ts";
 import { redactSecrets } from "../../../plugins/chassis/src/redact-secrets.ts";
 import { createExactSecretValueMasker } from "../../security/secret-masking.ts";
 import { errMessage, reportFailure } from "../../util/errors.ts";
@@ -71,10 +71,9 @@ async function uploadMedia(ctx: ApiCtx): Promise<void> {
     return sendJson(ctx.res, 400, { error: "invalid_upload", message: "data must be standard padded base64." });
   if (bytes.length > MAX_IMAGE_BYTES)
     return sendJson(ctx.res, 413, { error: "media_too_large", message: "Images must be 5 MB or smaller." });
-  const format = sniffImageDimensions(bytes)?.format;
-  if (!format || format === "gif")
+  const mediaType = imageMimeType(bytes);
+  if (!mediaType || mediaType === "image/gif")
     return sendJson(ctx.res, 415, { error: "unsupported_media", message: "Upload a PNG, JPEG, or WebP image." });
-  const mediaType = `image/${format}`;
   const accountId = body.accountId;
   const resource = `${accountId}/media`;
   const mask = createExactSecretValueMasker([access.key]);

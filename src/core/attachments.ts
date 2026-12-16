@@ -273,7 +273,8 @@ export async function materializeInbound(
     const { name, cut } = uniqueName(fullName, usedNames, FILE_NAME_MAX_BYTES);
     usedNames.add(name);
     if (cut) shortened.set(name, Buffer.byteLength(fullName));
-    const mimetype = imageMimeType(bytes) ?? baseMime(a.mimetype || mimeFromName(name));
+    const imageType = imageMimeType(bytes);
+    const mimetype = imageType ?? baseMime(a.mimetype || mimeFromName(name));
     const textContent = screenText ? decodeText(bytes, name, mimetype) : null;
     if (screenText && textContent !== null) {
       const verdict = await screenText({ content: textContent, name, mimetype, bytes });
@@ -297,7 +298,7 @@ export async function materializeInbound(
       ...(a.sourceId ? { sourceId: a.sourceId } : {}),
       artifactId: registered.id,
     });
-    if (VISION_MIME_TYPES.has(mimetype) && bytes.length > 0 && bytes.length <= MAX_VISION_IMAGE_BYTES) {
+    if (imageType && bytes.length <= MAX_VISION_IMAGE_BYTES) {
       const imageBytes = await downscaleVisionImage(bytes, mimetype);
       images.push({
         name,

@@ -533,6 +533,24 @@ test("a replayed image is read once and typed by its bytes, not its stored label
   );
 });
 
+test("a replayed file labeled as an image but not one is not sent to the model", async () => {
+  const files = createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore());
+  const art = { ownerScopeId: personalScope("tester") as never, createdBy: "tester", direction: "in" as const };
+  await files.put({
+    ...art,
+    id: "art-fake",
+    name: "x.png",
+    path: "x.png",
+    mimetype: "image/png",
+    data: Buffer.from("<html>"),
+    createdAt: 1,
+  });
+  assert.equal(
+    await artifactImageLoader(files, () => true)({ artifactId: "art-fake", mimeType: "image/png" }, 10_000_000),
+    null,
+  );
+});
+
 const PG_URL = process.env.DATABASE_URL;
 
 async function withPgSession(

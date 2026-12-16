@@ -46,12 +46,8 @@ export function artifactImageLoader(
       if (bytes.sha256 !== artifact.sha256) return undefined;
       return Buffer.from(await downscaleVisionImage(bytes.data, artifact.mimetype)).toString("base64");
     });
-    if (data === undefined) return null;
-    return {
-      data,
-      mimeType: imageMimeType(Buffer.from(data, "base64")) ?? ref.mimeType,
-      sizeBytes: artifact.sizeBytes,
-    };
+    const mimeType = data === undefined ? undefined : imageMimeType(Buffer.from(data, "base64"));
+    return data === undefined || !mimeType ? null : { data, mimeType, sizeBytes: artifact.sizeBytes };
   };
 }
 
