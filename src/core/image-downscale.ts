@@ -125,6 +125,11 @@ export function sniffImageDimensions(input: Uint8Array): ImageDimensions | undef
   return pngDimensions(bytes) ?? jpegDimensions(bytes) ?? gifDimensions(bytes) ?? webpDimensions(bytes);
 }
 
+export function imageMimeType(bytes: Uint8Array): string | undefined {
+  const format = sniffImageDimensions(bytes)?.format;
+  return format && `image/${format}`;
+}
+
 function imageMagickArgs(format: ImageDimensions["format"]): string[] {
   return ["-", "-resize", `${MAX_VISION_IMAGE_DIMENSION}x${MAX_VISION_IMAGE_DIMENSION}>`, `${format}:-`];
 }

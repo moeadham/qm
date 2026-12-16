@@ -12,7 +12,7 @@ import {
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { isVisionAttachment, MAX_VISION_IMAGE_BYTES } from "../../core/attachments.ts";
-import { downscaleVisionImage, sniffImageDimensions } from "../../core/image-downscale.ts";
+import { downscaleVisionImage, imageMimeType, sniffImageDimensions } from "../../core/image-downscale.ts";
 import { CommandDenied } from "../../tools/primitives.ts";
 import { MaskedExecutionError } from "../../security/secret-masking.ts";
 import { tempPathBeside } from "../../sandbox/exec-file-ops.ts";
@@ -222,8 +222,9 @@ export function codeTools(kit: ToolKit) {
     if (r.code !== 0) throw failed(r);
     const bytes = verifiedBytes(r.stdout, path);
     const size = sniffImageDimensions(bytes);
-    if (!size) throw new CodeError(`${path} is not a readable png, jpeg, gif or webp image; inspect it with execute`);
-    const mimeType = `image/${size.format}`;
+    const mimeType = imageMimeType(bytes);
+    if (!size || !mimeType)
+      throw new CodeError(`${path} is not a readable png, jpeg, gif or webp image; inspect it with execute`);
     const shown = await downscaleVisionImage(bytes, mimeType);
     const scaled = shown === bytes ? undefined : sniffImageDimensions(shown);
     const image: ImageContent = { type: "image", mimeType, data: Buffer.from(shown).toString("base64") };

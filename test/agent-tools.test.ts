@@ -4893,7 +4893,10 @@ test("native skills discovery exposes list and search with validated pagination"
 
 test("client screenshots reach the model as images and remain subject to output screening", async () => {
   const { store, ref } = clientToolRef();
-  const image = { data: "aGVsbG8=", mimeType: "image/png" as const };
+  const image = {
+    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
+    mimeType: "image/png" as const,
+  };
   let unscreenable = false;
   ref.screenToolResult = async (input) => {
     unscreenable = input.unscreenable;
