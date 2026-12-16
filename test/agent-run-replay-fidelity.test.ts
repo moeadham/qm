@@ -505,7 +505,7 @@ test("a parallel call's result is recorded as soon as its tool returns, while a 
   assert.deepEqual(seenBeforeSlowFinished, ["toolu_fast"]);
 });
 
-test("a replayed image is read from the file store once, not on every turn", async () => {
+test("a replayed image is read once and typed by its bytes, not its stored label", async () => {
   const files = createPostgresFileArtifactStore(testDatabaseUrl(), createMemoryDurableByteStore());
   await files.put({
     id: "art-once",
@@ -513,7 +513,7 @@ test("a replayed image is read from the file store once, not on every turn", asy
     createdBy: "tester",
     name: "once.png",
     path: "once.png",
-    mimetype: "image/png",
+    mimetype: "image/jpeg",
     data: Buffer.from(PNG_A, "base64"),
     direction: "in",
     createdAt: 1,
@@ -525,9 +525,12 @@ test("a replayed image is read from the file store once, not on every turn", asy
     return open(id);
   };
   const load = artifactImageLoader(files, () => true);
-  const first = await load({ artifactId: "art-once", mimeType: "image/png" }, 10_000_000);
-  const second = await load({ artifactId: "art-once", mimeType: "image/png" }, 10_000_000);
-  assert.deepEqual([first, second, opens], [{ data: PNG_A, sizeBytes: 70 }, { data: PNG_A, sizeBytes: 70 }, 1]);
+  const first = await load({ artifactId: "art-once", mimeType: "image/jpeg" }, 10_000_000);
+  const second = await load({ artifactId: "art-once", mimeType: "image/jpeg" }, 10_000_000);
+  assert.deepEqual(
+    [first, second, opens],
+    [{ data: PNG_A, mimeType: "image/png", sizeBytes: 70 }, { data: PNG_A, mimeType: "image/png", sizeBytes: 70 }, 1],
+  );
 });
 
 const PG_URL = process.env.DATABASE_URL;

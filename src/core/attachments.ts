@@ -16,7 +16,7 @@ import { clampUtf8 } from "../util/text.ts";
 import { MIME_BY_EXT, fileContentRequest } from "./documents.ts";
 import { hashId } from "../util/crypto.ts";
 import type { SecurityScreenVerdict } from "../security/security-posture.ts";
-import { downscaleVisionImage } from "./image-downscale.ts";
+import { downscaleVisionImage, imageMimeType } from "./image-downscale.ts";
 
 export function turnFileId(runId?: string, attempt = 1, now = Date.now()): string {
   return `${now.toString(36)}-${hashId([runId ?? randomUUID(), String(attempt)], 24)}`;
@@ -273,7 +273,7 @@ export async function materializeInbound(
     const { name, cut } = uniqueName(fullName, usedNames, FILE_NAME_MAX_BYTES);
     usedNames.add(name);
     if (cut) shortened.set(name, Buffer.byteLength(fullName));
-    const mimetype = baseMime(a.mimetype || mimeFromName(name));
+    const mimetype = imageMimeType(bytes) ?? baseMime(a.mimetype || mimeFromName(name));
     const textContent = screenText ? decodeText(bytes, name, mimetype) : null;
     if (screenText && textContent !== null) {
       const verdict = await screenText({ content: textContent, name, mimetype, bytes });

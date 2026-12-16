@@ -1,7 +1,7 @@
 import { cachedArtifactData } from "../files/artifact-data-cache.ts";
 import type { FileArtifact, FileArtifactStore } from "../files/file-artifact-store.ts";
 import { isVisionAttachment, MAX_VISION_IMAGE_BYTES } from "../core/attachments.ts";
-import { downscaleVisionImage } from "../core/image-downscale.ts";
+import { downscaleVisionImage, imageMimeType } from "../core/image-downscale.ts";
 import { collectBytes } from "../util/bytes.ts";
 import { swallow } from "../util/errors.ts";
 import { OMITTED_IMAGE_TEXT, type PiReplayMessage, type ReplayImageRef } from "./replay.ts";
@@ -13,7 +13,7 @@ const UNAVAILABLE_IMAGE_TEXT = "[image could not be loaded for replay]";
 export const ELIDED_IMAGE_TEXT =
   "[image removed: this conversation's images no longer fit the model's request-size limit; ask for it to be re-shared if needed]";
 
-type LoadedImage = { data: string; sizeBytes: number };
+type LoadedImage = { data: string; mimeType: string; sizeBytes: number };
 export type ReplayImageLoader = (
   ref: Required<ReplayImageRef>,
   remainingBytes: number,
@@ -46,7 +46,12 @@ export function artifactImageLoader(
       if (bytes.sha256 !== artifact.sha256) return undefined;
       return Buffer.from(await downscaleVisionImage(bytes.data, artifact.mimetype)).toString("base64");
     });
-    return data === undefined ? null : { data, sizeBytes: artifact.sizeBytes };
+    if (data === undefined) return null;
+    return {
+      data,
+      mimeType: imageMimeType(Buffer.from(data, "base64")) ?? ref.mimeType,
+      sizeBytes: artifact.sizeBytes,
+    };
   };
 }
 
@@ -84,7 +89,7 @@ export async function restoreReplayImages(
       else if (!loaded) restored.set(block, { type: "text", text: UNAVAILABLE_IMAGE_TEXT });
       else {
         remainingBytes -= loaded.sizeBytes;
-        restored.set(block, { type: "image", data: loaded.data, mimeType });
+        restored.set(block, { type: "image", data: loaded.data, mimeType: loaded.mimeType });
       }
     }
   }
