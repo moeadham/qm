@@ -1,5 +1,6 @@
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { errMessage } from "../../util/errors.ts";
+import { imageMimeType } from "../../core/image-downscale.ts";
 import { text, type ToolKit } from "./kit.ts";
 
 const CLIENT_TOOL_DEFAULT_TIMEOUT_MS = 10_000;
@@ -43,7 +44,10 @@ export function pageClientTools(kit: ToolKit) {
                 ...text(outcome.content || "[empty result]"),
                 content: [
                   ...text(outcome.content || "[empty result]").content,
-                  ...(outcome.images ?? []).map((image) => ({ type: "image" as const, ...image })),
+                  ...(outcome.images ?? []).flatMap((image) => {
+                    const mimeType = imageMimeType(Buffer.from(image.data, "base64"));
+                    return mimeType ? [{ type: "image" as const, data: image.data, mimeType }] : [];
+                  }),
                 ],
                 ...(outcome.structured === undefined ? {} : { details: { structured: outcome.structured } }),
               },
