@@ -6,7 +6,7 @@ import { buildModelRuntime, probeModel } from "../src/model/model-runtime.ts";
 const bindingBeta = "thinking-binding-controls-2026-08-01";
 const context = { messages: [{ role: "user" as const, content: "Reply OK.", timestamp: 0 }] };
 
-for (const modelId of ["claude-opus-5-5", "claude-sonnet-5-5"])
+for (const modelId of ["claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5"])
   test(`${modelId} wire requests keep mandatory thinking, caller hooks and beta headers across Pi entry points`, (t) =>
     assertMandatoryThinkingWire(t, modelId));
 
